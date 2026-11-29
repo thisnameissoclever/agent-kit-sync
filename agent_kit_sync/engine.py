@@ -189,10 +189,23 @@ class Engine:
             modules = self._load_or_alert()
             if modules is None:
                 return self._finish()
+            self._close_deletions_of_removed_items(modules)
         self.install(modules, incoming=True)
         if network and gitops.has_remote(self.checkout) and not self.machine.cloud:
             self.push()
         return self._finish()
+
+    def _close_deletions_of_removed_items(self, modules: List[Module]) -> None:
+        """Close each held deletion of an item the merged config repo no longer has. The item's index
+        entries stay, so install removes its blocks and copies as for any item deleted upstream."""
+        existing = {item.key for module in modules for item in module.items}
+        closed = [entry for entry in self.held.all() if entry["kind"] == "deletion" and entry.get("item_key") not in existing]
+        for entry in closed:
+            self.held.remove(entry["id"])
+            self.index.items.get(entry["item_key"], {}).pop("frozen", None)
+            self.report.held = [identifier for identifier in self.report.held if identifier != entry["id"]]
+        if closed and not any(entry["kind"] == "deletion" for entry in self.held.all()):
+            self.alerts.close("deletions")
 
     def _load_or_alert(self, recover_from_remote: bool = False) -> Optional[List[Module]]:
         try:

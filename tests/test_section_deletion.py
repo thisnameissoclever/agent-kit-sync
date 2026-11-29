@@ -773,6 +773,126 @@ class BuiltinDeletionGuardTests(SectionMachines):
             self.assertEqual(resolve(a.layout, builtin[0]["id"], "delete-everywhere"), 2)
         delete_item.assert_not_called()
 
+    def test_delete_everywhere_on_an_older_hold_of_a_builtin_item_is_refused(self):
+        # A hold made by an earlier version, which still listed delete-everywhere for a builtin item.
+        import io
+        import shutil
+        from contextlib import redirect_stdout
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.resolve import resolve
+        from agent_kit_sync.state import Held
+        self.standard_config()
+        a = self.machine("a")
+        a.sync()
+        shutil.rmtree(a.path(".claude"))
+        engine, _report = a.sync()
+        builtin = next(e for e in engine.held.all() if e["kind"] == "deletion" and e["item_key"].startswith("agent-kit-sync/"))
+        held = Held(a.layout)
+        older = held.add(builtin["key"], "deletion", builtin["summary"], ["restore", "delete-everywhere", "disable-here"], item_key=builtin["item_key"])
+        self.assertEqual(older["id"], builtin["id"])
+        out = io.StringIO()
+        with a.env(), redirect_stdout(out), mock.patch.object(Engine, "_delete_item") as delete_item:
+            self.assertEqual(resolve(a.layout, builtin["id"], "delete-everywhere"), 1)
+        delete_item.assert_not_called()
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(builtin["item_key"], lines[0])
+        self.assertIn("comes with agent-kit-sync", lines[0])
+        self.assertIsNotNone(Held(a.layout).find(builtin["id"]))
+
+
+class UpstreamDeletionDuringHoldTests(SectionMachines):
+    """Another machine deletes an item everywhere while this machine holds its deletion."""
+
+    def test_partial_hold_closes_when_another_machine_deletes_the_section(self):
+        # Probe p6.
+        self.standard_config()
+        a, b = self.machine("a"), self.machine("b")
+        a.sync()
+        b.sync()
+        drop_block(a, a.path(".claude", "CLAUDE.md"))
+        engine, _report = a.sync()
+        self.assertEqual(len(self.deletion_holds(engine)), 1)
+        drop_block(b, b.path(".claude", "CLAUDE.md"))
+        drop_block(b, b.path(".codex", "AGENTS.md"))
+        _engine, report = b.sync()
+        self.assertEqual(report.deletions, ["writing/plain"])
+        engine, report = a.sync()
+        self.assertEqual((report.deletions, report.errors), ([], []))
+        self.assertEqual(self.deletion_holds(engine), [])
+        self.assertNotIn("deletions", [x["key"] for x in engine.alerts.open()])
+        for parts in ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md")):
+            self.assertNotIn("Write plainly.", a.read(*parts))
+            self.assertNotIn(BEGIN.format(key="writing/plain"), a.read(*parts))
+        engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assertEqual(engine.held.all(), [])
+        self.assertNotIn('name = "plain"', self.remote_manifest())
+
+    def test_count_guard_hold_closes_when_another_machine_deletes_the_section(self):
+        # Probe p8: four sections vanish from a's CLAUDE.md, as at base, and b deletes one everywhere.
+        names = ["plain", "s1", "s2", "s3"]
+        manifest = 'description = "Writing rules"\n' + "".join(f'\n[[sections]]\nname = "{n}"\nfile = "sections/{n}.md"\n' for n in names)
+        files = {"kit.toml": 'format = 1\n\n[[modules]]\nname = "writing"\n', ".gitattributes": "* text=auto eol=lf\n",
+                 "modules/writing/module.toml": manifest}
+        files.update({f"modules/writing/sections/{n}.md": f"Rule {n}.\n" for n in names})
+        self.seed_files(files)
+        a, b = self.machine("a"), self.machine("b")
+        a.sync()
+        b.sync()
+        for n in names:
+            drop_block(a, a.path(".claude", "CLAUDE.md"), f"writing/{n}")
+        engine, _report = a.sync()
+        self.assertEqual(len([e for e in engine.held.all() if e["kind"] == "deletion"]), 4)
+        for path in (b.path(".claude", "CLAUDE.md"), b.path(".codex", "AGENTS.md")):
+            drop_block(b, path, "writing/plain")
+        _engine, report = b.sync()
+        self.assertEqual(report.deletions, ["writing/plain"])
+        engine, report = a.sync()
+        self.assertEqual(report.deletions, [])
+        self.assertEqual(self.deletion_holds(engine), [])
+        self.assertEqual(sorted(e["item_key"] for e in engine.held.all() if e["kind"] == "deletion"), ["writing/s1", "writing/s2", "writing/s3"])
+        self.assertNotIn(BEGIN.format(key="writing/plain"), a.read(".codex", "AGENTS.md"))
+        for entry in engine.held.all():
+            if entry["kind"] == "deletion":
+                self.resolve(a, entry, "restore")
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+            self.assertEqual(engine.held.all(), [])
+        for parts in ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md")):
+            self.assertNotIn(BEGIN.format(key="writing/plain"), a.read(*parts))
+            for n in names[1:]:
+                self.assertEqual(a.read(*parts).count(BEGIN.format(key=f"writing/{n}")), 1, (n, parts))
+        self.assertNotIn('name = "plain"', self.remote_manifest())
+
+
+class SkillRestoreTests(SectionMachines):
+    def test_restore_keeps_an_edited_skill_copy_and_holds_it_as_a_collision(self):
+        # Probe p5: restore replaces only a section's blocks; another item's edited copy is held.
+        import shutil
+        from pathlib import Path
+        self.standard_config()
+        a = self.machine("a")
+        engine, _report = a.sync()
+        edited = next(Path(e["path"]) for k, e in engine.index.copies.items()
+                      if e["item_key"] == "writing/review" and not k.startswith("claude|") and Path(e["path"]).name == "SKILL.md")
+        shutil.rmtree(a.path(".claude"))
+        engine, _report = a.sync()
+        self.assertEqual(len(self.deletion_holds(engine, "writing/review")), 1)
+        a.write(edited, edited.read_text(encoding="utf-8") + "\nAn edit made while held.\n")
+        a.path(".claude").mkdir(exist_ok=True)
+        for entry in engine.held.all():
+            if entry["kind"] == "deletion":
+                self.resolve(a, entry, "restore")
+        engine, report = a.sync()
+        self.assertEqual((report.deletions, report.errors), ([], []))
+        self.assertIn("An edit made while held.", edited.read_text(encoding="utf-8"))
+        self.assertTrue(a.path(".claude", "skills", "review", "SKILL.md").is_file())
+        self.assertIn(("collision", "writing/review"), [(e["kind"], e.get("item_key")) for e in engine.held.all()])
+        self.assertIn('name = "review"', self.remote_manifest())
+
 
 if __name__ == "__main__":
     unittest.main()

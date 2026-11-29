@@ -124,7 +124,8 @@ def _ensure_module(layout: Layout, module: str, local: bool) -> Path:
         kit = layout.config / "kit.toml"
         try:
             text = kit.read_text(encoding="utf-8") if kit.exists() and not local else "format = 1\n"
-        except (OSError, UnicodeDecodeError) as error:
+            toml.loads(text)
+        except (OSError, UnicodeDecodeError, toml.TOMLDecodeError) as error:
             raise ConfigError(f"{kit} cannot be read, so module {module} cannot be added to it: {error}") from None
         atomic_write(manifest, f'description = ""\n'.encode("utf-8"))
         if not local:

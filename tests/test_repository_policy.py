@@ -622,6 +622,33 @@ class UnreadableKitTomlTests(TwoMachines):
         self.assertIn("can't decode", lines[0])
         self.assertFalse((self.a.layout.config / "modules" / SHARED_MEMORY_MODULE).exists())
 
+    def run_with_kit_toml_that_does_not_parse(self, argv):
+        # Probe p7: valid UTF-8 that is not valid TOML.
+        from agent_kit_sync import cli
+        kit_toml = self.a.layout.config / "kit.toml"
+        kit_toml.write_bytes(self.BAD["invalid TOML"])
+        out = io.StringIO()
+        with self.a.env(), redirect_stdout(out):
+            code = cli.main(argv)
+        self.assertEqual(code, 1)
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(str(kit_toml), lines[0])
+        self.assertIn("cannot be read", lines[0])
+        self.assertEqual(kit_toml.read_bytes(), self.BAD["invalid TOML"])
+
+    def test_add_to_a_new_module_reports_a_kit_toml_that_does_not_parse(self):
+        skill = self.a.home / "draft"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: draft\ndescription: Drafts\n---\nDraft it.\n", encoding="utf-8")
+        self.run_with_kit_toml_that_does_not_parse(["add", str(skill), "--module", "fresh"])
+        self.assertFalse((self.a.layout.config / "modules" / "fresh").exists())
+
+    def test_first_remember_reports_a_kit_toml_that_does_not_parse(self):
+        from agent_kit_sync.commands import SHARED_MEMORY_MODULE
+        self.run_with_kit_toml_that_does_not_parse(["remember", "Check the drawer size before printing."])
+        self.assertFalse((self.a.layout.config / "modules" / SHARED_MEMORY_MODULE).exists())
+
     def test_merge_that_keeps_an_edited_item_reports_a_kit_toml_that_is_not_utf8(self):
         # Another machine deletes a section and breaks kit.toml while this machine edits the section:
         # the merge keeps the edit and puts back the module.toml entry, which reads kit.toml.
