@@ -315,13 +315,16 @@ class RepositoryPolicySyncTests(TwoMachines):
         self.assertIn("repository_polcy", doctor)
         self.assertIn("code_changes = apply (config repo kit.toml [policy]", doctor)
 
-    def one_run_update_policy(self, machine) -> str:
-        """The tool_updates value the real `cli._one_run` passes to the self-update; the update itself is mocked."""
+    def one_run_update_policy(self, machine, offline=True) -> str:
+        """The tool_updates value the real `cli._one_run` passes to the self-update; the update itself is mocked.
+
+        With offline False the run fetches and merges from the test's local bare repository.
+        """
         from agent_kit_sync import cli
         with machine.env(), mock.patch("agent_kit_sync.selfupdate.update", return_value=("current", "x")) as update, \
                 mock.patch("agent_kit_sync.register.register", return_value={}), mock.patch("agent_kit_sync.codex_trust.settle"), \
                 mock.patch("agent_kit_sync.notify.notify"):
-            code = cli._one_run(SimpleNamespace(offline=True, quiet_wait=False, background=True), machine.layout)
+            code = cli._one_run(SimpleNamespace(offline=offline, quiet_wait=False, background=True), machine.layout)
         self.assertEqual(code, 0)
         return update.call_args[0][1]
 
@@ -330,6 +333,38 @@ class RepositoryPolicySyncTests(TwoMachines):
         a = self.machine("a", policy=dict(ASK, tool_updates="ask"))
         a.sync()
         self.assertEqual(self.one_run_update_policy(a), "apply")
+
+    def test_tool_updates_row_takes_effect_one_sync_after_it_arrives(self):
+        self.seed_work(["one"])
+        a = self.machine("a", policy=dict(ASK, new_items="apply", tool_updates="ask"))
+        a.sync()
+        self.seed_files({"kit.toml": kit({"tool_updates": "apply"})}, "tool updates for every machine")
+        # This run decides the update before it fetches, so it still uses the machine's own row...
+        self.assertEqual(self.one_run_update_policy(a, offline=False), "ask")
+        self.assertIn("[policy]", (a.layout.config / "kit.toml").read_text(encoding="utf-8"))
+        # ...and the next run, which starts from the fetched kit.toml, uses the repository's row.
+        self.assertEqual(self.one_run_update_policy(a, offline=False), "apply")
+
+    def test_a_hook_removal_follows_other_changes_not_code_changes(self):
+        hook = ('[[hooks]]\nname = "guard"\nfile = "hooks/guard.py"\nevents = ["pre_tool_use"]\ntests = ["hooks/test_guard.py"]\n')
+        self.seed_files({"kit.toml": kit(), "modules/work/module.toml": sections("one") + hook,
+                         "modules/work/sections/one.md": "Rule one.\n", "modules/work/hooks/guard.py": "import sys\nsys.exit(0)\n",
+                         "modules/work/hooks/test_guard.py": "import sys\nsys.exit(0)\n"})
+        held_here = self.machine("held", policy=dict(ASK, new_items="apply", other_changes="ask", code_changes="apply"))
+        removed_here = self.machine("removed", policy=dict(ASK, new_items="apply", other_changes="apply", code_changes="ask"))
+        for machine in (held_here, removed_here):
+            engine, report = machine.sync()
+            self.assertEqual(report.errors, [])
+            self.assertIn("guard", [h["name"] for h in engine.index.hooks])
+        self.seed_files({"modules/work/module.toml": sections("one")}, "remove the hook")
+        engine, report = held_here.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual([(h["kind"], h["item_key"]) for h in engine.held.all()], [("removal", "work/guard")])
+        self.assertIn("guard", [h["name"] for h in engine.index.hooks])
+        engine, report = removed_here.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(engine.held.all(), [])
+        self.assertNotIn("guard", [h["name"] for h in engine.index.hooks])
 
     def test_one_run_uses_the_machine_row_when_the_machine_ignores_the_repository(self):
         self.seed_work(["one"], {"tool_updates": "apply"})
