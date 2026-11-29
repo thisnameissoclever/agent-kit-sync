@@ -40,6 +40,8 @@ Ask for each value, with the recommendation shown:
 
 Explain the policy in one sentence per setting: with these values, text spreads by itself and code moves between machines only after the user approves it on the sending and the receiving machine. Explain that `approval = "terminal"` stops agents from approving held changes.
 
+Then read the `[policy]` table of `kit.toml` in the config repo, if it has one. Its rows replace this machine's rows for `skills`, `new_items`, `code_changes`, `other_changes`, and `tool_updates`. For each row it sets, tell the user what it removes on this machine: for example, `new_items = "apply"` means new hooks and scripts install and run here without approval, `code_changes = "apply"` means changes to existing hooks and scripts do, `skills = "apply"` means skills and the scripts inside them do, only hooks are tested here first, and `tool_updates = "apply"` means every merge to agent-kit-sync's main branch runs here after its self-test. The table can never set `outgoing` or `approval`. Ask whether this machine should follow the table, and recommend following it unless the user wants this machine to keep asking. To keep this machine's own rows, add `repository_policy = "ignore"` to the policy.
+
 ## 4. Choose the projects and worktrees folders
 
 The projects folder is where the user keeps code repositories. Run `{{kit.cli}} setup scan` and read `projects_candidates`.

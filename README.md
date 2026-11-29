@@ -102,7 +102,7 @@ A run does these steps in order:
 2. Carry each edit back to the module it came from, and check it.
 3. Rewrite the other copies of that item in every app on this machine.
 4. Commit what passed, and merge what other machines pushed.
-5. Apply this machine's policy to incoming changes, then install them.
+5. Apply this machine's policy, including any rows the config repo sets for every machine, to incoming changes, then install them.
 6. Push.
 
 ```mermaid
@@ -261,18 +261,42 @@ When another program changes a synced setting, agent-kit-sync holds the change a
 | `outgoing` | `push`, `ask-code`, or `ask` | `ask-code` |
 | `tool_updates` | `apply`, `ask`, or `pin` | `apply` |
 | `approval` | `agent` or `terminal` | `agent` |
+| `repository_policy` | `follow` or `ignore`: whether the config repo's [policy rows](#policy-for-every-machine) replace this machine's | `follow` |
 
 Code means anything that can run or change what agents may do without asking: hooks, scripts, non-Markdown files in skills, tests, hooks inside subagent definitions, and settings under `hooks`, `permissions`, `env`, and keys agent-kit-sync does not recognize. The general `code_changes = "ask"` policy holds incoming code changes for approval. The `skills = "apply"` policy authorizes incoming skill additions and updates automatically; outgoing approval and checks still apply. With `approval = "terminal"`, approving a held change needs `yes` typed in an interactive terminal outside an agent session. An agent that can run commands in a terminal of its own could still type it, so treat this setting as a guard against mistakes, not against a determined agent.
 
 Set `skills = "apply"` under `[defaults]` in the shared `kit.toml` to sync skill additions and updates across machines without individual approval requests. A machine can override that choice with `skills = "ask"` under its own `[policy]`. This policy applies only to skills; hooks and settings keep their existing approval rules. Existing checks, pins, disabled items, and local-edit protection still apply. Obsolete incoming skill-approval requests close automatically when the skill is accepted by policy. Invalid shared policy values are reported before installation; sync preserves installed configuration and can fetch a corrected repository version on a later run.
 
+### Policy for every machine
+
+A `[policy]` table in the shared `kit.toml` sets rows for every machine at once. Its rows replace each machine's own rows, including rows the machine file sets explicitly:
+
+```toml
+[policy]
+skills = "apply"
+new_items = "apply"
+code_changes = "apply"
+other_changes = "apply"
+tool_updates = "apply"
+```
+
+The table can set only `skills`, `new_items`, `code_changes`, `other_changes`, and `tool_updates`. It can never set `outgoing` or `approval`, which stay with each machine. A machine that should keep its own rows sets `repository_policy = "ignore"` under its own `[policy]`; the default is `"follow"`.
+
+The order, with each step replacing the one before it: the built-in defaults, `defaults.skills` in `kit.toml`, the machine file's `[policy]` rows, and then the `[policy]` rows of `kit.toml` unless the machine ignores them. Disabled and pinned items stay as they are under any policy, so an item declined earlier stays off until you enable it. A synced hook still installs only after its tests pass on the machine. A removal, including the removal of a hook, follows `other_changes`, not `code_changes`.
+
+When a sync brings a changed `[policy]` table, changes held under the earlier rows install in the same sync, and their held entries and alerts close. A `tool_updates` row takes effect one sync later, because each run decides whether to update itself before it fetches the config repo.
+
+A `kit.toml` whose `policy` is not one table, or that sets an unknown row, a row it may not set, or a value a row does not accept, is refused before anything installs, with the file and the key named. Each machine then ignores the whole `[policy]` table, including its valid rows, keeps its own rows, and can still fetch the correction. A misspelled row in a machine file is accepted, so it cannot stop that machine from syncing, but `status` and `doctor` name it. `status` and `doctor` show each row's value and where it came from.
+
+An edit to the `[policy]` table in a machine's config repo checkout is committed and pushed at the next sync, like any other checkout edit that passes the checks, with no approval step; the `outgoing` setting does not apply to it. Anyone who can push to the config repo can set these rows for every machine that follows them. A machine that should keep its own rows sets `repository_policy = "ignore"`.
+
 The machine file also sets this machine's projects folder and worktrees folder. When it sets no projects folder, agent-kit-sync uses a folder in the home folder named by `defaults.projects_folder_name` in `kit.toml`, or `Projects` when that is not set. When it sets no worktrees folder, agent-kit-sync uses a folder inside the projects folder named by `defaults.worktrees_folder_name`, or `_worktrees` when that is not set (`.worktrees` on Windows). `agent-kit-sync doctor` shows each folder it uses this way.
 
 The worktrees name is a child directory: with projects in `D:\Projects`, the Windows default is `D:\Projects\.worktrees`. Setup reuses existing directories and creates missing required subdirectories after you approve the parent folder. For example, a module that refers to `{{kit.projects}}/_status/state/commitments.md` needs an `_status` directory under the projects folder, with a `state` child. Setup creates those directories; their absence is not a reason to disable the module. Existing contents are preserved. Creating directories does not restore the referenced data files; setup uses a documented initializer where one exists and reports any actual feature limitation separately.
 
-An override changes one module or item on this machine only:
-
 Declining a new item disables it on this machine. Later syncs leave disabled modules and items out of incoming approval requests and close any earlier incoming request for them. Saved local edits still wait for their own decision. Enabling a previously declined item asks for approval again before its first installation when `new_items = "ask"`.
+
+An override changes one module or item on this machine only:
 
 | Command | Effect |
 |---|---|
@@ -290,7 +314,7 @@ A local module has the same layout as any module, lives in `~/.agent-kit-sync/lo
 
 ## Updates to agent-kit-sync itself
 
-Each sync fetches this repository's main branch. A new version is installed beside the running one and runs a self-test, and only then becomes current; a failing version is never used. The two previous versions are kept. Set `tool_updates = "ask"` to approve each update with `agent-kit-sync update --apply`, or `"pin"` to stay where you are.
+Each sync fetches this repository's main branch. A new version is installed beside the running one and runs a self-test, and only then becomes current; a failing version is never used. The two previous versions are kept. Set `tool_updates = "ask"` to approve each update with `agent-kit-sync update --apply`, or `"pin"` to stay where you are. A `tool_updates` row in the config repo's `[policy]` table replaces the machine's own row, but only a version that knows that table reads it. A machine whose own row is `"ask"` or `"pin"` and that runs an older version therefore needs `agent-kit-sync update --apply` once; after that it follows the config repo's row.
 
 ## When something goes wrong
 
@@ -298,7 +322,7 @@ An alert appears in three places at once: a desktop notification, one line shown
 
 | Command | Use |
 |---|---|
-| `agent-kit-sync status` | Open alerts, held changes, skipped modules, file sizes, and items not in your config repo |
+| `agent-kit-sync status` | Each policy row and where it came from, open alerts, held changes, skipped modules, file sizes, and items not in your config repo |
 | `agent-kit-sync held` | Each held change and its choices |
 | `agent-kit-sync held resolve ID CHOICE` | Apply a choice |
 | `agent-kit-sync doctor` | Check prerequisites, registrations, and Codex approvals |
@@ -348,7 +372,9 @@ Code reaches your machines in four ways:
 - This repository's main branch reaches every machine with `tool_updates = "apply"`. Changes go through pull requests, and pull requests from anyone but the owner need the owner's approval. Relevant local checks and independent review with fresh context are the default before merging. Hosted tests run only when explicitly requested and are not required to merge; other branch protections still apply. See [CONTRIBUTING.md](CONTRIBUTING.md).
 - A plugin enabled by a synced setting is installed and updated by its agent app, outside agent-kit-sync's checks.
 
-Your protections are the checks, the policy settings `code_changes`, `outgoing`, `tool_updates`, and `approval`, the blocklist, and the public repository warning. Each app's own hooks screen shows only the dispatcher, so it does not show synced hook code. agent-kit-sync stores no token or password; Git uses your machine's own credentials.
+Your protections are the checks, the policy settings `code_changes`, `outgoing`, `tool_updates`, and `approval`, the blocklist, and the public repository warning.
+
+A `[policy]` table in `kit.toml` removes the per-machine protections of the rows it sets on every machine that follows it. Each row governs its own kind of code, and code then installs and runs on those machines without approval: `new_items = "apply"` covers every new item, including new hooks and scripts, except a skill when the `skills` row is set, because a skill then follows `skills`; `code_changes = "apply"` covers changes to existing hooks, scripts, and other code; `skills = "apply"` covers new and changed skills, including the scripts inside them, whatever `new_items` and `code_changes` say. Only a hook has to pass its tests on a machine before it installs there; scripts are not tested. `other_changes = "apply"` covers text changes and removals. With `tool_updates = "apply"`, every merge to this repository's main branch runs on those machines after its self-test. A removal, including the removal of a hook, follows `other_changes`. The table can never set `outgoing` or `approval`, so each machine still decides what leaves it and how held changes are approved. An edit to the table in any machine's config repo checkout is committed and pushed at the next sync with no approval step, like any other checkout edit that passes the checks, and anyone who can push to the config repo can set these rows for every machine that follows them. To keep a machine's own rows, set `repository_policy = "ignore"` under `[policy]` in its `machine.toml`. A machine that runs a version older than the `[policy]` table and has its own `tool_updates` row set to `ask` or `pin` keeps that version until you run `agent-kit-sync update --apply` on it once. Each app's own hooks screen shows only the dispatcher, so it does not show synced hook code. agent-kit-sync stores no token or password; Git uses your machine's own credentials.
 
 ## Current limits
 

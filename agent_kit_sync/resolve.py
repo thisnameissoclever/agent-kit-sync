@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 
 from . import gitops, toml
 from .fsutil import atomic_write, prune_empty_dirs, read_or_none
-from .model import load_machine
+from .model import ConfigError, load_machine
 from .paths import Layout
 from .state import Alerts, Held, Index
 
@@ -69,6 +69,9 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
         message = handler(layout, machine, index, entry, choice)
     except Refused as refusal:
         print(str(refusal))
+        return 1
+    except ConfigError as error:
+        print(f"agent-kit-sync cannot read the config repo, so this held change stays as it is until the config repo is corrected: {error}")
         return 1
     held.remove(entry["id"])
     info = index.items.get(item_key)

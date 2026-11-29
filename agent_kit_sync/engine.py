@@ -1118,7 +1118,10 @@ class Engine:
 
     def merge_remote(self) -> None:
         self._merge_remote()
-        self.machine.policy = load_machine(self.layout).policy
+        # The merge can bring a new kit.toml [policy] table, which applies in this same sync.
+        fresh = load_machine(self.layout)
+        for name in ("policy", "policy_sources", "policy_notes", "policy_problems"):
+            setattr(self.machine, name, getattr(fresh, name))
 
     def _merge_remote(self) -> None:
         # A run started after a file write fetches at most once a minute; every other run fetches.
@@ -1266,7 +1269,9 @@ class Engine:
                 return
             if attempt == 0:
                 self.merge_remote()
-                modules = self.load_modules()[1]
+                modules = self._load_or_alert()
+                if modules is None:
+                    return  # A config repo the merge broke: keep what is installed; run() still finishes.
                 self.install(modules, incoming=True)
         self.alerts.raise_("push", "agent-kit-sync could not push because another machine keeps pushing first. The next sync will try again.", "agent-kit-sync status")
 
@@ -1398,7 +1403,7 @@ class Engine:
     def _clear_incoming_approval(self, item_key: str) -> None:
         key = f"incoming:{item_key}"
         held = self.held.by_key(key)
-        if held is None or held.get("kind") in ("new-item", "incoming"):
+        if held is None or held.get("kind") in ("new-item", "incoming", "removal"):
             if held is not None:
                 self.held.remove(held["id"])
                 self.report.held = [identifier for identifier in self.report.held if identifier != held["id"]]
@@ -1533,6 +1538,7 @@ class Engine:
             pin = self.machine.overrides.get(item_key) or self.machine.overrides.get(module_name)
             pinned = bool(pin and pin.get("kind") == "pin" and pin.get("commit"))
             if self.machine.policy["other_changes"] == "apply" and not pinned:
+                self._clear_incoming_approval(item_key)  # A removal held under an earlier policy is applied now.
                 continue
             module = next((m for m in result if m.name == module_name), None)
             old = self._item_at(Module(module_name, self.checkout / "modules" / module_name, False), item_name, pin["commit"] if pinned else info["commit"])
