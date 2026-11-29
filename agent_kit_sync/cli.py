@@ -207,22 +207,27 @@ def cmd_run_hook(args, layout: Layout) -> int:
 def cmd_status(args, layout: Layout) -> int:
     from .engine import Engine
     from .state import Alerts, Held
+    from .model import ConfigError, policy_lines
     engine = Engine(layout)
-    inventory, modules = engine.load_modules()
-    from .plan import Planner, runtimes_available
-    from .tree import Tree
-    plan = Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root)).build()
     say(f"agent-kit-sync {VERSION} on {engine.machine.name}; apps: {', '.join(engine.machine.apps) or 'none'}")
     head = gitops.head(layout.config) if (layout.config / ".git").exists() else None
     say(f"Config repo commit: {head[:12] if head else 'none'}")
-    from .model import policy_lines
     say("Policy, with where each row comes from:")
     for line in policy_lines(engine.machine) + engine.machine.policy_notes:
         say(line)
     for line in engine.machine.policy_problems:
         say(f"Policy problem: {line}")
+    try:
+        _inventory, modules = engine.load_modules()
+    except ConfigError as error:
+        # Show the rest of the status; a config repo that cannot be read still fails the command.
+        config_error, skipped = str(error), {}
+    else:
+        from .plan import Planner
+        from .tree import Tree
+        config_error, skipped = None, Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root)).build().skipped
     say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine.index.blocks)}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
-    for name, reason in sorted(plan.skipped.items()):
+    for name, reason in sorted(skipped.items()):
         say(f"Skipped module {name}: {reason}")
     from .plan import INSTRUCTION_FILES
     for app, file_name in INSTRUCTION_FILES.items():
@@ -249,6 +254,9 @@ def cmd_status(args, layout: Layout) -> int:
             say(f"  {path}")
         if len(unsynced) > 30:
             say(f"  ... and {len(unsynced) - 30} more")
+    if config_error:
+        say(f"Problem: agent-kit-sync cannot read the config repo, so nothing installs until it is corrected: {config_error}")
+        return 1
     return 0
 
 

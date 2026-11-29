@@ -55,6 +55,65 @@ class RepositoryPolicyModelTests(unittest.TestCase):
         with as_home(self.home):
             return load_machine(self.layout)
 
+    def test_a_policy_value_that_is_not_one_table_is_refused_and_reported(self):
+        for label, text, shape in (
+            ("array of tables", 'format = 2\n[[modules]]\nname = "work"\n[[policy]]\noutgoing = "push"\n', "an array of tables ([[policy]])"),
+            ("plain value", 'format = 2\npolicy = "apply"\n[[modules]]\nname = "work"\n', "the value 'apply'"),
+        ):
+            with self.subTest(shape=label):
+                self.write(None, ASK)
+                (self.layout.config / "kit.toml").write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(ConfigError, r"kit\.toml.*policy must be one table"):
+                    load_inventory(self.layout.config)
+                machine = self.load()
+                self.assertEqual(machine.policy["code_changes"], "ask")
+                problems = " ".join(machine.policy_problems)
+                self.assertIn("policy must be one table", problems)
+                self.assertIn(shape, problems)
+                self.assertIn("ignores the whole [policy] table", problems)
+
+    def test_a_bad_table_arriving_in_the_push_retry_merge_is_alerted_not_raised(self):
+        from agent_kit_sync.engine import Engine
+        self.write({"code_changes": "apply"}, ASK)
+        (self.layout.config / ".git").mkdir()
+        with as_home(self.home):
+            engine = Engine(self.layout)
+
+            def merged(*args, **kwargs):
+                (self.layout.config / "kit.toml").write_text(kit({"outgoing": "push"}), encoding="utf-8")
+                return type("Result", (), {"returncode": 0, "stdout": b""})()
+            with mock.patch("agent_kit_sync.engine.gitops.head", return_value="local"), mock.patch("agent_kit_sync.engine.gitops.rev", side_effect=["old-remote", "new-remote"]), \
+                    mock.patch("agent_kit_sync.engine.gitops.upstream", return_value="origin/main"), \
+                    mock.patch("agent_kit_sync.engine.gitops.is_ancestor", side_effect=lambda repo, first, second: first == "local" and second == "new-remote"), \
+                    mock.patch("agent_kit_sync.engine.gitops.push", side_effect=[False, True]) as push, mock.patch("agent_kit_sync.engine.gitops.branch", return_value="main"), \
+                    mock.patch("agent_kit_sync.engine.gitops.fetch"), mock.patch("agent_kit_sync.engine.gitops.run", side_effect=merged), \
+                    mock.patch.object(engine, "_set_aside_uncommitted"), mock.patch.object(engine, "install") as install:
+                engine.push()
+        self.assertEqual(push.call_count, 1)
+        install.assert_not_called()
+        self.assertTrue(any("policy.outgoing" in error for error in engine.report.errors))
+        self.assertIn("config", [alert["key"] for alert in engine.alerts.open()])
+        self.assertEqual(engine.machine.policy["code_changes"], "ask")
+
+    def test_held_resolve_and_test_report_a_bad_kit_toml_without_a_traceback(self):
+        from agent_kit_sync.resolve import resolve
+        from agent_kit_sync.state import Held
+        from agent_kit_sync.testing import run_module_tests
+        self.write({"outgoing": "push"}, ASK)
+        with as_home(self.home):
+            entry = Held(self.layout).add("incoming:work/one", "incoming", "A change.", ["apply", "decline"], item_key="work/one")
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(resolve(self.layout, entry["id"], "apply"), 1)
+            self.assertIn("cannot read the config repo", out.getvalue())
+            self.assertIn("policy.outgoing", out.getvalue())
+            self.assertIsNotNone(Held(self.layout).find(entry["id"]))
+            out = io.StringIO()
+            with redirect_stdout(out):
+                self.assertEqual(run_module_tests(self.layout), 1)
+            self.assertIn("cannot read the config repo", out.getvalue())
+            self.assertIn("policy.outgoing", out.getvalue())
+
     def test_repository_rows_override_explicit_machine_ask(self):
         self.write(ALL_APPLY, dict(ASK, outgoing="ask", approval="terminal"))
         machine = self.load()
@@ -195,15 +254,17 @@ class RepositoryPolicySyncTests(TwoMachines):
         self.assertNotIn("Rule two.", a.read(".claude", "CLAUDE.md"))
 
     def test_disabled_and_pinned_items_stay_under_repository_apply(self):
-        self.seed_work(["one", "two"])
+        self.seed_work(["one", "two", "three"])
         a = self.machine("a", policy=dict(ASK, new_items="apply"))
         a.sync()
         head = git(a.layout.config, "rev-parse", "HEAD").strip()
         a.write_machine(dict(a.machine_data(), overrides={"work/one": {"kind": "disable"}, "work/two": {"kind": "pin", "commit": head}}))
-        self.seed_files({"kit.toml": kit(ALL_APPLY), "modules/work/sections/two.md": "Rule two, changed.\n"}, "change two and apply all")
+        self.seed_files({"kit.toml": kit(ALL_APPLY), "modules/work/sections/two.md": "Rule two, changed.\n",
+                         "modules/work/sections/three.md": "Rule three, changed.\n"}, "change two and three and apply all")
         engine, report = a.sync()
         self.assertEqual(report.errors, [])
         text = a.read(".claude", "CLAUDE.md")
+        self.assertIn("Rule three, changed.", text)  # The repository rows applied in this sync: this machine's own rows ask.
         self.assertNotIn("Rule one.", text)
         self.assertIn("Rule two.", text)
         self.assertNotIn("Rule two, changed.", text)
@@ -288,6 +349,113 @@ class RepositoryPolicySyncTests(TwoMachines):
         self.assertEqual(report.errors, [])
         self.assertIn("[policy]", git(self.remote, "show", "main:kit.toml"))
         self.assertEqual(engine.held.all(), [])
+
+    def status_and_doctor(self, machine):
+        from agent_kit_sync import cli, commands
+        with machine.env():
+            out = io.StringIO()
+            with redirect_stdout(out):
+                status_code = cli.cmd_status(SimpleNamespace(), machine.layout)
+            status = out.getvalue()
+            out = io.StringIO()
+            with redirect_stdout(out), mock.patch.object(commands, "_dry_dispatch", return_value=(0, "")), mock.patch("agent_kit_sync.register.claude_version", return_value=None):
+                doctor_code = commands.cmd_doctor(SimpleNamespace(), machine.layout)
+            doctor = out.getvalue()
+        return status_code, status, doctor_code, doctor
+
+    def test_every_bad_shape_is_refused_by_sync_and_reported_by_status_and_doctor(self):
+        modules = '[[modules]]\nname = "work"\n'
+        shapes = {
+            "unknown key": ('[policy]\nnew_item = "apply"\n', "policy.new_item"),
+            "forbidden key": ('[policy]\noutgoing = "push"\n', "policy.outgoing"),
+            "invalid value": ('[policy]\ncode_changes = "always"\n', "policy.code_changes"),
+            "table value": ('[policy]\ncode_changes = { mode = "apply" }\n', "policy.code_changes"),
+            "list value": ('[policy]\ncode_changes = ["apply"]\n', "policy.code_changes"),
+            "array of tables": ('[[policy]]\ncode_changes = "apply"\n', "an array of tables ([[policy]])"),
+            "plain value": ('policy = "apply"\n', "the value 'apply'"),
+        }
+        self.seed_work(["one"])
+        a = self.machine("a", policy=dict(ASK, new_items="apply"))
+        a.sync()
+        installed = a.read(".claude", "CLAUDE.md")
+        for number, (label, (table, problem)) in enumerate(shapes.items()):
+            with self.subTest(shape=label):
+                self.seed_files({"kit.toml": "format = 2\n" + table + modules, "modules/work/sections/one.md": f"Rule one, version {number}.\n"}, label)
+                engine, report = a.sync()
+                self.assertTrue(any("kit.toml" in error and problem in error for error in report.errors), report.errors)
+                self.assertEqual(a.read(".claude", "CLAUDE.md"), installed)
+                self.assertEqual(engine.machine.policy["code_changes"], "ask")
+                status_code, status, doctor_code, doctor = self.status_and_doctor(a)
+                self.assertEqual(status_code, 1)
+                for output in (status, doctor):
+                    self.assertIn("code_changes = ask (this machine's machine.toml)", output)
+                    self.assertIn(problem, output)
+                    self.assertIn("ignores the whole [policy] table", output)
+                self.assertIn("Problem: agent-kit-sync cannot read the config repo", status)
+                self.assertIn("Installed copies:", status)
+                self.assertEqual(doctor_code, 1)
+
+    def test_status_and_doctor_show_unset_skills_and_repository_policy_rows(self):
+        self.seed_work(["one"])
+        a = self.machine("a", policy={"new_items": "apply", "outgoing": "push"})
+        a.sync()
+        _code, status, _doctor_code, doctor = self.status_and_doctor(a)
+        for output in (status, doctor):
+            self.assertIn("repository_policy = follow (default)", output)
+            self.assertIn("skills = not set, so new_items, code_changes, and other_changes decide skills (default)", output)
+
+    def test_update_without_apply_uses_the_merged_row_and_honors_the_opt_out(self):
+        from agent_kit_sync import commands
+        self.seed_work(["one"])
+        for machine_name, extra, expected in (("follows", {}, "apply"), ("ignores", {"repository_policy": "ignore"}, "ask")):
+            with self.subTest(machine=machine_name):
+                a = self.machine(machine_name, policy=dict(ASK, new_items="apply", tool_updates="ask", **extra))
+                a.sync()
+                self.seed_files({"kit.toml": kit({"tool_updates": "apply"})}, f"tool updates for {machine_name}")
+                a.sync()
+                with a.env(), redirect_stdout(io.StringIO()), mock.patch("agent_kit_sync.selfupdate.update", return_value=("current", "x")) as update:
+                    commands.cmd_update(SimpleNamespace(apply=False), a.layout)
+                self.assertEqual(update.call_args[0][1], expected)
+                self.seed_files({"kit.toml": kit()}, "reset")
+
+    def test_merge_refreshes_where_each_row_comes_from(self):
+        self.seed_work(["one"])
+        a = self.machine("a", policy=dict(ASK, new_items="apply"))
+        engine, _report = a.sync()
+        self.assertIn("machine.toml", engine.machine.policy_sources["code_changes"])
+        self.seed_files({"kit.toml": kit({"code_changes": "apply"})}, "apply code")
+        engine, _report = a.sync()
+        self.assertIn("config repo kit.toml [policy]", engine.machine.policy_sources["code_changes"])
+        self.assertTrue(any("code_changes" in note for note in engine.machine.policy_notes))
+        self.assertEqual(engine.machine.policy_problems, [])
+        self.seed_files({"kit.toml": kit({"code_changes": "always"})}, "bad row")
+        engine, _report = a.sync()
+        self.assertIn("machine.toml", engine.machine.policy_sources["code_changes"])
+        self.assertTrue(any("policy.code_changes" in problem for problem in engine.machine.policy_problems))
+
+    def test_first_sync_after_the_table_is_removed_uses_the_machine_rows(self):
+        self.seed_work(["one"], ALL_APPLY)
+        a = self.machine("a", policy=ASK)
+        a.sync()
+        self.assertIn("Rule one.", a.read(".claude", "CLAUDE.md"))
+        self.seed_files({"kit.toml": kit(), "modules/work/sections/one.md": "Rule one, changed.\n"}, "remove the table")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(engine.machine.policy["other_changes"], "ask")
+        self.assertIn("machine.toml", engine.machine.policy_sources["other_changes"])
+        self.assertEqual([h["kind"] for h in engine.held.all()], ["incoming"])
+        self.assertNotIn("Rule one, changed.", a.read(".claude", "CLAUDE.md"))
+
+    def test_held_item_stays_held_on_a_machine_that_ignores_the_table(self):
+        self.seed_work(["one"])
+        a = self.machine("a", policy=dict(ASK, repository_policy="ignore"))
+        engine, _report = a.sync()
+        self.assertEqual([h["kind"] for h in engine.held.all()], ["new-item"])
+        self.seed_files({"kit.toml": kit(ALL_APPLY)}, "apply all")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual([h["kind"] for h in engine.held.all()], ["new-item"])
+        self.assertNotIn("Rule one.", a.read(".claude", "CLAUDE.md"))
 
 
 if __name__ == "__main__":

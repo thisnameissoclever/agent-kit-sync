@@ -155,8 +155,13 @@ def run_module_tests(layout, only: Optional[str] = None) -> int:
     from .paths import os_name
     from .state import Held
     from .tree import Tree
+    from .model import ConfigError
     engine = Engine(layout)
-    _inv, modules = engine.load_modules()
+    try:
+        _inv, modules = engine.load_modules()
+    except ConfigError as error:
+        sys.stdout.write(f"failed: agent-kit-sync cannot read the config repo, so no module tests ran: {error}\n")
+        return 1
     held_items = {e.get("item_key") for e in Held(layout).all() if e["kind"] in ("new-item", "incoming")}
     failures = 0
     for module in modules:

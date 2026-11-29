@@ -201,7 +201,7 @@ def load_inventory(root: Path) -> Inventory:
         raise ConfigError(f"{path}: defaults must be a table")
     if defaults.get("skills") is not None and defaults["skills"] not in POLICY_VALUES["skills"]:
         raise ConfigError(f"{path}: defaults.skills must be apply or ask")
-    problems = repository_policy_problems(data.get("policy", {}))
+    problems = repository_policy_problems(data.get("policy"))
     if problems:
         raise ConfigError(f"{path}: " + "; ".join(problems))
     modules = []
@@ -267,16 +267,17 @@ def folder_name(value) -> Optional[str]:
     return text
 
 
-def _kit_table(layout: Layout, name: str) -> dict:
+def _kit_value(layout: Layout, name: str):
+    """The raw value of a top-level key of the config repo's kit.toml, or None when it is absent or unreadable."""
     try:
-        table = toml.load_file(layout.config / "kit.toml").get(name, {})
+        return toml.load_file(layout.config / "kit.toml").get(name)
     except (OSError, toml.TOMLDecodeError, ValueError, UnicodeDecodeError):
-        return {}
-    return table if isinstance(table, dict) else {}
+        return None
 
 
 def kit_defaults(layout: Layout) -> dict:
-    return _kit_table(layout, "defaults")
+    defaults = _kit_value(layout, "defaults")
+    return defaults if isinstance(defaults, dict) else {}
 
 
 def repository_row_problem(key, value) -> Optional[str]:
@@ -290,10 +291,14 @@ def repository_row_problem(key, value) -> Optional[str]:
     return None
 
 
-def repository_policy_problems(table) -> List[str]:
-    if not isinstance(table, dict):
-        return ["policy must be a table"]
-    return [problem for problem in (repository_row_problem(key, value) for key, value in table.items()) if problem]
+def repository_policy_problems(value) -> List[str]:
+    """Everything wrong with the raw `policy` value of kit.toml; empty when it can be used."""
+    if value is None:
+        return []
+    if not isinstance(value, dict):
+        shape = "an array of tables ([[policy]])" if isinstance(value, list) else f"the value {value!r}"
+        return [f"policy must be one table, written [policy] with rows such as code_changes = \"apply\" under it, but kit.toml has {shape}"]
+    return [problem for problem in (repository_row_problem(key, row) for key, row in value.items()) if problem]
 
 
 def default_folders(layout: Layout, projects: Optional[Path] = None) -> Dict[str, Path]:
@@ -387,7 +392,7 @@ def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
             problems.append(f"{path} sets policy {key}, which agent-kit-sync does not know, so it has no effect. Check its spelling; the opt-out from the config repo's policy is repository_policy = \"ignore\".")
         policy[key] = value
         sources[key] = "this machine's machine.toml"
-    repository = _kit_table(layout, "policy")
+    repository = _kit_value(layout, "policy")
     if policy.get("repository_policy", "follow") == "ignore":
         if repository:
             notes.append(f"This machine ignores the config repo's [policy] table, because {path} sets repository_policy = \"ignore\".")
@@ -397,7 +402,7 @@ def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
         problems.extend(f"kit.toml: {problem}." for problem in refused)
         problems.append("Because of that, this machine ignores the whole [policy] table of kit.toml and keeps its own rows until the config repo is corrected.")
         return policy, sources, notes, problems
-    for key, value in repository.items():
+    for key, value in (repository or {}).items():
         if key in rows and rows[key] != value:
             sources[key] = f"config repo kit.toml [policy]; this machine's own row says {rows[key]}"
             notes.append(f"The config repo's [policy] sets {key} = {value}, which replaces this machine's own row ({rows[key]}). Set repository_policy = \"ignore\" in {path} to keep this machine's rows.")
@@ -408,8 +413,15 @@ def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
 
 
 def policy_lines(machine: Machine) -> List[str]:
-    """One line per policy row with its value and where it came from, for `status` and `doctor`."""
-    return [f"  {key} = {value} ({machine.policy_sources.get(key, 'default')})" for key, value in sorted(machine.policy.items()) if key in POLICY_VALUES]
+    """One line per policy row with its value and where it came from, for `status` and `doctor`.
+
+    Rows no file sets are shown too: `repository_policy` as follow, and `skills` as left to the
+    rows for new items and changes, which is what an unset `skills` row means.
+    """
+    shown = dict(machine.policy)
+    shown.setdefault("repository_policy", "follow")
+    shown.setdefault("skills", "not set, so new_items, code_changes, and other_changes decide skills")
+    return [f"  {key} = {value} ({machine.policy_sources.get(key, 'default')})" for key, value in sorted(shown.items()) if key in POLICY_VALUES]
 
 
 def module_applies(module: Module, machine: Machine, runtimes: Dict[str, bool]) -> Optional[str]:

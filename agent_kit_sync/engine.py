@@ -1269,7 +1269,9 @@ class Engine:
                 return
             if attempt == 0:
                 self.merge_remote()
-                modules = self.load_modules()[1]
+                modules = self._load_or_alert()
+                if modules is None:
+                    return  # A config repo the merge broke: keep what is installed; run() still finishes.
                 self.install(modules, incoming=True)
         self.alerts.raise_("push", "agent-kit-sync could not push because another machine keeps pushing first. The next sync will try again.", "agent-kit-sync status")
 
