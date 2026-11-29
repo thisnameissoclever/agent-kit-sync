@@ -296,6 +296,9 @@ class Engine:
     def forced(self, item_key: str) -> bool:
         return bool(self.index.items.get(item_key, {}).get("force"))
 
+    def _disabled_here(self, item_key: str) -> bool:
+        return any(self.machine.overrides.get(key, {}).get("kind") == "disable" for key in (item_key.split("/", 1)[0], item_key))
+
     def frozen(self, item_key: str) -> bool:
         info = self.index.items.get(item_key, {})
         frozen = info.get("frozen")
@@ -315,7 +318,8 @@ class Engine:
             current = read_or_none(path)
             module, item = item_key.split("/", 1)
             if current is None:
-                changes.append(LocalChange("delete", item_key, module, item, entry["app"], copy_key, path))
+                if not self._disabled_here(item_key):  # Install removes a disabled item's copies; a missing one is no deletion.
+                    changes.append(LocalChange("delete", item_key, module, item, entry["app"], copy_key, path))
             elif sha256(current) != entry["hash"]:
                 found = sha256(current)
                 if entry.get("render_kind", "copy") != "copy":
@@ -342,7 +346,7 @@ class Engine:
                     continue
                 module, item = entry["item_key"].split("/", 1)
                 if entry["key"] not in blocks:
-                    if text is not None:
+                    if text is not None and not self._disabled_here(entry["item_key"]):
                         changes.append(LocalChange("section-delete", entry["item_key"], module, item, app, block_key, path))
                     continue
                 present.setdefault(entry["item_key"], set()).add(app)
@@ -450,9 +454,7 @@ class Engine:
             module = modules.get(item_key.split("/", 1)[0])
             # An item that comes with agent-kit-sync itself has no config repo entry to delete.
             choices = ["restore", "disable-here"] if module is not None and module.source == "builtin" else ["restore", "delete-everywhere", "disable-here"]
-            # The missing copies, so that restore writes them again and leaves the others, and any edit made to them, as they are.
-            missing = sorted(c.copy_key for c in changes if c.item_key == item_key and c.kind in ("delete", "section-delete"))
-            entry = self.held.add(f"deletion:{item_key}", "deletion", summary, choices, item_key=item_key, missing=missing)
+            entry = self.held.add(f"deletion:{item_key}", "deletion", summary, choices, item_key=item_key)
             self.index.items.setdefault(item_key, {})["frozen"] = entry["id"]
             self.report.held.append(entry["id"])
         messages = []

@@ -498,6 +498,129 @@ class EditBeatsDeletionTests(SectionMachines):
         self.assertIn("Write plainly and briefly.", rule.read_text(encoding="utf-8"))
 
 
+class RestoreTests(SectionMachines):
+    """`restore` on a held deletion, when copies changed after the hold was made."""
+
+    def assert_settled(self, machine, item="plain"):
+        for _ in range(2):
+            engine, report = machine.sync()
+            self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+            self.assertEqual(engine.held.all(), [])
+        self.assertIn(f'name = "{item}"', self.remote_manifest())
+
+    def held_plain(self):
+        self.standard_config()
+        a = self.machine("a")
+        a.sync()
+        before = a.read(".claude", "CLAUDE.md")
+        drop_block(a, a.path(".claude", "CLAUDE.md"))
+        engine, _report = a.sync()
+        return a, self.deletion_holds(engine)[0], before
+
+    def assert_both_blocks_once(self, machine):
+        for parts in ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md")):
+            self.assertEqual(machine.read(*parts).count(BEGIN.format(key="writing/plain")), 1, parts)
+            self.assertIn("Write plainly.", machine.read(*parts))
+
+    def test_restore_after_the_other_block_is_lost_without_a_sync_writes_both_back(self):
+        a, hold, _before = self.held_plain()
+        drop_block(a, a.path(".codex", "AGENTS.md"))
+        self.resolve(a, hold, "restore")
+        _engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assert_both_blocks_once(a)
+        self.assert_settled(a)
+
+    def test_restore_after_the_other_block_is_lost_and_synced_writes_both_back(self):
+        a, hold, _before = self.held_plain()
+        drop_block(a, a.path(".codex", "AGENTS.md"))
+        _engine, report = a.sync()
+        self.assertEqual(report.deletions, [])
+        self.resolve(a, hold, "restore")
+        _engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assert_both_blocks_once(a)
+        self.assert_settled(a)
+
+    def test_restore_after_the_block_was_put_back_by_hand(self):
+        a, hold, before = self.held_plain()
+        a.write(a.path(".claude", "CLAUDE.md"), before)
+        self.resolve(a, hold, "restore")
+        _engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assert_both_blocks_once(a)
+        self.assert_settled(a)
+
+    def test_restore_keeps_an_edit_to_the_kept_copy_and_settles(self):
+        a, hold, _before = self.held_plain()
+        codex = a.path(".codex", "AGENTS.md")
+        a.write(codex, codex.read_text(encoding="utf-8").replace("Write plainly.", "Write plainly and briefly."))
+        self.resolve(a, hold, "restore")
+        _engine, report = a.sync()
+        self.assertEqual((report.errors, report.edits, report.deletions), ([], ["writing/plain"], []))
+        self.assertIn("Write plainly and briefly.", a.read(".claude", "CLAUDE.md"))
+        self.assert_settled(a)
+
+    def test_a_hold_with_only_the_fields_of_older_versions_restores(self):
+        a, hold, _before = self.held_plain()
+        self.assertEqual(set(hold), {"id", "key", "kind", "summary", "choices", "time", "files", "item_key"})
+        self.resolve(a, hold, "restore")
+        _engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assert_both_blocks_once(a)
+        self.assert_settled(a)
+
+    def test_restore_of_a_skill_whose_other_copy_was_lost_during_the_hold_installs_it_again(self):
+        import shutil
+        from pathlib import Path
+        self.standard_config()
+        a = self.machine("a")
+        engine, _report = a.sync()
+        others = [Path(e["path"]) for k, e in engine.index.copies.items() if e["item_key"] == "writing/review" and not k.startswith("claude|")]
+        self.assertTrue(others)
+        shutil.rmtree(a.path(".claude"))
+        engine, _report = a.sync()
+        hold = self.deletion_holds(engine, "writing/review")[0]
+        for path in others:
+            path.unlink()
+        _engine, report = a.sync()
+        self.assertEqual(report.deletions, [])
+        a.path(".claude").mkdir(exist_ok=True)
+        for entry in engine.held.all():
+            if "restore" in entry["choices"]:
+                self.resolve(a, entry, "restore")
+        _engine, report = a.sync()
+        self.assertEqual((report.deletions, report.errors), ([], []))
+        self.assertTrue(a.path(".claude", "skills", "review", "SKILL.md").is_file())
+        self.assertTrue(all(path.is_file() for path in others))
+        self.assert_settled(a, "review")
+
+
+class DisabledItemTests(SectionMachines):
+    def test_block_of_a_disabled_section_lost_later_is_not_a_deletion(self):
+        # The markers in CLAUDE.md stop pairing up, the section is disabled here, so its record in
+        # CLAUDE.md is left behind; the user then fixes the file and removes the block.
+        from agent_kit_sync import toml
+        self.standard_config()
+        a = self.machine("a")
+        a.sync()
+        claude = a.path(".claude", "CLAUDE.md")
+        stray = "\n<!-- agent-kit-sync begin writing/stray -->\nhalf\n"
+        a.write(claude, claude.read_text(encoding="utf-8") + stray)
+        a.sync()
+        data = toml.load_file(a.layout.machine_file)
+        data.setdefault("overrides", {})["writing/plain"] = {"kind": "disable"}
+        a.write_machine(data)
+        a.sync()
+        a.write(claude, claude.read_text(encoding="utf-8").replace(stray, ""))
+        drop_block(a, claude)
+        engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assertIn('name = "plain"', self.remote_manifest())
+        engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held), ([], []))
+
+
 class BuiltinDeletionGuardTests(SectionMachines):
     def test_held_deletion_of_a_builtin_item_does_not_offer_delete_everywhere(self):
         import shutil

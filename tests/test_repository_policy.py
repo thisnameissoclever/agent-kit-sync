@@ -588,6 +588,24 @@ class UnreadableKitTomlTests(TwoMachines):
         self.assertIn("Rule one, changed.", self.a.read(".claude", "CLAUDE.md"))
         self.assertFalse([p for p in engine.machine.policy_problems if "cannot be read" in p])
 
+    def test_add_to_a_new_module_reports_a_kit_toml_that_is_not_utf8(self):
+        # Through cli.main, the path `agent-kit-sync add` takes.
+        from agent_kit_sync import cli
+        (self.a.layout.config / "kit.toml").write_bytes(self.BAD["not UTF-8"])
+        skill = self.a.home / "draft"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: draft\ndescription: Drafts\n---\nDraft it.\n", encoding="utf-8")
+        out = io.StringIO()
+        with self.a.env(), redirect_stdout(out):
+            code = cli.main(["add", str(skill), "--module", "fresh"])
+        self.assertNotEqual(code, 0)
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(str(self.a.layout.config / "kit.toml"), lines[0])
+        self.assertIn("cannot be read", lines[0])
+        self.assertIn("can't decode", lines[0])
+        self.assertFalse((self.a.layout.config / "modules" / "fresh").exists())
+
     def test_merge_that_keeps_an_edited_item_reports_a_kit_toml_that_is_not_utf8(self):
         # Another machine deletes a section and breaks kit.toml while this machine edits the section:
         # the merge keeps the edit and puts back the module.toml entry, which reads kit.toml.

@@ -116,15 +116,18 @@ def _module_root(layout: Layout, module: str, local: bool) -> Path:
 
 
 def _ensure_module(layout: Layout, module: str, local: bool) -> Path:
-    from .model import check_name
+    from .model import ConfigError, check_name
     check_name(module, "module name")
     root = _module_root(layout, module, local)
     manifest = root / "module.toml"
     if not manifest.exists():
+        kit = layout.config / "kit.toml"
+        try:
+            text = kit.read_text(encoding="utf-8") if kit.exists() and not local else "format = 1\n"
+        except (OSError, UnicodeDecodeError) as error:
+            raise ConfigError(f"{kit} cannot be read, so module {module} cannot be added to it: {error}") from None
         atomic_write(manifest, f'description = ""\n'.encode("utf-8"))
         if not local:
-            kit = layout.config / "kit.toml"
-            text = kit.read_text(encoding="utf-8") if kit.exists() else "format = 1\n"
             if not re.search(r'^name\s*=\s*"' + re.escape(module) + '"', text, re.M):
                 text = tomledit.append_entry(text, "modules", {"name": module})
                 atomic_write(kit, text.encode("utf-8"))
@@ -155,7 +158,12 @@ def cmd_add(args, layout: Layout) -> int:
         say(f"{source} does not exist.")
         return 2
     kind = args.kind or guess_kind(source)
-    root = _ensure_module(layout, args.module, args.local)
+    from .model import ConfigError
+    try:
+        root = _ensure_module(layout, args.module, args.local)
+    except ConfigError as error:
+        say(f"agent-kit-sync: {error}")
+        return 1
     manifest = root / "module.toml"
     text = manifest.read_text(encoding="utf-8")
     if kind == "skill":
