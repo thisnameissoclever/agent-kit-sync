@@ -868,6 +868,53 @@ class UpstreamDeletionDuringHoldTests(SectionMachines):
         self.assertNotIn('name = "plain"', self.remote_manifest())
 
 
+    def test_partial_hold_with_an_ask_policy_becomes_a_removal_waiting_for_approval(self):
+        # Probe p9: the deletion hold closes, and the upstream deletion is held as a removal.
+        self.standard_config()
+        a = self.machine("a", policy={"new_items": "apply", "code_changes": "apply", "other_changes": "ask"})
+        b = self.machine("b")
+        a.sync()
+        b.sync()
+        drop_block(a, a.path(".claude", "CLAUDE.md"))
+        engine, _report = a.sync()
+        self.assertEqual(len(self.deletion_holds(engine)), 1)
+        drop_block(b, b.path(".claude", "CLAUDE.md"))
+        drop_block(b, b.path(".codex", "AGENTS.md"))
+        _engine, report = b.sync()
+        self.assertEqual(report.deletions, ["writing/plain"])
+        engine, report = a.sync()
+        self.assertEqual((report.deletions, report.errors), ([], []))
+        self.assertEqual(self.deletion_holds(engine), [])
+        self.assertEqual([e["kind"] for e in engine.held.all() if e.get("item_key") == "writing/plain"], ["removal"])
+        self.assertIn("Write plainly.", a.read(".codex", "AGENTS.md"))
+
+    def test_delete_everywhere_after_another_machine_deleted_the_section(self):
+        self.standard_config()
+        a, b = self.machine("a"), self.machine("b")
+        a.sync()
+        b.sync()
+        drop_block(a, a.path(".claude", "CLAUDE.md"))
+        engine, _report = a.sync()
+        hold = self.deletion_holds(engine)[0]
+        drop_block(b, b.path(".claude", "CLAUDE.md"))
+        drop_block(b, b.path(".codex", "AGENTS.md"))
+        _engine, report = b.sync()
+        self.assertEqual(report.deletions, ["writing/plain"])
+        pushed = git(self.remote, "rev-parse", "main").strip()
+        self.resolve(a, hold, "delete-everywhere")
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+            self.assertEqual(engine.held.all(), [])
+        self.assertNotIn("deletions", [x["key"] for x in engine.alerts.open()])
+        log = git(self.remote, "log", "--format=%s", f"{pushed}..main")
+        self.assertNotIn("plain", log)
+        self.assertNotIn('name = "plain"', self.remote_manifest())
+        self.assertNotIn("plain", git(self.remote, "ls-tree", "-r", "--name-only", "main", "modules/writing/sections"))
+        for parts in ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md")):
+            self.assertNotIn(BEGIN.format(key="writing/plain"), a.read(*parts))
+
+
 class SkillRestoreTests(SectionMachines):
     def test_restore_keeps_an_edited_skill_copy_and_holds_it_as_a_collision(self):
         # Probe p5: restore replaces only a section's blocks; another item's edited copy is held.
