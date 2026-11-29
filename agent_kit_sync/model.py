@@ -32,6 +32,17 @@ POLICY_VALUES = {
     "outgoing": ("push", "ask-code", "ask"),
     "tool_updates": ("apply", "ask", "pin"),
     "approval": ("agent", "terminal"),
+    "repository_policy": ("follow", "ignore"),
+}
+# The rows the config repo's kit.toml [policy] table may set for every machine that follows it.
+# `outgoing`, `approval`, and `repository_policy` stay with each machine.
+REPOSITORY_POLICY_KEYS = ("skills", "new_items", "code_changes", "other_changes", "tool_updates")
+POLICY_EFFECTS = {
+    "skills": {"apply": "install new and changed skills, including their scripts, without asking", "ask": "ask before installing new and changed skills"},
+    "new_items": {"apply": "install new items from the config repo without asking", "ask": "ask before installing new items"},
+    "code_changes": {"apply": "apply code changes, such as hooks and scripts, without asking", "ask": "ask before applying code changes"},
+    "other_changes": {"apply": "apply text changes and removals without asking", "ask": "ask before applying text changes and removals"},
+    "tool_updates": {"apply": "update agent-kit-sync itself from its main branch without asking", "ask": "ask before updating agent-kit-sync", "pin": "never update agent-kit-sync"},
 }
 OVERRIDE_KINDS = ("disable", "replace", "prepend", "append", "pin")
 
@@ -197,6 +208,9 @@ def load_inventory(root: Path) -> Inventory:
         raise ConfigError(f"{path}: defaults must be a table")
     if defaults.get("skills") is not None and defaults["skills"] not in POLICY_VALUES["skills"]:
         raise ConfigError(f"{path}: defaults.skills must be apply or ask")
+    problems = repository_policy_problems(data.get("policy", {}))
+    if problems:
+        raise ConfigError(f"{path}: " + "; ".join(problems))
     modules = []
     names = set()
     for entry in data.get("modules", []):
@@ -231,6 +245,10 @@ class Machine:
     cloud: bool = False
     # Folders the machine file leaves out and that therefore come from the defaults, such as in a cloud session.
     defaulted: List[str] = field(default_factory=list)
+    # Where each policy row's value came from, and what `status` and `doctor` should say about the policy.
+    policy_sources: Dict[str, str] = field(default_factory=dict)
+    policy_notes: List[str] = field(default_factory=list)
+    policy_problems: List[str] = field(default_factory=list)
 
     @property
     def os(self) -> str:
@@ -256,12 +274,57 @@ def folder_name(value) -> Optional[str]:
     return text
 
 
-def kit_defaults(layout: Layout) -> dict:
+def _kit_table(layout: Layout, name: str) -> dict:
     try:
-        defaults = toml.load_file(layout.config / "kit.toml").get("defaults", {})
+        table = toml.load_file(layout.config / "kit.toml").get(name, {})
     except (OSError, toml.TOMLDecodeError, ValueError, UnicodeDecodeError):
         return {}
-    return defaults if isinstance(defaults, dict) else {}
+    return table if isinstance(table, dict) else {}
+
+
+def kit_defaults(layout: Layout) -> dict:
+    return _kit_table(layout, "defaults")
+
+
+def repository_row_problem(key, value) -> Optional[str]:
+    """Why kit.toml's [policy] table cannot set `key` to `value`, or None when it can."""
+    if key in ("outgoing", "approval", "repository_policy"):
+        return f"policy.{key} cannot be set in the config repo; each machine sets it in its own machine.toml"
+    if key not in REPOSITORY_POLICY_KEYS:
+        return f"policy.{key} is not a row the config repo can set; it can set {', '.join(REPOSITORY_POLICY_KEYS)}"
+    if value not in POLICY_VALUES[key]:
+        return f"policy.{key} must be one of {', '.join(POLICY_VALUES[key])}"
+    return None
+
+
+def repository_policy_problems(table) -> List[str]:
+    if not isinstance(table, dict):
+        return ["policy must be a table"]
+    return [problem for problem in (repository_row_problem(key, value) for key, value in table.items()) if problem]
+
+
+def policy_rows(kit_text: Optional[bytes]) -> Optional[dict]:
+    """The [policy] table of a kit.toml file's bytes, or None when the file cannot be read as TOML."""
+    if kit_text is None:
+        return {}
+    try:
+        table = toml.loads(kit_text.decode("utf-8")).get("policy", {})
+    except (toml.TOMLDecodeError, UnicodeDecodeError):
+        return None
+    return table if isinstance(table, dict) else {"policy": table}
+
+
+def describe_policy_change(old: dict, new: dict) -> str:
+    """Say in plain words what a change to kit.toml's [policy] table does once it is pushed."""
+    effects = []
+    for key in sorted(set(old) | set(new)):
+        if key in new and old.get(key) != new[key]:
+            effects.append(POLICY_EFFECTS.get(key, {}).get(new[key], f"use {new[key]!r} for {key}, which agent-kit-sync does not accept"))
+    removed = [key for key in sorted(old) if key not in new]
+    text = ("If pushed, this change makes every machine that follows the repository policy " + "; ".join(effects) + ".") if effects else ""
+    for key in removed:
+        text += f" The config repo stops setting {key}, so each machine's own {key} row applies again."
+    return text.strip()
 
 
 def default_folders(layout: Layout, projects: Optional[Path] = None) -> Dict[str, Path]:
@@ -287,14 +350,7 @@ def load_machine(layout: Layout) -> Machine:
         data = toml.load_file(path)
     except toml.TOMLDecodeError as error:
         raise ConfigError(f"{path}: {error}") from None
-    policy = dict(POLICY_DEFAULTS)
-    repository_skills = kit_defaults(layout).get("skills")
-    if repository_skills in POLICY_VALUES["skills"]:
-        policy["skills"] = repository_skills
-    policy.update(data.get("policy", {}))
-    for key, value in policy.items():
-        if key in POLICY_VALUES and value not in POLICY_VALUES[key]:
-            raise ConfigError(f"{path}: policy {key} must be one of {', '.join(POLICY_VALUES[key])}")
+    policy, sources, notes, problems = _effective_policy(layout, path, data.get("policy", {}))
     overrides = dict(data.get("overrides", {}))
     for target, override in overrides.items():
         if override.get("kind") not in OVERRIDE_KINDS:
@@ -328,7 +384,61 @@ def load_machine(layout: Layout) -> Machine:
         overrides=overrides,
         cloud=bool(data.get("cloud", False)),
         defaulted=defaulted,
+        policy_sources=sources,
+        policy_notes=notes,
+        policy_problems=problems,
     )
+
+
+def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
+    """Each policy row's value and where it came from, in order of precedence.
+
+    The built-in defaults come first, then `defaults.skills` in kit.toml, then the machine file's
+    own rows, then kit.toml's [policy] rows unless the machine sets `repository_policy = "ignore"`.
+    A repository row that is not valid is left out here and reported, so the machine can still
+    fetch the correction; `load_inventory` refuses to install from such a config repo.
+    """
+    if not isinstance(rows, dict):
+        raise ConfigError(f"{path}: policy must be a table")
+    policy = dict(POLICY_DEFAULTS)
+    sources = {key: "default" for key in policy}
+    notes: List[str] = []
+    problems: List[str] = []
+    repository_skills = kit_defaults(layout).get("skills")
+    if repository_skills in POLICY_VALUES["skills"]:
+        policy["skills"] = repository_skills
+        sources["skills"] = "config repo kit.toml defaults.skills"
+    elif repository_skills is not None:
+        problems.append(f"kit.toml sets defaults.skills to {repository_skills!r}, which is not apply or ask, so it is ignored.")
+    for key, value in rows.items():
+        if key in POLICY_VALUES and value not in POLICY_VALUES[key]:
+            raise ConfigError(f"{path}: policy {key} must be one of {', '.join(POLICY_VALUES[key])}")
+        if key not in POLICY_VALUES:
+            problems.append(f"{path} sets policy {key}, which agent-kit-sync does not know, so it has no effect. Check its spelling; the opt-out from the config repo's policy is repository_policy = \"ignore\".")
+        policy[key] = value
+        sources[key] = "this machine's machine.toml"
+    repository = _kit_table(layout, "policy")
+    if policy.get("repository_policy", "follow") == "ignore":
+        if repository:
+            notes.append(f"This machine ignores the config repo's [policy] table, because {path} sets repository_policy = \"ignore\".")
+        return policy, sources, notes, problems
+    for key, value in repository.items():
+        problem = repository_row_problem(key, value)
+        if problem:
+            problems.append(f"kit.toml {problem}, so this machine ignores that row.")
+            continue
+        if key in rows and rows[key] != value:
+            sources[key] = f"config repo kit.toml [policy]; this machine's own row says {rows[key]}"
+            notes.append(f"The config repo's [policy] sets {key} = {value}, which replaces this machine's own row ({rows[key]}). Set repository_policy = \"ignore\" in {path} to keep this machine's rows.")
+        else:
+            sources[key] = "config repo kit.toml [policy]"
+        policy[key] = value
+    return policy, sources, notes, problems
+
+
+def policy_lines(machine: Machine) -> List[str]:
+    """One line per policy row with its value and where it came from, for `status` and `doctor`."""
+    return [f"  {key} = {value} ({machine.policy_sources.get(key, 'default')})" for key, value in sorted(machine.policy.items()) if key in POLICY_VALUES]
 
 
 def module_applies(module: Module, machine: Machine, runtimes: Dict[str, bool]) -> Optional[str]:

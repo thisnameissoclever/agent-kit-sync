@@ -8,7 +8,7 @@ import sys
 from pathlib import Path, PurePosixPath
 
 from . import gitops, toml
-from .fsutil import atomic_write, prune_empty_dirs, read_or_none
+from .fsutil import atomic_write, prune_empty_dirs, read_or_none, sha256
 from .model import load_machine
 from .paths import Layout
 from .state import Alerts, Held, Index
@@ -46,6 +46,7 @@ ALERT_KEYS = {
     "edit": "held:{item_key}", "outgoing": "held:{item_key}", "setting": "setting:{setting_key}",
     "incoming": "incoming:{item_key}", "new-item": "incoming:{item_key}", "removal": "incoming:{item_key}",
     "collision": "collision:{app}|{item_key}", "deletion": "deletions", "checkout-edit": "checkout:{path}",
+    "policy-change": "policy:{path}",
 }
 
 
@@ -217,6 +218,23 @@ def _checkout_edit(layout, machine, index, entry, choice):
     return f"Discarded the saved version of {path}."
 
 
+def _policy_change(layout, machine, index, entry, choice):
+    """An edit to kit.toml's [policy] table, held by this machine's outgoing policy and set back."""
+    if choice != "approve":
+        return "Discarded the edit to kit.toml's [policy] table; the config repo keeps its rows."
+    from .engine import POLICY_APPROVAL
+    blob = Held(layout).blob(entry, "ours")
+    target = layout.config / "kit.toml"
+    current = read_or_none(target)
+    committed = gitops.show(layout.config, "HEAD", "kit.toml") if (layout.config / ".git").exists() else None
+    if blob is None or (current not in (committed, blob)):
+        raise Refused(f"kit.toml changed after agent-kit-sync set it back, so the saved version would replace those changes. "
+                      f"Compare {entry.get('files', {}).get('ours', '')} with {target}, copy what you need by hand, then resolve this with discard.")
+    atomic_write(target, blob)
+    index.approvals[POLICY_APPROVAL] = sha256(blob)
+    return "Approved the edit to kit.toml's [policy] table; it is committed and pushed at the next sync."
+
+
 def _edit_conflict(layout, machine, index, entry, choice):
     if choice == "use-this":
         return "Copy the saved version back into the installed copy you want, then sync; agent-kit-sync carries it back."
@@ -239,7 +257,7 @@ def _collision(layout, machine, index, entry, choice):
 HANDLERS = {
     "edit": _edit, "outgoing": _edit, "setting": _setting, "incoming": _incoming, "new-item": _incoming, "removal": _incoming,
     "deletion": _deletion, "merge-conflict": _merge, "edit-conflict": _edit_conflict, "collision": _collision,
-    "checkout-edit": _checkout_edit,
+    "checkout-edit": _checkout_edit, "policy-change": _policy_change,
 }
 
 

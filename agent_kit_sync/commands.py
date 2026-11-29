@@ -367,7 +367,10 @@ def cmd_doctor(args, layout: Layout) -> int:
         path = getattr(machine, folder)
         where = "" if path.is_dir() else ", which does not exist on this machine"
         notes.append(f"The machine file sets no {folder} folder, so {path} is used{where}. Set {folder} in {layout.machine_file} to change it.")
-    from .model import folder_name, kit_defaults
+    from .model import folder_name, kit_defaults, policy_lines
+    notes.append("Policy, with where each row comes from:\n" + "\n".join(policy_lines(machine)))
+    notes.extend(machine.policy_notes)
+    problems.extend(machine.policy_problems)
     for key, value in kit_defaults(layout).items():
         if key in ("projects_folder_name", "worktrees_folder_name") and folder_name(value) is None:
             problems.append(f"kit.toml sets defaults.{key} to {value!r}, which is not a plain folder name on this system, so it is ignored.")
