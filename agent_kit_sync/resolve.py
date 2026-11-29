@@ -183,6 +183,8 @@ def _deletion(layout, machine, index, entry, choice):
     engine = Engine(layout)
     _inv, modules = engine.load_modules()
     module, item = engine._module_item(modules, item_key)
+    if module is not None and module.source == "builtin":
+        raise Refused(f"{item_key} comes with agent-kit-sync, so it cannot be deleted everywhere; choose restore or disable-here.")
     if module is not None and item is not None:
         engine._delete_item(module, item)
     return f"{item_key} is deleted from the config repo; every machine removes it at its next sync."

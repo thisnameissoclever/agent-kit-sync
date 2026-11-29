@@ -26,7 +26,7 @@ This repository is public. Before you commit, compare your changes with your own
 cp scripts/pre-commit .git/hooks/pre-commit
 ```
 
-The check runs only for contributors who install it, and the hosted tests cannot run it, because they cannot see your list.
+The check runs only for contributors who install it, and the hosted tests cannot run it, because they cannot see your list. Without the list, or with a list that has no terms, the check says that it did not check terms and skips only that part; it still refuses a commit that adds Python cache files or binary files.
 
 ## Rules for code
 

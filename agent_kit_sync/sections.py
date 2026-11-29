@@ -63,6 +63,11 @@ def extract(text: str) -> Dict[str, str]:
     return {block.key: block.content for block in blocks}
 
 
+def marker_keys(text: str) -> set:
+    """Every key named by a begin or end marker, even when the markers do not pair up."""
+    return {match.group(2) for match in (MARKER.match(line.rstrip("\n")) for line in text.splitlines(keepends=True)) if match}
+
+
 def _ensure_newline(content: str) -> str:
     return content if content.endswith("\n") or content == "" else content + "\n"
 

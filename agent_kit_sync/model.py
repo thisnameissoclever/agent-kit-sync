@@ -191,7 +191,7 @@ def load_inventory(root: Path) -> Inventory:
         raise ConfigError(f"no kit.toml in {root}")
     try:
         data = toml.load_file(path)
-    except toml.TOMLDecodeError as error:
+    except (toml.TOMLDecodeError, OSError, UnicodeDecodeError) as error:
         raise ConfigError(f"{path}: {error}") from None
     fmt = int(data.get("format", 1))
     if fmt > FORMAT:
@@ -268,11 +268,25 @@ def folder_name(value) -> Optional[str]:
 
 
 def _kit_value(layout: Layout, name: str):
-    """The raw value of a top-level key of the config repo's kit.toml, or None when it is absent or unreadable."""
+    """The raw value of a top-level key of the config repo's kit.toml, or None when it is absent or unreadable;
+    `kit_problem` tells the two apart."""
     try:
         return toml.load_file(layout.config / "kit.toml").get(name)
     except (OSError, toml.TOMLDecodeError, ValueError, UnicodeDecodeError):
         return None
+
+
+def kit_problem(layout: Layout) -> Optional[str]:
+    """Why the config repo's kit.toml cannot be read, or None when it can be read or does not exist."""
+    path = layout.config / "kit.toml"
+    if not path.is_file():
+        return None
+    try:
+        toml.load_file(path)
+    except (OSError, toml.TOMLDecodeError, ValueError, UnicodeDecodeError) as error:
+        return (f"{path} cannot be read ({error}), so this machine ignores its defaults and its [policy] table "
+                "and keeps its own rows until it is corrected.")
+    return None
 
 
 def kit_defaults(layout: Layout) -> dict:
@@ -382,6 +396,9 @@ def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
     sources = {key: "default" for key in policy}
     notes: List[str] = []
     problems: List[str] = []
+    unreadable = kit_problem(layout)
+    if unreadable:
+        problems.append(unreadable)
     repository_skills = kit_defaults(layout).get("skills")
     if repository_skills in POLICY_VALUES["skills"]:
         policy["skills"] = repository_skills

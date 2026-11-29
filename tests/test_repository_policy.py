@@ -497,5 +497,178 @@ class RepositoryPolicySyncTests(TwoMachines):
         self.assertNotIn("Rule one.", a.read(".claude", "CLAUDE.md"))
 
 
+class UnreadableKitTomlTests(TwoMachines):
+    """A kit.toml that exists but cannot be read or parsed. Syncs run through Engine.run, as
+    support.Machine.sync does; status and doctor run through cli.cmd_status and commands.cmd_doctor."""
+
+    BAD = {
+        "invalid TOML": b'format = 2\n[policy\ncode_changes = "apply"\n',
+        "not UTF-8": b'format = 2\n# \xff\xfe\n[policy]\ncode_changes = "apply"\n[[modules]]\nname = "work"\n',
+    }
+
+    def setUp(self):
+        super().setUp()
+        self.seed_files({"kit.toml": kit(), "modules/work/module.toml": sections("one"), "modules/work/sections/one.md": "Rule one.\n"})
+        self.a = self.machine("a", policy=dict(ASK, new_items="apply", other_changes="apply"))
+        self.a.sync()
+        self.installed = self.a.read(".claude", "CLAUDE.md")
+
+    def push_kit(self, data: bytes, message: str) -> None:
+        (self.seed / "kit.toml").write_bytes(data)
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-q", "-m", message)
+        git(self.seed, "push", "-q", "origin", "HEAD:main")
+
+    def status_and_doctor(self):
+        return RepositoryPolicySyncTests.status_and_doctor(self, self.a)
+
+    def assert_reported(self, machine, status, doctor):
+        problems = " ".join(machine.policy_problems)
+        self.assertIn("kit.toml cannot be read", problems)
+        self.assertIn("keeps its own rows", problems)
+        self.assertEqual(machine.policy["code_changes"], "ask")
+        self.assertEqual(machine.policy_sources["code_changes"], "this machine's machine.toml")
+        for output in (status, doctor):
+            self.assertIn("kit.toml cannot be read", output)
+            self.assertIn("code_changes = ask (this machine's machine.toml)", output)
+
+    def test_kit_toml_that_cannot_be_parsed_or_decoded_is_reported_and_the_machine_keeps_its_rows(self):
+        for label, data in self.BAD.items():
+            with self.subTest(kit_toml=label):
+                self.push_kit(data, label)
+                engine, report = self.a.sync()
+                self.assertTrue(any("kit.toml" in error for error in report.errors), report.errors)
+                self.assertIn("config", [x["key"] for x in engine.alerts.open()])
+                self.assertEqual(self.a.read(".claude", "CLAUDE.md"), self.installed)
+                status_code, status, _doctor_code, doctor = self.status_and_doctor()
+                with self.a.env():
+                    machine = load_machine(self.a.layout)
+                self.assert_reported(machine, status, doctor)
+                self.assertEqual(status_code, 1)  # Doctor reports other problems on this fixture too, so only its text is checked.
+
+    def test_kit_toml_that_cannot_be_opened_is_reported_and_the_machine_keeps_its_rows(self):
+        from agent_kit_sync import toml as toml_module
+        load_file = toml_module.load_file
+
+        def refuse_kit_toml(path):
+            if Path(path).name == "kit.toml":
+                raise PermissionError(13, "Permission denied", str(path))
+            return load_file(path)
+
+        with mock.patch.object(toml_module, "load_file", refuse_kit_toml):
+            engine, report = self.a.sync()
+            self.assertTrue(any("kit.toml" in error for error in report.errors), report.errors)
+            self.assertEqual(self.a.read(".claude", "CLAUDE.md"), self.installed)
+            status_code, status, _doctor_code, doctor = self.status_and_doctor()
+            with self.a.env():
+                machine = load_machine(self.a.layout)
+        self.assert_reported(machine, status, doctor)
+        self.assertEqual(status_code, 1)  # Doctor reports other problems on this fixture too, so only its text is checked.
+
+    def test_one_run_alerts_a_kit_toml_that_is_not_utf8_without_failing(self):
+        # Through cli._one_run, the path `agent-kit-sync sync` takes, not Engine.run alone.
+        from agent_kit_sync import cli
+        from agent_kit_sync.state import Alerts
+        self.push_kit(self.BAD["not UTF-8"], "not UTF-8")
+        with self.a.env(), mock.patch("agent_kit_sync.selfupdate.update", return_value=("current", "x")), \
+                mock.patch("agent_kit_sync.register.register", return_value={}), mock.patch("agent_kit_sync.codex_trust.settle"), \
+                mock.patch("agent_kit_sync.notify.notify"):
+            code = cli._one_run(SimpleNamespace(offline=False, quiet_wait=False, background=True), self.a.layout)
+        self.assertEqual(code, 1)
+        alerts = Alerts(self.a.layout).open()
+        self.assertTrue(any(x["key"] == "config" and "kit.toml" in x["message"] for x in alerts), alerts)
+        self.assertEqual(self.a.read(".claude", "CLAUDE.md"), self.installed)
+
+    def test_corrected_kit_toml_is_fetched_after_one_that_is_not_utf8(self):
+        self.push_kit(self.BAD["not UTF-8"], "not UTF-8")
+        self.a.sync()
+        self.seed_files({"kit.toml": kit(), "modules/work/sections/one.md": "Rule one, changed.\n"}, "corrected")
+        engine, report = self.a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn("Rule one, changed.", self.a.read(".claude", "CLAUDE.md"))
+        self.assertFalse([p for p in engine.machine.policy_problems if "cannot be read" in p])
+
+    def test_add_to_a_new_module_reports_a_kit_toml_that_is_not_utf8(self):
+        # Through cli.main, the path `agent-kit-sync add` takes.
+        from agent_kit_sync import cli
+        (self.a.layout.config / "kit.toml").write_bytes(self.BAD["not UTF-8"])
+        skill = self.a.home / "draft"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: draft\ndescription: Drafts\n---\nDraft it.\n", encoding="utf-8")
+        out = io.StringIO()
+        with self.a.env(), redirect_stdout(out):
+            code = cli.main(["add", str(skill), "--module", "fresh"])
+        self.assertEqual(code, 1)
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(str(self.a.layout.config / "kit.toml"), lines[0])
+        self.assertIn("cannot be read", lines[0])
+        self.assertIn("can't decode", lines[0])
+        self.assertFalse((self.a.layout.config / "modules" / "fresh").exists())
+
+    def test_first_remember_reports_a_kit_toml_that_is_not_utf8(self):
+        # Through cli.main, the path `agent-kit-sync remember` takes; the first entry creates the memory module.
+        from agent_kit_sync import cli
+        from agent_kit_sync.commands import SHARED_MEMORY_MODULE
+        (self.a.layout.config / "kit.toml").write_bytes(self.BAD["not UTF-8"])
+        out = io.StringIO()
+        with self.a.env(), redirect_stdout(out):
+            code = cli.main(["remember", "Check the drawer size before printing."])
+        self.assertEqual(code, 1)
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(str(self.a.layout.config / "kit.toml"), lines[0])
+        self.assertIn("cannot be read", lines[0])
+        self.assertIn("can't decode", lines[0])
+        self.assertFalse((self.a.layout.config / "modules" / SHARED_MEMORY_MODULE).exists())
+
+    def run_with_kit_toml_that_does_not_parse(self, argv):
+        # Probe p7: valid UTF-8 that is not valid TOML.
+        from agent_kit_sync import cli
+        kit_toml = self.a.layout.config / "kit.toml"
+        kit_toml.write_bytes(self.BAD["invalid TOML"])
+        out = io.StringIO()
+        with self.a.env(), redirect_stdout(out):
+            code = cli.main(argv)
+        self.assertEqual(code, 1)
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(str(kit_toml), lines[0])
+        self.assertIn("cannot be read", lines[0])
+        self.assertEqual(kit_toml.read_bytes(), self.BAD["invalid TOML"])
+
+    def test_add_to_a_new_module_reports_a_kit_toml_that_does_not_parse(self):
+        skill = self.a.home / "draft"
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: draft\ndescription: Drafts\n---\nDraft it.\n", encoding="utf-8")
+        self.run_with_kit_toml_that_does_not_parse(["add", str(skill), "--module", "fresh"])
+        self.assertFalse((self.a.layout.config / "modules" / "fresh").exists())
+
+    def test_first_remember_reports_a_kit_toml_that_does_not_parse(self):
+        from agent_kit_sync.commands import SHARED_MEMORY_MODULE
+        self.run_with_kit_toml_that_does_not_parse(["remember", "Check the drawer size before printing."])
+        self.assertFalse((self.a.layout.config / "modules" / SHARED_MEMORY_MODULE).exists())
+
+    def test_merge_that_keeps_an_edited_item_reports_a_kit_toml_that_is_not_utf8(self):
+        # Another machine deletes a section and breaks kit.toml while this machine edits the section:
+        # the merge keeps the edit and puts back the module.toml entry, which reads kit.toml.
+        git(self.seed, "pull", "-q")
+        (self.seed / "modules/work/module.toml").write_text("", encoding="utf-8")
+        (self.seed / "modules/work/sections/one.md").unlink()
+        self.push_kit(self.BAD["not UTF-8"], "delete one and break kit.toml")
+        path = self.a.path(".claude", "CLAUDE.md")
+        self.a.write(path, path.read_text(encoding="utf-8").replace("Rule one.", "Rule one, edited."))
+        engine, report = self.a.sync()
+        self.assertTrue(any("kit.toml" in error for error in report.errors), report.errors)
+        self.assertIn("config", [x["key"] for x in engine.alerts.open()])
+
+    def test_missing_kit_toml_is_not_a_problem(self):
+        (self.a.layout.config / "kit.toml").unlink()
+        with self.a.env():
+            machine = load_machine(self.a.layout)
+        self.assertFalse([p for p in machine.policy_problems if "kit.toml" in p])
+        self.assertEqual(machine.policy["code_changes"], "ask")
+
+
 if __name__ == "__main__":
     unittest.main()

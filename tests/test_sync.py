@@ -2262,15 +2262,17 @@ class RemovalSafetyTests(TwoMachines):
         a, b = self.machine("a"), self.machine("b")
         a.sync()
         b.sync()
-        path = a.path(".claude", "CLAUDE.md")
         begin, end = "<!-- agent-kit-sync begin writing/plain -->", "<!-- agent-kit-sync end writing/plain -->"
 
         def delete_block():
-            text = path.read_text(encoding="utf-8")
-            a.write(path, text[:text.index(begin)] + text[text.index(end) + len(end):].lstrip("\n"))
+            # From both files: a block missing from only one of them is held instead; see test_section_deletion.
+            for path in (a.path(".claude", "CLAUDE.md"), a.path(".codex", "AGENTS.md")):
+                text = path.read_text(encoding="utf-8")
+                a.write(path, text[:text.index(begin)] + text[text.index(end) + len(end):].lstrip("\n"))
 
         self.sync_with_change_during_run(a, delete_block)
         self.assertNotIn("Write plainly.", a.read(".claude", "CLAUDE.md"))
+        self.assertNotIn("Write plainly.", a.read(".codex", "AGENTS.md"))
         _engine, report = a.sync()
         self.assertEqual(report.deletions, ["writing/plain"])
         b.sync()

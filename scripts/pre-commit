@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse a commit whose added lines contain a term from the contributor's own blocklist."""
+"""Refuse a commit that adds Python cache files, binary files, or a term from the contributor's own blocklist."""
 
 import os
 import re
@@ -11,7 +11,14 @@ try:
     with open(path, encoding="utf-8") as handle:
         terms = [line.strip() for line in handle if line.strip() and not line.startswith("#")]
 except OSError:
-    sys.exit(0)
+    terms = None
+# The list is each contributor's own and stays outside the repository, so a missing or empty one does not
+# block the commit; say so, so that a commit no term check ran on never looks like one that passed it.
+if terms is None:
+    sys.stderr.write("agent-kit-sync pre-commit: there is no term list at " + path + ", so this commit was not checked "
+                     "for terms. Create the list, one term per line, to turn that check on; see CONTRIBUTING.md.\n")
+elif not terms:
+    sys.stderr.write("agent-kit-sync pre-commit: " + path + " lists no terms, so this commit was not checked for terms.\n")
 names = subprocess.run(["git", "diff", "--cached", "--name-only", "--diff-filter=AM", "-z"], stdout=subprocess.PIPE, check=True).stdout.decode("utf-8", "replace").split("\0")
 cache = [n for n in names if n.endswith((".pyc", ".pyo")) or "__pycache__/" in n]
 if cache:
@@ -25,7 +32,7 @@ if flagged:
 diff = subprocess.run(["git", "diff", "--cached", "-U0", "--no-color"], stdout=subprocess.PIPE, check=True).stdout.decode("utf-8", "replace")
 added = [line[1:] for line in diff.splitlines() if line.startswith("+") and not line.startswith("+++")]
 found = set()
-for term in terms:
+for term in terms or []:
     pattern = re.compile(r"(?<![A-Za-z0-9])" + re.escape(term) + r"(?![A-Za-z0-9])", re.IGNORECASE)
     if any(pattern.search(line) for line in added):
         found.add(term)

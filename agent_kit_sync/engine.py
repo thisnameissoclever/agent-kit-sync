@@ -189,10 +189,23 @@ class Engine:
             modules = self._load_or_alert()
             if modules is None:
                 return self._finish()
+            self._close_deletions_of_removed_items(modules)
         self.install(modules, incoming=True)
         if network and gitops.has_remote(self.checkout) and not self.machine.cloud:
             self.push()
         return self._finish()
+
+    def _close_deletions_of_removed_items(self, modules: List[Module]) -> None:
+        """Close each held deletion of an item the merged config repo no longer has. The item's index
+        entries stay, so install removes its blocks and copies as for any item deleted upstream."""
+        existing = {item.key for module in modules for item in module.items}
+        closed = [entry for entry in self.held.all() if entry["kind"] == "deletion" and entry.get("item_key") not in existing]
+        for entry in closed:
+            self.held.remove(entry["id"])
+            self.index.items.get(entry["item_key"], {}).pop("frozen", None)
+            self.report.held = [identifier for identifier in self.report.held if identifier != entry["id"]]
+        if closed and not any(entry["kind"] == "deletion" for entry in self.held.all()):
+            self.alerts.close("deletions")
 
     def _load_or_alert(self, recover_from_remote: bool = False) -> Optional[List[Module]]:
         try:
@@ -296,6 +309,9 @@ class Engine:
     def forced(self, item_key: str) -> bool:
         return bool(self.index.items.get(item_key, {}).get("force"))
 
+    def _disabled_here(self, item_key: str) -> bool:
+        return any(self.machine.overrides.get(key, {}).get("kind") == "disable" for key in (item_key.split("/", 1)[0], item_key))
+
     def frozen(self, item_key: str) -> bool:
         info = self.index.items.get(item_key, {})
         frozen = info.get("frozen")
@@ -315,7 +331,8 @@ class Engine:
             current = read_or_none(path)
             module, item = item_key.split("/", 1)
             if current is None:
-                changes.append(LocalChange("delete", item_key, module, item, entry["app"], copy_key, path))
+                if not self._disabled_here(item_key):  # Install removes a disabled item's copies; a missing one is no deletion.
+                    changes.append(LocalChange("delete", item_key, module, item, entry["app"], copy_key, path))
             elif sha256(current) != entry["hash"]:
                 found = sha256(current)
                 if entry.get("render_kind", "copy") != "copy":
@@ -324,26 +341,36 @@ class Engine:
                         continue  # Only the line breaks changed, as an editor on Windows may do; nothing to carry back.
                 changes.append(LocalChange("edit", item_key, module, item, entry["app"], copy_key, path, current, found))
         changes += self._new_skill_files(known)
+        # Decided from the files on disk, not from the index: a block the index does not record still counts.
+        present: Dict[str, Set[str]] = {}   # item key: the apps whose file has the section's block
+        unsure: Dict[str, Set[str]] = {}    # item key: the apps whose file has unpaired markers, so may have it
         for app, path in self._instruction_paths().items():
             text = read_or_none(path)
             try:
                 blocks = sections.extract(text.decode("utf-8")) if text is not None else {}
             except sections.MarkerError as error:
                 self.alerts.raise_(f"markers:{app}", f"The agent-kit-sync markers in {path} do not pair up: {error}. Fix the markers by hand.", "agent-kit-sync status")
+                named = {entry["item_key"] for entry in self.index.blocks.values() if entry["app"] == app}
+                for item_key in named | sections.marker_keys(text.decode("utf-8", errors="replace")):
+                    unsure.setdefault(item_key, set()).add(app)
                 continue
             self.alerts.close(f"markers:{app}")
+            for key in blocks:  # A block's marker key is its section's item key.
+                present.setdefault(key, set()).add(app)
             for block_key, entry in sorted(self.index.blocks.items()):
                 if entry["app"] != app or self.frozen(entry["item_key"]) or self.forced(entry["item_key"]):
                     continue
                 module, item = entry["item_key"].split("/", 1)
                 if entry["key"] not in blocks:
-                    if text is not None:
+                    if text is not None and not self._disabled_here(entry["item_key"]):
                         changes.append(LocalChange("section-delete", entry["item_key"], module, item, app, block_key, path))
-                elif sha256(blocks[entry["key"]].encode("utf-8")) != entry["hash"]:
+                    continue
+                if sha256(blocks[entry["key"]].encode("utf-8")) != entry["hash"]:
                     block = same_line_breaks(blocks[entry["key"]].encode("utf-8"), entry.get("content", "").encode("utf-8"))
                     if sha256(block) != entry["hash"]:
                         changes.append(LocalChange("section-edit", entry["item_key"], module, item, app, block_key, path, block,
                                                    sha256(blocks[entry["key"]].encode("utf-8"))))
+        self._rule_files_present(present)
         for setting_key, entry in sorted(self.index.settings.items()):
             if entry.get("force") or (entry.get("held") and self.held.find(entry["held"])):
                 continue
@@ -364,10 +391,25 @@ class Engine:
                 change = LocalChange("setting", entry["item_key"], module, item, entry["app"], setting_key, path)
                 change.new = json.dumps(None if current is settings.MISSING else current).encode("utf-8")
                 changes.append(change)
-        return self._guard_deletions(changes)
+        return self._guard_deletions(changes, known, present, unsure)
 
     def _instruction_paths(self) -> Dict[str, Path]:
         return {app: self.machine.app_homes[app] / name for app, name in INSTRUCTION_FILES.items() if app in self.machine.apps}
+
+    def _rule_folders(self) -> Dict[str, Path]:
+        """The folders of Cursor's and Antigravity's rule files, for the apps this machine has."""
+        folders = {"cursor": Path.home() / ".cursor" / "rules",   # The folder Cursor reads; it has no setting to move it.
+                   "antigravity": antigravity_plugin_dir(self.machine.app_homes.get("antigravity") or default_app_home("antigravity")) / "rules"}
+        return {app: folder for app, folder in folders.items() if app in self.machine.apps}
+
+    def _rule_files_present(self, present: Dict[str, Set[str]]) -> None:
+        """Add to `present` each app whose rule file for a section is on disk with agent-kit-sync's marker.
+        Rule files are never carried back, and a lost one is written again, so a rule file only ever
+        counts as a copy that still has its section."""
+        from . import antigravity_rules, cursor_rules
+        for app, folder in self._rule_folders().items():
+            for module, item in (cursor_rules if app == "cursor" else antigravity_rules).owners(folder):
+                present.setdefault(f"{module}/{item}", set()).add(app)
 
     def _new_skill_files(self, modules: Dict[str, Module]) -> List[LocalChange]:
         """Files an agent added inside an installed skill folder."""
@@ -405,7 +447,8 @@ class Engine:
                                                  sha256(data), f"{base}/{rel}"))
         return found
 
-    def _guard_deletions(self, changes: List[LocalChange]) -> List[LocalChange]:
+    def _guard_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]],
+                         unsure: Dict[str, Set[str]]) -> List[LocalChange]:
         deleted_items = {change.item_key for change in changes if change.kind in ("delete", "section-delete")}
         vanished_apps = {
             app for app in self.machine.apps
@@ -418,16 +461,67 @@ class Engine:
         else:
             guarded = {change.item_key for change in changes if change.kind in ("delete", "section-delete") and change.app in vanished_apps}
             reason = "an agent app's whole folder is missing"
-        if not guarded:
+        partial = self._partial_section_deletions(changes, modules, present, unsure)
+        if not guarded and not partial:
             return changes
-        for item_key in sorted(guarded):
-            entry = self.held.add(
-                f"deletion:{item_key}", "deletion", f"{item_key} is missing on this machine, and {reason}, which usually means an app was removed or reset rather than a choice to delete it everywhere.",
-                ["restore", "delete-everywhere", "disable-here"], item_key=item_key)
+        for item_key in sorted(guarded | set(partial)):
+            summary = partial.get(item_key) or f"{item_key} is missing on this machine, and {reason}, which usually means an app was removed or reset rather than a choice to delete it everywhere."
+            module = modules.get(item_key.split("/", 1)[0])
+            # An item that comes with agent-kit-sync itself has no config repo entry to delete.
+            choices = ["restore", "disable-here"] if module is not None and module.source == "builtin" else ["restore", "delete-everywhere", "disable-here"]
+            entry = self.held.add(f"deletion:{item_key}", "deletion", summary, choices, item_key=item_key)
             self.index.items.setdefault(item_key, {})["frozen"] = entry["id"]
             self.report.held.append(entry["id"])
-        self.alerts.raise_("deletions", f"agent-kit-sync held {len(guarded)} deletions because {reason}.", "agent-kit-sync held")
-        return [change for change in changes if change.item_key not in guarded]
+        messages = []
+        if guarded - set(partial):
+            messages.append(f"agent-kit-sync held {len(guarded - set(partial))} deletions because {reason}.")
+        if len(partial) == 1:
+            messages.extend(f"agent-kit-sync held the deletion of {item_key}. {summary}" for item_key, summary in partial.items())
+        elif partial:
+            messages.append(f"agent-kit-sync held the deletion of {len(partial)} sections whose copy in one app on this machine is missing while another app's copy may still have them: {', '.join(sorted(partial))}.")
+        self.alerts.raise_("deletions", " ".join(messages), "agent-kit-sync held")
+        return [change for change in changes if change.item_key not in guarded and change.item_key not in partial]
+
+    def _partial_section_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]],
+                                   unsure: Dict[str, Set[str]]) -> Dict[str, str]:
+        """Sections whose block is missing from an instruction file while another copy on this machine
+        still has them, or may, with the summary of the held deletion for each.
+
+        A section's copies on this machine are its marker blocks in CLAUDE.md and AGENTS.md and its
+        Cursor and Antigravity rule files, for the apps this machine has and the module lists. Only a
+        recorded block that is now missing counts as a deletion: rule files are never carried back,
+        and a lost one is written again. Presence is read from the files on disk, never from the
+        index, because `restore` forgets every block, so the index can lack a block that a file still
+        has. `present` holds the apps whose readable file has the section's block or whose rule file
+        exists, and `unsure` the apps whose instruction file has markers that do not pair up, when a
+        marker names the section or the index records it there, since that file may still hold it; a missing file is not evidence that
+        the section is there. A block deleted alongside an edit of the same section is left to the
+        edit, which writes it back.
+        """
+        by_item: Dict[str, List[LocalChange]] = {}
+        for change in changes:
+            by_item.setdefault(change.item_key, []).append(change)
+        held: Dict[str, str] = {}
+        for item_key, group in sorted(by_item.items()):
+            if any(change.kind != "section-delete" for change in group):
+                continue
+            module = modules.get(item_key.split("/", 1)[0])
+            if module is None or module.source == "builtin" or item_key not in {i.key for i in module.items}:
+                continue
+            lost = {change.app for change in group}
+            kept = sorted(app for app in present.get(item_key, set()) - lost if app in module.apps)
+            maybe = sorted(app for app in unsure.get(item_key, set()) - lost - set(kept) if app in module.apps)
+            if not kept and not maybe:
+                continue
+            lost_text = " and ".join(f"{self._app_label(change.app)}'s {change.path}" for change in sorted(group, key=lambda c: c.app))
+            others = []
+            if kept:
+                others.append(f"the {' and '.join(self._app_label(app) for app in kept)} " + ("copies on this machine still have it" if len(kept) > 1 else "copy on this machine still has it"))
+            if maybe:
+                others.append(f"the {' and '.join(self._app_label(app) for app in maybe)} copy may still have it, because the agent-kit-sync markers in its file do not pair up")
+            held[item_key] = (f"The block of {item_key} is missing from {lost_text}, but {', and '.join(others)}. "
+                              "Something may have rewritten that file; that is not a choice to delete the section everywhere.")
+        return held
 
     # ------------------------------------------------------------ carrying edits back
 
@@ -473,6 +567,8 @@ class Engine:
             return
         deletes = [c for c in changes if c.kind in ("delete", "section-delete")]
         edits = [c for c in changes if c.kind not in ("delete", "section-delete")]
+        if item.kind == "section" and edits:
+            deletes = []  # Another copy's edit wins over a deleted block, which install writes back with the edit.
         whole = self._deletes_whole_item(item, deletes, edits)
         if whole:
             if not module.local and self.machine.policy.get("outgoing") == "ask":
@@ -1247,8 +1343,12 @@ class Engine:
         atomic_write(self.checkout / manifest_rel, text.encode("utf-8"))
         gitops.run(self.checkout, "add", "--", manifest_rel)
         kit = self.checkout / "kit.toml"
-        kit_text = kit.read_text(encoding="utf-8") if kit.exists() else "format = 1\n"
-        if module not in {m.get("name") for m in toml.loads(kit_text).get("modules", [])}:
+        try:
+            kit_text = kit.read_text(encoding="utf-8") if kit.exists() else "format = 1\n"
+            listed = {m.get("name") for m in toml.loads(kit_text).get("modules", [])}
+        except (OSError, UnicodeDecodeError, toml.TOMLDecodeError):
+            return  # Loading the config repo after the merge reports the unreadable kit.toml.
+        if module not in listed:
             atomic_write(kit, tomledit.append_entry(kit_text, "modules", {"name": module}).encode("utf-8"))
             gitops.run(self.checkout, "add", "--", "kit.toml")
 
