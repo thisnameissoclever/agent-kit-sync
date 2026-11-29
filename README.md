@@ -120,7 +120,7 @@ Local copies are rewritten before the push, so an edit reaches every app on this
 
 Deleting an installed copy deletes that item from the config repo and from every machine. To remove something from one machine only, run `agent-kit-sync disable MODULE/ITEM`.
 
-agent-kit-sync holds a deletion for your decision instead when an agent app's whole folder is missing, when more than three items vanish in one run, or when another machine edited the same item since this machine last synced. `agent-kit-sync undo` reverses this machine's most recent run that changed anything, including on other machines for changes this machine pushed.
+agent-kit-sync holds a deletion for your decision instead when an agent app's whole folder is missing, when more than three items vanish in one run, or when another machine edited the same item since this machine last synced. It also holds one when a section's block is missing from `CLAUDE.md` or `AGENTS.md` while the other file still has it, because something that rewrote one file is more likely than a choice to delete the section everywhere. Cursor's and Antigravity's rule files do not count, because agent-kit-sync only writes them. To delete a section everywhere, delete its block from each of those files that has it. A held deletion offers `restore`, which puts the missing copies back, `delete-everywhere`, and `disable-here`, which removes the item from this machine only. `agent-kit-sync undo` reverses this machine's most recent run that changed anything, including on other machines for changes this machine pushed.
 
 ## Checks before anything is pushed or installed
 

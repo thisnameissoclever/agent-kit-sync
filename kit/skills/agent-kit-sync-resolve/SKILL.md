@@ -18,7 +18,7 @@ description: Handle an agent-kit-sync alert or held change by explaining it to t
 | `new-item` | A new item from the config repo waits for approval | `apply` after showing what it is; `decline` disables it here |
 | `removal` | An item was removed from the config repo | `apply` |
 | `setting` | Another program changed a synced setting | `restore` once; `always-restore` when the same program keeps resetting it; `keep-and-sync` when the user changed it on purpose |
-| `deletion` | Copies vanished in a way that looks like an app reset | `restore`; `delete-everywhere` only when the user meant it |
+| `deletion` | Copies vanished in a way that looks like an app reset, or a section's block is missing from one instruction file but still in another | `restore`; `delete-everywhere` only when the user meant it |
 | `merge-conflict` | Two machines changed the same lines | Compare both versions; `discard` keeps the other machine's, `use-this` keeps this machine's |
 | `edit-conflict` | Two apps' copies on this machine were edited differently | `discard`, unless the saved edit has something the kept one lacks |
 | `collision` | An app already has an item with the same name that agent-kit-sync did not install | Compare them as the setup skill compares duplicates |

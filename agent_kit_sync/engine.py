@@ -324,6 +324,7 @@ class Engine:
                         continue  # Only the line breaks changed, as an editor on Windows may do; nothing to carry back.
                 changes.append(LocalChange("edit", item_key, module, item, entry["app"], copy_key, path, current, found))
         changes += self._new_skill_files(known)
+        present: Dict[str, Set[str]] = {}   # item key: the apps whose instruction file still holds its block
         for app, path in self._instruction_paths().items():
             text = read_or_none(path)
             try:
@@ -339,7 +340,9 @@ class Engine:
                 if entry["key"] not in blocks:
                     if text is not None:
                         changes.append(LocalChange("section-delete", entry["item_key"], module, item, app, block_key, path))
-                elif sha256(blocks[entry["key"]].encode("utf-8")) != entry["hash"]:
+                    continue
+                present.setdefault(entry["item_key"], set()).add(app)
+                if sha256(blocks[entry["key"]].encode("utf-8")) != entry["hash"]:
                     block = same_line_breaks(blocks[entry["key"]].encode("utf-8"), entry.get("content", "").encode("utf-8"))
                     if sha256(block) != entry["hash"]:
                         changes.append(LocalChange("section-edit", entry["item_key"], module, item, app, block_key, path, block,
@@ -364,7 +367,7 @@ class Engine:
                 change = LocalChange("setting", entry["item_key"], module, item, entry["app"], setting_key, path)
                 change.new = json.dumps(None if current is settings.MISSING else current).encode("utf-8")
                 changes.append(change)
-        return self._guard_deletions(changes)
+        return self._guard_deletions(changes, known, present)
 
     def _instruction_paths(self) -> Dict[str, Path]:
         return {app: self.machine.app_homes[app] / name for app, name in INSTRUCTION_FILES.items() if app in self.machine.apps}
@@ -405,7 +408,7 @@ class Engine:
                                                  sha256(data), f"{base}/{rel}"))
         return found
 
-    def _guard_deletions(self, changes: List[LocalChange]) -> List[LocalChange]:
+    def _guard_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]]) -> List[LocalChange]:
         deleted_items = {change.item_key for change in changes if change.kind in ("delete", "section-delete")}
         vanished_apps = {
             app for app in self.machine.apps
@@ -418,16 +421,55 @@ class Engine:
         else:
             guarded = {change.item_key for change in changes if change.kind in ("delete", "section-delete") and change.app in vanished_apps}
             reason = "an agent app's whole folder is missing"
-        if not guarded:
+        partial = self._partial_section_deletions(changes, modules, present)
+        if not guarded and not partial:
             return changes
-        for item_key in sorted(guarded):
-            entry = self.held.add(
-                f"deletion:{item_key}", "deletion", f"{item_key} is missing on this machine, and {reason}, which usually means an app was removed or reset rather than a choice to delete it everywhere.",
-                ["restore", "delete-everywhere", "disable-here"], item_key=item_key)
+        for item_key in sorted(guarded | set(partial)):
+            summary = partial.get(item_key) or f"{item_key} is missing on this machine, and {reason}, which usually means an app was removed or reset rather than a choice to delete it everywhere."
+            entry = self.held.add(f"deletion:{item_key}", "deletion", summary, ["restore", "delete-everywhere", "disable-here"], item_key=item_key)
             self.index.items.setdefault(item_key, {})["frozen"] = entry["id"]
             self.report.held.append(entry["id"])
-        self.alerts.raise_("deletions", f"agent-kit-sync held {len(guarded)} deletions because {reason}.", "agent-kit-sync held")
-        return [change for change in changes if change.item_key not in guarded]
+        messages = []
+        if guarded - set(partial):
+            messages.append(f"agent-kit-sync held {len(guarded - set(partial))} deletions because {reason}.")
+        if len(partial) == 1:
+            messages.extend(f"agent-kit-sync held the deletion of {item_key}. {summary}" for item_key, summary in partial.items())
+        elif partial:
+            messages.append(f"agent-kit-sync held the deletion of {len(partial)} sections whose blocks are missing from one of this machine's instruction files but still in another: {', '.join(sorted(partial))}.")
+        self.alerts.raise_("deletions", " ".join(messages), "agent-kit-sync held")
+        return [change for change in changes if change.item_key not in guarded and change.item_key not in partial]
+
+    def _partial_section_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]]) -> Dict[str, str]:
+        """Sections whose block is missing from some of this machine's instruction files but still in
+        another, with the summary of the held deletion for each.
+
+        A section's installed copies on this machine are its marker blocks in CLAUDE.md and AGENTS.md
+        that the index records, for the apps this machine has. Cursor's and Antigravity's rule files
+        are written only and never read back, so they never count. `present` holds the apps whose
+        file was read and still has the block; a missing file, or one whose markers do not pair up,
+        is not evidence that the block is still there. A block deleted alongside an edit of the same
+        section is left to the edit, as before, and a section that comes with agent-kit-sync itself is
+        never deleted from here at all.
+        """
+        by_item: Dict[str, List[LocalChange]] = {}
+        for change in changes:
+            by_item.setdefault(change.item_key, []).append(change)
+        held: Dict[str, str] = {}
+        for item_key, group in sorted(by_item.items()):
+            if any(change.kind != "section-delete" for change in group):
+                continue
+            module = modules.get(item_key.split("/", 1)[0])
+            if module is None or module.source == "builtin":
+                continue
+            lost = sorted({change.app for change in group})
+            kept = sorted(present.get(item_key, set()) - set(lost))
+            if not kept:
+                continue
+            lost_text = " and ".join(f"{self._app_label(change.app)}'s {change.path}" for change in sorted(group, key=lambda c: c.app))
+            kept_text = " and ".join(self._app_label(app) for app in kept)
+            held[item_key] = (f"The block of {item_key} is missing from {lost_text}, but the {kept_text} copy on this machine still has it. "
+                              "Something may have rewritten that file without the block; that is not a choice to delete the section everywhere.")
+        return held
 
     # ------------------------------------------------------------ carrying edits back
 
