@@ -46,6 +46,23 @@ class PreCommitTests(unittest.TestCase):
         self.assertIn("not checked", error)
         self.assertIn("CONTRIBUTING.md", error)
 
+    def test_without_the_list_python_cache_files_are_still_refused(self):
+        (self.repo / "__pycache__").mkdir()
+        (self.repo / "__pycache__" / "notes.cpython-313.pyc").write_bytes(b"\x00cache")
+        git(self.repo, "add", "-f", "__pycache__/notes.cpython-313.pyc")
+        code, error = self.run_hook()
+        self.assertEqual(code, 1)
+        self.assertIn("Python cache files", error)
+        self.assertIn("not checked for terms", error)
+
+    def test_without_the_list_binary_files_are_still_refused(self):
+        (self.repo / "picture.bin").write_bytes(b"\x00\x01\x02binary\x00")
+        git(self.repo, "add", "picture.bin")
+        code, error = self.run_hook()
+        self.assertEqual(code, 1)
+        self.assertIn("binary files", error)
+        self.assertIn("picture.bin", error)
+
     def test_a_list_with_no_terms_says_no_terms_were_checked(self):
         self.write_list("# only a comment\n\n")
         self.stage("Plain text.\n")
