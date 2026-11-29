@@ -11,8 +11,15 @@ try:
     with open(path, encoding="utf-8") as handle:
         terms = [line.strip() for line in handle if line.strip() and not line.startswith("#")]
 except OSError:
+    # The list is each contributor's own and stays outside the repository, so a missing one does not block
+    # the commit; say so, so that a commit nothing checked never looks like one that passed.
+    sys.stderr.write("agent-kit-sync pre-commit: there is no term list at " + path + ", so this commit was not checked "
+                     "for terms, Python cache files, or binary files. Create the list, one term per line, to turn the check on; "
+                     "see CONTRIBUTING.md.\n")
     sys.exit(0)
-names = subprocess.run(["git", "diff", "--cached", "--name-only", "--diff-filter=AM", "-z"], stdout=subprocess.PIPE, check=True).stdout.decode("utf-8", "replace").split("\0")
+if not terms:
+    sys.stderr.write("agent-kit-sync pre-commit: " + path + " lists no terms, so this commit was not checked for terms.\n")
+names =subprocess.run(["git", "diff", "--cached", "--name-only", "--diff-filter=AM", "-z"], stdout=subprocess.PIPE, check=True).stdout.decode("utf-8", "replace").split("\0")
 cache = [n for n in names if n.endswith((".pyc", ".pyo")) or "__pycache__/" in n]
 if cache:
     sys.stderr.write("This commit adds Python cache files, which hold this machine's paths: " + ", ".join(cache[:5]) + "\n")

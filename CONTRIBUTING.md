@@ -26,7 +26,7 @@ This repository is public. Before you commit, compare your changes with your own
 cp scripts/pre-commit .git/hooks/pre-commit
 ```
 
-The check runs only for contributors who install it, and the hosted tests cannot run it, because they cannot see your list.
+The check runs only for contributors who install it, and the hosted tests cannot run it, because they cannot see your list. Without the list, the check lets the commit through and says that it checked nothing; with a list that has no terms, it says that it checked no terms.
 
 ## Rules for code
 
