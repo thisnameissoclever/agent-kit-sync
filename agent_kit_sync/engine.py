@@ -13,14 +13,13 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from . import checks, gitops, render, sections, settings, toml, tomledit
 from .fsutil import ChangedUnderneath, atomic_write, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
-from .model import ConfigError, Inventory, Item, Machine, Module, describe_policy_change, load_inventory, load_local_modules, load_machine, load_module, policy_rows
+from .model import ConfigError, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
 from .paths import Layout, antigravity_plugin_dir, default_app_home
 from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, is_code_path, item_templates, values_for
 from .state import Alerts, Held, Index, Journal, RunRecord
 from .tree import CommitTree, Tree
 
 DELETION_GUARD = 3
-POLICY_APPROVAL = "policy:kit.toml"  # Held-change key, alert key, and approval key for a [policy] edit.
 QUIET_SECONDS = 15
 
 
@@ -832,7 +831,6 @@ class Engine:
             return
         from .tree import ignored
         head = gitops.head(self.checkout)
-        self._gate_policy_edit(head)
         paths, failed = [], []
         templated_paths, header_paths = self._templated_paths()
         systems = self._systems_by_module()
@@ -904,48 +902,6 @@ class Engine:
                     # Built on a version this machine did not write, so the file is not wholly its own.
                     self.index.drop_own_file(path)
             self._approve_own_items(paths, head, commit)
-
-    def _gate_policy_edit(self, head: Optional[str]) -> None:
-        """Hold an edit to kit.toml's [policy] table unless this machine's outgoing policy is push.
-
-        The table decides what every machine that follows it applies without asking, so an edit
-        to it waits for approval here the way an outgoing code edit does. The whole file is set
-        back to its last commit and saved with the held change; approving puts it back.
-        """
-        current = read_or_none(self.checkout / "kit.toml")
-        committed = gitops.show(self.checkout, "HEAD", "kit.toml") if head else None
-        old, new = policy_rows(committed), policy_rows(current)
-        if current is None or old is None or new is None or old == new or self.machine.policy.get("outgoing", "push") == "push":
-            return
-        if self.index.approvals.get(POLICY_APPROVAL) == sha256(current):
-            self.index.drop_approval(POLICY_APPROVAL)
-            self.index.save()  # Later steps reread approvals from disk, which would bring it back.
-            return
-        earlier = self.held.by_key(POLICY_APPROVAL)
-        replaced = " This edit replaces an earlier held edit to the table, whose saved copy is gone." if earlier and self.held.blob(earlier, "ours") != current else ""
-        summary = (describe_policy_change(old, new) + replaced + " This machine's outgoing policy holds edits to kit.toml's [policy] table for your approval, "
-                   "so kit.toml was set back to its last synced version. Approve to put this machine's version back and push it at the next sync.")
-        data = {"ours": current} if committed is None else {"ours": current, "set-back": committed}
-        entry = self.held.add(POLICY_APPROVAL, "policy-change", summary, ["approve", "discard"], data, path="kit.toml", set_back_absent=committed is None)
-        if entry["id"] not in self.report.held:
-            self.report.held.append(entry["id"])
-        if committed is not None:
-            gitops.run(self.checkout, "checkout", "HEAD", "--", "kit.toml", check=False)
-        else:
-            gitops.run(self.checkout, "rm", "-fq", "--cached", "--ignore-unmatch", "--", "kit.toml", check=False)
-            remove_file(self.checkout / "kit.toml")
-        self.alerts.raise_(POLICY_APPROVAL, f"agent-kit-sync held an edit to kit.toml's [policy] table. {summary}", "agent-kit-sync held")
-        self._reload_policy()  # The policy read at the start of this run came from the edit just set back.
-
-    def gate_policy_edit(self) -> None:
-        """Run the [policy] edit gate before anything reads the policy, as `_one_run` does before a tool update."""
-        if (self.checkout / ".git").exists():
-            self._gate_policy_edit(gitops.head(self.checkout))
-
-    def _reload_policy(self) -> None:
-        fresh = load_machine(self.layout)
-        for name in ("policy", "policy_sources", "policy_notes", "policy_problems"):
-            setattr(self.machine, name, getattr(fresh, name))
 
     def _hold_checkout_file(self, path: str, summary: str, ours: bytes, set_back: Optional[bytes]) -> None:
         """Save a checkout file that was set back, with what it was set back to, so `use-this` can tell if it changed since."""
@@ -1162,7 +1118,10 @@ class Engine:
 
     def merge_remote(self) -> None:
         self._merge_remote()
-        self._reload_policy()  # The merge can bring a new kit.toml [policy] table, which applies in this same sync.
+        # The merge can bring a new kit.toml [policy] table, which applies in this same sync.
+        fresh = load_machine(self.layout)
+        for name in ("policy", "policy_sources", "policy_notes", "policy_problems"):
+            setattr(self.machine, name, getattr(fresh, name))
 
     def _merge_remote(self) -> None:
         # A run started after a file write fetches at most once a minute; every other run fetches.

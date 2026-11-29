@@ -95,12 +95,8 @@ def _one_run(args, layout: Layout) -> int:
     machine = load_machine(layout)
     alerts = Alerts(layout)
     network = not args.offline
-    before = {alert["id"] for alert in alerts.open()}
-    engine = Engine(layout)
-    # An unapproved edit to kit.toml's [policy] table is set back first, so it cannot decide the tool update.
-    engine.gate_policy_edit()
     if not machine.cloud and not getattr(args, "quiet_wait", False):
-        outcome, detail = update(layout, engine.machine.policy.get("tool_updates", "apply"), network)
+        outcome, detail = update(layout, machine.policy.get("tool_updates", "apply"), network)
         if outcome == "failed":
             alerts.raise_("tool-update", f"An agent-kit-sync update failed its self-test, so this machine stays on the version it has. {detail[-200:]}", "agent-kit-sync status")
         elif outcome == "held":
@@ -110,7 +106,8 @@ def _one_run(args, layout: Layout) -> int:
             _offline_count(layout, reset=True)
         if outcome == "offline" and network and _offline_count(layout) >= 20:
             alerts.raise_("tool-update", f"agent-kit-sync has not reached its own repository in 20 runs, so it is not updating. {detail[-200:]}", "agent-kit-sync doctor")
-    before |= {alert["id"] for alert in alerts.open() if alert.get("key") == "tool-update"}  # As before the gate moved here: no notice for these.
+    before = {alert["id"] for alert in alerts.open()}
+    engine = Engine(layout)
     engine.throttle_fetch = bool(getattr(args, "quiet_wait", False))
     report = engine.run(network=network)
     alerts.close("run")

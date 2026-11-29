@@ -37,13 +37,6 @@ POLICY_VALUES = {
 # The rows the config repo's kit.toml [policy] table may set for every machine that follows it.
 # `outgoing`, `approval`, and `repository_policy` stay with each machine.
 REPOSITORY_POLICY_KEYS = ("skills", "new_items", "code_changes", "other_changes", "tool_updates")
-POLICY_EFFECTS = {
-    "skills": {"apply": "install new and changed skills, including their scripts, without asking", "ask": "ask before installing new and changed skills"},
-    "new_items": {"apply": "install new items from the config repo without asking", "ask": "ask before installing new items"},
-    "code_changes": {"apply": "apply code changes, such as hooks and scripts, without asking", "ask": "ask before applying code changes"},
-    "other_changes": {"apply": "apply text changes and removals without asking", "ask": "ask before applying text changes and removals"},
-    "tool_updates": {"apply": "update agent-kit-sync itself from its main branch without asking", "ask": "ask before updating agent-kit-sync", "pin": "never update agent-kit-sync"},
-}
 OVERRIDE_KINDS = ("disable", "replace", "prepend", "append", "pin")
 
 
@@ -301,30 +294,6 @@ def repository_policy_problems(table) -> List[str]:
     if not isinstance(table, dict):
         return ["policy must be a table"]
     return [problem for problem in (repository_row_problem(key, value) for key, value in table.items()) if problem]
-
-
-def policy_rows(kit_text: Optional[bytes]) -> Optional[dict]:
-    """The [policy] table of a kit.toml file's bytes, or None when the file cannot be read as TOML."""
-    if kit_text is None:
-        return {}
-    try:
-        table = toml.loads(kit_text.decode("utf-8")).get("policy", {})
-    except (toml.TOMLDecodeError, UnicodeDecodeError):
-        return None
-    return table if isinstance(table, dict) else {"policy": table}
-
-
-def describe_policy_change(old: dict, new: dict) -> str:
-    """Say in plain words what a change to kit.toml's [policy] table does once it is pushed."""
-    effects = []
-    for key in sorted(set(old) | set(new)):
-        if key in new and old.get(key) != new[key]:
-            effects.append(POLICY_EFFECTS.get(key, {}).get(new[key], f"use {new[key]!r} for {key}, which agent-kit-sync does not accept"))
-    removed = [key for key in sorted(old) if key not in new]
-    text = ("If pushed, this change makes every machine that follows the repository policy " + "; ".join(effects) + ".") if effects else ""
-    for key in removed:
-        text += f" The config repo stops setting {key}, so each machine's own {key} row applies again."
-    return text.strip()
 
 
 def default_folders(layout: Layout, projects: Optional[Path] = None) -> Dict[str, Path]:

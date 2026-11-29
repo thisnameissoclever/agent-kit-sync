@@ -8,7 +8,7 @@ import sys
 from pathlib import Path, PurePosixPath
 
 from . import gitops, toml
-from .fsutil import atomic_write, prune_empty_dirs, read_or_none, sha256
+from .fsutil import atomic_write, prune_empty_dirs, read_or_none
 from .model import load_machine
 from .paths import Layout
 from .state import Alerts, Held, Index
@@ -46,7 +46,6 @@ ALERT_KEYS = {
     "edit": "held:{item_key}", "outgoing": "held:{item_key}", "setting": "setting:{setting_key}",
     "incoming": "incoming:{item_key}", "new-item": "incoming:{item_key}", "removal": "incoming:{item_key}",
     "collision": "collision:{app}|{item_key}", "deletion": "deletions", "checkout-edit": "checkout:{path}",
-    "policy-change": "policy:{path}",
 }
 
 
@@ -218,41 +217,6 @@ def _checkout_edit(layout, machine, index, entry, choice):
     return f"Discarded the saved version of {path}."
 
 
-def _without_policy(blob):
-    """A kit.toml file's contents without its [policy] table, or its bytes when it is not TOML."""
-    if blob is None:
-        return None
-    try:
-        data = toml.loads(blob.decode("utf-8"))
-    except (toml.TOMLDecodeError, UnicodeDecodeError):
-        return blob
-    data.pop("policy", None)
-    return data
-
-
-def _policy_change(layout, machine, index, entry, choice):
-    """An edit to kit.toml's [policy] table, held by this machine's outgoing policy and set back."""
-    held = Held(layout)
-    blob = held.blob(entry, "ours")
-    set_back = None if entry.get("set_back_absent") else held.blob(entry, "set-back")
-    if choice != "approve":
-        message = "Discarded the edit to kit.toml's [policy] table; the config repo keeps its rows."
-        if blob is not None and _without_policy(blob) != _without_policy(set_back):
-            kept = layout.state / "discarded" / f"kit.toml-{entry['id']}"
-            atomic_write(kept, blob)  # Held.remove deletes the held copy, so the other edits are kept here.
-            message += f" The saved kit.toml also had other edits, which were not applied; it is kept at {kept}."
-        return message
-    from .engine import POLICY_APPROVAL
-    target = layout.config / "kit.toml"
-    current = read_or_none(target)
-    if blob is None or current not in (set_back, blob):
-        raise Refused(f"kit.toml changed after agent-kit-sync set it back, for example through a merge from another machine, so approving would put an old copy of the whole file back. "
-                      f"Discard this held change with agent-kit-sync held resolve {entry['id']} discard, then make the [policy] edit again in the current kit.toml.")
-    atomic_write(target, blob)
-    index.approvals[POLICY_APPROVAL] = sha256(blob)
-    return "Approved the edit to kit.toml's [policy] table; it is committed and pushed at the next sync."
-
-
 def _edit_conflict(layout, machine, index, entry, choice):
     if choice == "use-this":
         return "Copy the saved version back into the installed copy you want, then sync; agent-kit-sync carries it back."
@@ -275,7 +239,7 @@ def _collision(layout, machine, index, entry, choice):
 HANDLERS = {
     "edit": _edit, "outgoing": _edit, "setting": _setting, "incoming": _incoming, "new-item": _incoming, "removal": _incoming,
     "deletion": _deletion, "merge-conflict": _merge, "edit-conflict": _edit_conflict, "collision": _collision,
-    "checkout-edit": _checkout_edit, "policy-change": _policy_change,
+    "checkout-edit": _checkout_edit,
 }
 
 
