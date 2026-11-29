@@ -41,6 +41,8 @@ class Index:
         self.copies: Dict[str, dict] = dict(raw.get("copies", {}))
         self.settings: Dict[str, dict] = dict(raw.get("settings", {}))
         self.blocks: Dict[str, dict] = dict(raw.get("blocks", {}))
+        # Cursor's and Antigravity's rule files this machine wrote: app, then item key, then file names.
+        self.rule_files: Dict[str, Dict[str, List[str]]] = dict(raw.get("rule_files", {}))
         self.items: Dict[str, dict] = dict(raw.get("items", {}))
         self.registrations: Dict[str, dict] = dict(raw.get("registrations", {}))
         self.hooks: List[dict] = list(raw.get("hooks", []))
@@ -110,6 +112,7 @@ class Index:
             "copies": self.copies,
             "settings": self.settings,
             "blocks": self.blocks,
+            "rule_files": self.rule_files,
             "items": self.items,
             "registrations": self.registrations,
             "hooks": self.hooks,

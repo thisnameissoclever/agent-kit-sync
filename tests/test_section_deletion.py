@@ -20,7 +20,7 @@ def drop_block(machine, path, key="writing/plain"):
     machine.write(path, text[:text.index(begin)] + text[text.index(end) + len(end):].lstrip("\n"))
 
 
-class PartialSectionDeletionTests(TwoMachines):
+class SectionMachines(TwoMachines):
     def remote_manifest(self):
         return git(self.remote, "show", "main:modules/writing/module.toml")
 
@@ -31,6 +31,14 @@ class PartialSectionDeletionTests(TwoMachines):
         from agent_kit_sync.resolve import resolve
         with machine.env():
             self.assertEqual(resolve(machine.layout, entry["id"], choice), 0)
+
+    def rule_file(self, machine, app):
+        found = list(machine.path(".cursor" if app == "cursor" else ".gemini").rglob("agent-kit-sync--writing--plain.md*"))
+        self.assertEqual(len(found), 1, found)
+        return found[0]
+
+
+class PartialSectionDeletionTests(SectionMachines):
 
     def held_partial(self):
         """Machines a and b in sync, then a's CLAUDE.md loses the block and a syncs."""
@@ -159,24 +167,86 @@ class PartialSectionDeletionTests(TwoMachines):
         self.assertEqual(report.deletions, ["writing/plain"])
         self.assertEqual(self.deletion_holds(engine), [])
 
-    def test_cursor_rule_file_does_not_count_as_a_copy(self):
+    def check_rule_file_still_has_the_section(self, app, label):
+        self.standard_config()
+        a = self.machine("a", apps=("claude", app))
+        a.sync()
+        self.rule_file(a, app)
+        drop_block(a, a.path(".claude", "CLAUDE.md"))
+        engine, report = a.sync()
+        self.assertEqual(report.deletions, [])
+        holds = self.deletion_holds(engine)
+        self.assertEqual(len(holds), 1)
+        self.assertIn(f"the {label} copy", holds[0]["summary"])
+        self.assertIn('name = "plain"', self.remote_manifest())
+
+    def test_cursor_rule_file_counts_as_a_copy_that_still_has_the_section(self):
+        self.check_rule_file_still_has_the_section("cursor", "Cursor")
+
+    def test_antigravity_rule_file_counts_as_a_copy_that_still_has_the_section(self):
+        self.check_rule_file_still_has_the_section("antigravity", "Antigravity")
+
+    def check_lost_rule_file_is_held(self, app, label):
+        self.standard_config()
+        a = self.machine("a", apps=("claude", app))
+        a.sync()
+        rule = self.rule_file(a, app)
+        rule.unlink()
+        engine, report = a.sync()
+        self.assertEqual(report.deletions, [])
+        holds = self.deletion_holds(engine)
+        self.assertEqual(len(holds), 1)
+        self.assertIn(label, holds[0]["summary"])
+        self.assertIn(str(rule), holds[0]["summary"])
+        self.assertIn("the Claude Code copy", holds[0]["summary"])
+        self.assertFalse(rule.exists())
+        self.assertIn('name = "plain"', self.remote_manifest())
+        self.resolve(a, holds[0], "restore")
+        engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assertTrue(rule.exists())
+        self.assertIn("Write plainly.", a.read(".claude", "CLAUDE.md"))
+        _engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held), ([], []))
+
+    def test_lost_cursor_rule_file_is_held_while_claude_md_has_the_block(self):
+        self.check_lost_rule_file_is_held("cursor", "Cursor")
+
+    def test_lost_antigravity_rule_file_is_held_while_claude_md_has_the_block(self):
+        self.check_lost_rule_file_is_held("antigravity", "Antigravity")
+
+    def test_block_and_rule_file_both_lost_is_deleted_as_before(self):
         self.standard_config()
         a = self.machine("a", apps=("claude", "cursor"))
         a.sync()
-        rules = list(a.path(".cursor", "rules").glob("agent-kit-sync--writing--plain*.mdc"))
-        self.assertTrue(rules)
+        self.rule_file(a, "cursor").unlink()
         drop_block(a, a.path(".claude", "CLAUDE.md"))
         engine, report = a.sync()
         self.assertEqual(report.deletions, ["writing/plain"])
         self.assertEqual(self.deletion_holds(engine), [])
+        self.assertNotIn('name = "plain"', self.remote_manifest())
 
-    def test_antigravity_rule_file_does_not_count_as_a_copy(self):
+    def test_lost_rule_file_on_a_cursor_only_machine_is_written_again_as_before(self):
         self.standard_config()
-        a = self.machine("a", apps=("claude", "antigravity"))
+        a = self.machine("a", apps=("cursor",))
         a.sync()
-        rules = list(a.path(".gemini").rglob("agent-kit-sync--writing--plain*.md"))
-        self.assertTrue(rules)
+        rule = self.rule_file(a, "cursor")
+        rule.unlink()
+        engine, report = a.sync()
+        self.assertEqual((report.deletions, report.held), ([], []))
+        self.assertTrue(rule.exists())
+        self.assertIn('name = "plain"', self.remote_manifest())
+
+    def test_rule_file_not_written_yet_does_not_count_as_lost(self):
+        # Cursor joins the machine in the same sync that finds both blocks gone: its rule file was never
+        # written, so every copy this machine had is gone and the section is deleted as before.
+        self.standard_config()
+        a = self.machine("a")
+        a.sync()
+        a.path(".cursor").mkdir()
+        a.write_machine(dict(a.machine_data(), apps=["claude", "codex", "cursor"]))
         drop_block(a, a.path(".claude", "CLAUDE.md"))
+        drop_block(a, a.path(".codex", "AGENTS.md"))
         engine, report = a.sync()
         self.assertEqual(report.deletions, ["writing/plain"])
         self.assertEqual(self.deletion_holds(engine), [])
@@ -293,6 +363,80 @@ class PartialSectionDeletionTests(TwoMachines):
         engine, report = a.sync()
         self.assertEqual(report.deletions, [])
         self.assertEqual(self.deletion_holds(engine, key), [])
+
+
+class EditBeatsDeletionTests(SectionMachines):
+    """One copy of a section deleted and another edited in the same run: the edit wins."""
+
+    def edit_and_drop(self, deletion_newer):
+        import os
+        self.standard_config()
+        a, b = self.machine("a"), self.machine("b")
+        a.sync()
+        b.sync()
+        claude, codex = a.path(".claude", "CLAUDE.md"), a.path(".codex", "AGENTS.md")
+        a.write(codex, codex.read_text(encoding="utf-8").replace("Write plainly.", "Write plainly and briefly."))
+        drop_block(a, claude)
+        edited = codex.stat().st_mtime_ns
+        shift = 5_000_000_000 if deletion_newer else -5_000_000_000
+        os.utime(claude, ns=(edited, edited + shift))
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.edits, ["writing/plain"])
+        self.assertEqual(report.deletions, [])
+        self.assertEqual([e for e in engine.held.all() if e.get("item_key") == "writing/plain"], [])
+        source = a.layout.config / "modules/writing/sections/plain.md"
+        self.assertIn("briefly", source.read_text(encoding="utf-8"))
+        self.assertIn('name = "plain"', (a.layout.config / "modules/writing/module.toml").read_text(encoding="utf-8"))
+        self.assertIn('name = "plain"', self.remote_manifest())
+        self.assertIn("briefly", git(self.remote, "show", "main:modules/writing/sections/plain.md"))
+        self.assertIn("Write plainly and briefly.", a.read(".claude", "CLAUDE.md"))
+        _engine, report = a.sync()
+        self.assertEqual((report.errors, report.deletions, report.held), ([], [], []))
+        b.sync()
+        self.assertIn("Write plainly and briefly.", b.read(".claude", "CLAUDE.md"))
+
+    def test_edit_wins_over_a_newer_deletion(self):
+        self.edit_and_drop(deletion_newer=True)
+
+    def test_edit_wins_over_an_older_deletion(self):
+        self.edit_and_drop(deletion_newer=False)
+
+    def test_edit_wins_over_a_lost_rule_file(self):
+        self.standard_config()
+        a = self.machine("a", apps=("claude", "cursor"))
+        a.sync()
+        rule = self.rule_file(a, "cursor")
+        rule.unlink()
+        claude = a.path(".claude", "CLAUDE.md")
+        a.write(claude, claude.read_text(encoding="utf-8").replace("Write plainly.", "Write plainly and briefly."))
+        engine, report = a.sync()
+        self.assertEqual((report.errors, report.edits, report.deletions), ([], ["writing/plain"], []))
+        self.assertEqual(engine.held.all(), [])
+        self.assertIn("Write plainly and briefly.", rule.read_text(encoding="utf-8"))
+
+
+class BuiltinDeletionGuardTests(SectionMachines):
+    def test_held_deletion_of_a_builtin_item_does_not_offer_delete_everywhere(self):
+        import shutil
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.resolve import resolve
+        self.standard_config()
+        a = self.machine("a")
+        a.sync()
+        shutil.rmtree(a.path(".claude"))
+        engine, _report = a.sync()
+        builtin = [e for e in engine.held.all() if e["kind"] == "deletion" and e["item_key"].startswith("agent-kit-sync/")]
+        self.assertTrue(builtin)
+        for entry in builtin:
+            self.assertEqual(entry["choices"], ["restore", "disable-here"])
+        others = [e for e in engine.held.all() if e["kind"] == "deletion" and not e["item_key"].startswith("agent-kit-sync/")]
+        self.assertTrue(others)
+        self.assertIn("delete-everywhere", others[0]["choices"])
+        with a.env(), mock.patch.object(Engine, "_delete_item") as delete_item:
+            self.assertEqual(resolve(a.layout, builtin[0]["id"], "delete-everywhere"), 2)
+        delete_item.assert_not_called()
 
 
 if __name__ == "__main__":

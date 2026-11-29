@@ -347,6 +347,7 @@ class Engine:
                     if sha256(block) != entry["hash"]:
                         changes.append(LocalChange("section-edit", entry["item_key"], module, item, app, block_key, path, block,
                                                    sha256(blocks[entry["key"]].encode("utf-8"))))
+        lost_rules = self._lost_rule_files(present)
         for setting_key, entry in sorted(self.index.settings.items()):
             if entry.get("force") or (entry.get("held") and self.held.find(entry["held"])):
                 continue
@@ -367,10 +368,53 @@ class Engine:
                 change = LocalChange("setting", entry["item_key"], module, item, entry["app"], setting_key, path)
                 change.new = json.dumps(None if current is settings.MISSING else current).encode("utf-8")
                 changes.append(change)
-        return self._guard_deletions(changes, known, present)
+        return self._guard_deletions(changes, known, present, lost_rules)
 
     def _instruction_paths(self) -> Dict[str, Path]:
         return {app: self.machine.app_homes[app] / name for app, name in INSTRUCTION_FILES.items() if app in self.machine.apps}
+
+    def _rule_folders(self) -> Dict[str, Path]:
+        """The folders of Cursor's and Antigravity's rule files, for the apps this machine has."""
+        folders = {"cursor": Path.home() / ".cursor" / "rules",   # The folder Cursor reads; it has no setting to move it.
+                   "antigravity": antigravity_plugin_dir(self.machine.app_homes.get("antigravity") or default_app_home("antigravity")) / "rules"}
+        return {app: folder for app, folder in folders.items() if app in self.machine.apps}
+
+    @staticmethod
+    def _own_rule_file(path: Path, name: str) -> bool:
+        from .cursor_rules import read_mark
+        data = read_or_none(path)
+        mark = read_mark(data.decode("utf-8", "replace")) if data is not None else None
+        return mark is not None and mark.name == name
+
+    def _lost_rule_files(self, present: Dict[str, Set[str]]) -> List[LocalChange]:
+        """The sections whose rule files this machine wrote are not all still agent-kit-sync's files.
+        These rule files are never carried back: a lost one only counts as a missing copy of its section,
+        and the app of each one still there goes into `present`."""
+        lost: List[LocalChange] = []
+        for app, folder in self._rule_folders().items():
+            for item_key, names in sorted(self.index.rule_files.get(app, {}).items()):
+                if self.frozen(item_key) or self.forced(item_key):
+                    continue
+                missing = [name for name in names if not self._own_rule_file(folder / name, name)]
+                if missing:
+                    module, item = item_key.split("/", 1)
+                    lost.append(LocalChange("rule-delete", item_key, module, item, app, "", folder / missing[0]))
+                else:
+                    present.setdefault(item_key, set()).add(app)
+        return lost
+
+    def _record_rule_files(self, app: str, folder: Path, rules: list, failed: Set[str]) -> None:
+        """Note which of `app`'s rule files are agent-kit-sync's after a write, so a later run can tell a
+        rule file that vanished from one that was never written. A held or failed item keeps its note."""
+        record = {key: names for key, names in self.index.rule_files.get(app, {}).items()
+                  if self.frozen(key) or key.split("/", 1)[0] in failed}
+        planned: Dict[str, List[str]] = {}
+        for rule in rules:
+            planned.setdefault(f"{rule.module}/{rule.item}", []).append(rule.name)
+        for key, names in planned.items():
+            if all(self._own_rule_file(folder / name, name) for name in names):
+                record[key] = names
+        self.index.rule_files[app] = record
 
     def _new_skill_files(self, modules: Dict[str, Module]) -> List[LocalChange]:
         """Files an agent added inside an installed skill folder."""
@@ -408,7 +452,8 @@ class Engine:
                                                  sha256(data), f"{base}/{rel}"))
         return found
 
-    def _guard_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]]) -> List[LocalChange]:
+    def _guard_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]],
+                         lost_rules: List[LocalChange]) -> List[LocalChange]:
         deleted_items = {change.item_key for change in changes if change.kind in ("delete", "section-delete")}
         vanished_apps = {
             app for app in self.machine.apps
@@ -421,12 +466,15 @@ class Engine:
         else:
             guarded = {change.item_key for change in changes if change.kind in ("delete", "section-delete") and change.app in vanished_apps}
             reason = "an agent app's whole folder is missing"
-        partial = self._partial_section_deletions(changes, modules, present)
+        partial = self._partial_section_deletions(changes, modules, present, lost_rules)
         if not guarded and not partial:
             return changes
         for item_key in sorted(guarded | set(partial)):
             summary = partial.get(item_key) or f"{item_key} is missing on this machine, and {reason}, which usually means an app was removed or reset rather than a choice to delete it everywhere."
-            entry = self.held.add(f"deletion:{item_key}", "deletion", summary, ["restore", "delete-everywhere", "disable-here"], item_key=item_key)
+            module = modules.get(item_key.split("/", 1)[0])
+            # An item that comes with agent-kit-sync itself has no config repo entry to delete.
+            choices = ["restore", "disable-here"] if module is not None and module.source == "builtin" else ["restore", "delete-everywhere", "disable-here"]
+            entry = self.held.add(f"deletion:{item_key}", "deletion", summary, choices, item_key=item_key)
             self.index.items.setdefault(item_key, {})["frozen"] = entry["id"]
             self.report.held.append(entry["id"])
         messages = []
@@ -435,28 +483,29 @@ class Engine:
         if len(partial) == 1:
             messages.extend(f"agent-kit-sync held the deletion of {item_key}. {summary}" for item_key, summary in partial.items())
         elif partial:
-            messages.append(f"agent-kit-sync held the deletion of {len(partial)} sections whose blocks are missing from one of this machine's instruction files but still in another: {', '.join(sorted(partial))}.")
+            messages.append(f"agent-kit-sync held the deletion of {len(partial)} sections whose copy in one app on this machine is missing while another app's copy still has them: {', '.join(sorted(partial))}.")
         self.alerts.raise_("deletions", " ".join(messages), "agent-kit-sync held")
         return [change for change in changes if change.item_key not in guarded and change.item_key not in partial]
 
-    def _partial_section_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]]) -> Dict[str, str]:
-        """Sections whose block is missing from some of this machine's instruction files but still in
-        another, with the summary of the held deletion for each.
+    def _partial_section_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]],
+                                   lost_rules: List[LocalChange]) -> Dict[str, str]:
+        """Sections with a copy missing on this machine while another copy still has them, with the
+        summary of the held deletion for each.
 
         A section's installed copies on this machine are its marker blocks in CLAUDE.md and AGENTS.md
-        that the index records, for the apps this machine has. Cursor's and Antigravity's rule files
-        are written only and never read back, so they never count. `present` holds the apps whose
-        file was read and still has the block; a missing file, or one whose markers do not pair up,
-        is not evidence that the block is still there. A block deleted alongside an edit of the same
-        section is left to the edit, as before, and a section that comes with agent-kit-sync itself is
-        never deleted from here at all.
+        that the index records, and the Cursor and Antigravity rule files the index records this
+        machine wrote, for the apps this machine has. `present` holds the apps whose copy was read and
+        still has the section; a missing file, or one whose markers do not pair up, is not evidence
+        that the section is still there. A copy lost alongside an edit of the same section is left to
+        the edit, which writes it back. When only rule files are lost and no other copy has the
+        section, they are written again, as before, since a rule file is never carried back.
         """
         by_item: Dict[str, List[LocalChange]] = {}
-        for change in changes:
+        for change in changes + lost_rules:
             by_item.setdefault(change.item_key, []).append(change)
         held: Dict[str, str] = {}
         for item_key, group in sorted(by_item.items()):
-            if any(change.kind != "section-delete" for change in group):
+            if any(change.kind not in ("section-delete", "rule-delete") for change in group):
                 continue
             module = modules.get(item_key.split("/", 1)[0])
             if module is None or module.source == "builtin":
@@ -465,10 +514,11 @@ class Engine:
             kept = sorted(present.get(item_key, set()) - set(lost))
             if not kept:
                 continue
-            lost_text = " and ".join(f"{self._app_label(change.app)}'s {change.path}" for change in sorted(group, key=lambda c: c.app))
-            kept_text = " and ".join(self._app_label(app) for app in kept)
-            held[item_key] = (f"The block of {item_key} is missing from {lost_text}, but the {kept_text} copy on this machine still has it. "
-                              "Something may have rewritten that file without the block; that is not a choice to delete the section everywhere.")
+            lost_text = " and ".join(f"{self._app_label(change.app)}'s {'rule file ' if change.kind == 'rule-delete' else ''}{change.path}"
+                                     for change in sorted(group, key=lambda c: c.app))
+            kept_text = " and ".join(self._app_label(app) for app in kept) + (" copies on this machine still have it" if len(kept) > 1 else " copy on this machine still has it")
+            held[item_key] = (f"The copy of {item_key} in {lost_text} is missing, but the {kept_text}. "
+                              "Something may have rewritten or removed that file; that is not a choice to delete the section everywhere.")
         return held
 
     # ------------------------------------------------------------ carrying edits back
@@ -515,7 +565,9 @@ class Engine:
             return
         deletes = [c for c in changes if c.kind in ("delete", "section-delete")]
         edits = [c for c in changes if c.kind not in ("delete", "section-delete")]
-        whole = self._deletes_whole_item(item, deletes, edits)
+        if item.kind == "section" and edits:
+            deletes = []  # Another copy's edit wins over a deleted block, which install writes back with the edit.
+        whole =self._deletes_whole_item(item, deletes, edits)
         if whole:
             if not module.local and self.machine.policy.get("outgoing") == "ask":
                 self._hold_edit(module, item, changes, "This machine's policy holds every edit, including deletions, before it leaves this machine.", {}, outgoing=True)
@@ -2078,6 +2130,7 @@ class Engine:
         if "cursor" not in self.machine.apps or everything_removed:
             # Cursor left this machine, or agent-kit-sync is being removed: take only its own files away.
             outcome = cursor_rules.write_rules(folder, [], set(), backups)
+            self.index.rule_files.pop("cursor", None)
             for key in ("cursor-rules", "cursor-rule-import", "cursor-rule-size", "cursor-rule-foreign"):
                 self.alerts.close(key)
             self._close_edited_notice()
@@ -2093,6 +2146,7 @@ class Engine:
         # A module that failed this run, or an item with a held edit, keeps its rule files as they are.
         keep = {(module, item) for module, item in cursor_rules.owners(folder) if module in failed or self.frozen(f"{module}/{item}")}
         outcome = cursor_rules.write_rules(folder, planned.rules, keep, backups)
+        self._record_rule_files("cursor", folder, planned.rules, failed)
         self._alert_list("cursor-rule-import", planned.unmatched + planned.unreadable, "Cursor does not follow @path lines, and these lines in synced sections name no file agent-kit-sync installs as text, so Cursor gets the bare line: {listed}. Install the file with a [[files]] item, or write its text into the section.")
         self._alert_list("cursor-rule-size", planned.oversized, f"Cursor reads only the first {cursor_rules.RULE_LIMIT:,} bytes of a rule, and these rule files are still larger after splitting: {{listed}}. Shorten the section's longest paragraph.")
         self._alert_list("cursor-rule-foreign", outcome.foreign, "agent-kit-sync did not write these Cursor rule files, because a file it did not write is at the same name: {listed}. Rename the file, then run agent-kit-sync sync.")
@@ -2119,6 +2173,7 @@ class Engine:
         backups = self.layout.state / "backups" / "antigravity-rules"
         if "antigravity" not in self.machine.apps or everything_removed:
             outcome = antigravity_rules.write_rules(folder, [], set(), backups)
+            self.index.rule_files.pop("antigravity", None)
             manifest_error = antigravity_rules.remove_manifest(plugin_dir)
             for key in ("antigravity-rules", "antigravity-rule-import", "antigravity-rule-size", "antigravity-rule-foreign"):
                 self.alerts.close(key)
@@ -2143,6 +2198,7 @@ class Engine:
         planned = antigravity_rules.plan_rules(blocks, support)
         keep = {(module, item) for module, item in antigravity_rules.owners(folder) if module in failed or self.frozen(f"{module}/{item}")}
         outcome = antigravity_rules.write_rules(folder, planned.rules, keep, backups)
+        self._record_rule_files("antigravity", folder, planned.rules, failed)
         self._alert_list("antigravity-rule-import", planned.unmatched + planned.unreadable, "Antigravity plugins do not follow @path lines, and these lines in synced sections name no file agent-kit-sync installs as text, so Antigravity gets the bare line: {listed}. Install the file with a [[files]] item, or write its text into the section.")
         self._alert_list("antigravity-rule-size", planned.oversized, f"Antigravity reads only the first {antigravity_rules.RULE_LIMIT:,} bytes of a rule, and these rule files are still larger after splitting: {{listed}}. Shorten the section's longest paragraph.")
         self._alert_list("antigravity-rule-foreign", outcome.foreign, "agent-kit-sync did not write these Antigravity rule files, because a file it did not write is at the same name: {listed}. Rename the file, then run agent-kit-sync sync.")

@@ -173,6 +173,8 @@ def _deletion(layout, machine, index, entry, choice):
             index.drop_copy(key)
         for key in [k for k, e in index.blocks.items() if e["item_key"] == item_key]:
             del index.blocks[key]
+        for records in index.rule_files.values():
+            records.pop(item_key, None)
         return f"{item_key} will be installed again."
     if choice == "disable-here":
         data = toml.load_file(layout.machine_file)
