@@ -81,20 +81,35 @@ class RepositoryPolicyModelTests(unittest.TestCase):
                     load_inventory(self.layout.config)
                 machine = self.load()
                 self.assertEqual(machine.policy.get(key), {"outgoing": "push", "approval": "agent", "repository_policy": None}[key])
-                self.assertEqual(machine.policy["code_changes"], "apply")
+                self.assertEqual(machine.policy["code_changes"], "ask")  # The whole refused table is ignored.
                 self.assertTrue(any(f"policy.{key}" in problem for problem in machine.policy_problems))
 
-    def test_invalid_and_unknown_repository_rows_are_reported_and_not_applied(self):
+    def test_any_bad_repository_row_makes_the_machine_ignore_the_whole_table(self):
         self.write({"code_changes": "always", "new_item": "apply", "other_changes": "apply"}, ASK)
         with self.assertRaisesRegex(ConfigError, r"kit\.toml.*policy\.code_changes"):
             load_inventory(self.layout.config)
         machine = self.load()
         self.assertEqual(machine.policy["code_changes"], "ask")
-        self.assertEqual(machine.policy["other_changes"], "apply")
+        self.assertEqual(machine.policy["other_changes"], "ask")
         self.assertNotIn("new_item", machine.policy)
+        self.assertIn("machine.toml", machine.policy_sources["other_changes"])
         problems = " ".join(machine.policy_problems)
         self.assertIn("policy.code_changes", problems)
         self.assertIn("policy.new_item", problems)
+        self.assertIn("ignores the whole [policy] table", problems)
+
+    def test_tool_updates_from_a_refused_table_is_not_used(self):
+        from agent_kit_sync import cli
+        self.write({"tool_updates": "apply", "outgoing": "push"}, ASK)
+        self.assertEqual(self.load().policy["tool_updates"], "ask")
+        engine = mock.Mock()
+        engine.run.return_value = Report()
+        engine.machine = self.load()
+        with as_home(self.home), mock.patch("agent_kit_sync.selfupdate.update", return_value=("current", "x")) as update, \
+                mock.patch("agent_kit_sync.engine.Engine", return_value=engine), mock.patch("agent_kit_sync.register.register", return_value={}), \
+                mock.patch("agent_kit_sync.codex_trust.settle"), mock.patch("agent_kit_sync.notify.notify"):
+            cli._one_run(SimpleNamespace(offline=True, quiet_wait=False, background=True), self.layout)
+        self.assertEqual(update.call_args[0][1], "ask")
 
     def test_invalid_opt_out_value_names_the_file_and_key(self):
         self.write(ALL_APPLY, dict(ASK, repository_policy="maybe"))
@@ -133,6 +148,7 @@ class RepositoryPolicyModelTests(unittest.TestCase):
                 self.write(repository, dict(ASK, tool_updates=machine_row))
                 engine = mock.Mock()
                 engine.run.return_value = Report()
+                engine.machine = self.load()
                 with as_home(self.home), mock.patch("agent_kit_sync.selfupdate.update", return_value=("current", "x")) as update, \
                         mock.patch("agent_kit_sync.engine.Engine", return_value=engine), mock.patch("agent_kit_sync.register.register", return_value={}), \
                         mock.patch("agent_kit_sync.codex_trust.settle"), mock.patch("agent_kit_sync.notify.notify"):
@@ -298,10 +314,115 @@ class PolicyEditGateTests(TwoMachines):
         self.edit_policy(a, ALL_APPLY)
         engine, _report = a.sync()
         held = next(h for h in engine.held.all() if h["kind"] == "policy-change")
-        with a.env(), redirect_stdout(io.StringIO()):
+        out = io.StringIO()
+        with a.env(), redirect_stdout(out):
             self.assertEqual(resolve(a.layout, held["id"], "discard"), 0)
+        self.assertNotIn("other edits", out.getvalue())
         a.sync()
         self.assertNotIn("[policy]", self.remote_kit())
+
+    def held_policy(self, engine):
+        return [h for h in engine.held.all() if h["kind"] == "policy-change"]
+
+    def test_approving_after_kit_toml_changed_is_refused(self):
+        from agent_kit_sync.resolve import resolve
+        a = self.machine("a", policy=dict(ASK, new_items="apply", outgoing="ask-code"))
+        a.sync()
+        self.edit_policy(a, {"code_changes": "apply"})
+        engine, _report = a.sync()
+        held = self.held_policy(engine)[0]
+        self.seed_files({"kit.toml": toml.dumps({"format": 2, "modules": [{"name": "work"}, {"name": "extra"}]}),
+                         "modules/extra/module.toml": sections("two"), "modules/extra/sections/two.md": "Rule two.\n"}, "add extra")
+        a.sync()
+        self.assertIn("Rule two.", a.read(".claude", "CLAUDE.md"))
+        out = io.StringIO()
+        with a.env(), redirect_stdout(out):
+            self.assertEqual(resolve(a.layout, held["id"], "approve"), 1)
+        self.assertIn("discard", out.getvalue())
+        self.assertIn("make the [policy] edit again", out.getvalue())
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(len(self.held_policy(engine)), 1)
+        self.assertIn('name = "extra"', self.remote_kit())
+        self.assertNotIn("[policy]", self.remote_kit())
+        self.assertIn("Rule two.", a.read(".claude", "CLAUDE.md"))
+
+    def test_held_policy_edit_does_not_take_effect_on_the_editing_machine(self):
+        a = self.machine("a", policy=dict(ASK, new_items="apply", outgoing="ask-code"))
+        a.sync()
+        self.seed_files({"modules/work/sections/one.md": "Rule one, changed.\n"}, "change one")
+        engine, _report = a.sync()
+        self.assertEqual([h["kind"] for h in engine.held.all()], ["incoming"])
+        self.edit_policy(a, {"other_changes": "apply"})
+        engine, _report = a.sync()
+        self.assertEqual(sorted(h["kind"] for h in engine.held.all()), ["incoming", "policy-change"])
+        self.assertEqual(engine.machine.policy["other_changes"], "ask")
+        self.assertNotIn("Rule one, changed.", a.read(".claude", "CLAUDE.md"))
+
+    def test_one_run_reads_tool_updates_after_the_gate(self):
+        from agent_kit_sync import cli
+        a = self.machine("a", policy=dict(ASK, outgoing="ask"))
+        a.sync()
+        self.edit_policy(a, {"tool_updates": "apply"})
+        with a.env(), mock.patch("agent_kit_sync.selfupdate.update", return_value=("current", "x")) as update, \
+                mock.patch("agent_kit_sync.register.register", return_value={}), mock.patch("agent_kit_sync.codex_trust.settle"), mock.patch("agent_kit_sync.notify.notify"):
+            cli._one_run(SimpleNamespace(offline=True, quiet_wait=False, background=True), a.layout)
+        self.assertEqual(update.call_args[0][1], "ask")
+        self.assertNotIn("[policy]", (a.layout.config / "kit.toml").read_text(encoding="utf-8"))
+
+    def test_discard_keeps_other_kit_edits_on_disk(self):
+        from agent_kit_sync.resolve import resolve
+        a = self.machine("a", policy=dict(ASK, outgoing="ask"))
+        a.sync()
+        path = a.layout.config / "kit.toml"
+        path.write_text(path.read_text(encoding="utf-8") + '\n[migrations]\nexample = 0\n\n[policy]\nnew_items = "apply"\n', encoding="utf-8")
+        engine, _report = a.sync()
+        held = self.held_policy(engine)[0]
+        out = io.StringIO()
+        with a.env(), redirect_stdout(out):
+            self.assertEqual(resolve(a.layout, held["id"], "discard"), 0)
+        message = out.getvalue()
+        self.assertIn("other edits", message)
+        kept = Path(message.split("kept at ", 1)[1].split(" ", 1)[0].rstrip("."))
+        self.assertTrue(kept.is_file())
+        self.assertTrue(str(kept).startswith(str(a.layout.state)))
+        self.assertIn("example = 0", kept.read_text(encoding="utf-8"))
+
+    def test_second_policy_edit_replaces_the_held_one_and_says_so(self):
+        a = self.machine("a", policy=dict(ASK, outgoing="ask"))
+        a.sync()
+        self.edit_policy(a, {"new_items": "apply"})
+        engine, _report = a.sync()
+        first = self.held_policy(engine)[0]
+        self.assertNotIn("replaces an earlier held edit", first["summary"])
+        self.edit_policy(a, {"code_changes": "apply"})
+        engine, _report = a.sync()
+        held = self.held_policy(engine)
+        self.assertEqual(len(held), 1)
+        self.assertEqual(held[0]["id"], first["id"])
+        self.assertIn("replaces an earlier held edit", held[0]["summary"])
+        self.assertIn("code_changes", engine.held.blob(held[0], "ours").decode("utf-8"))
+
+    def test_policy_edit_when_kit_toml_is_missing_at_head(self):
+        from agent_kit_sync.resolve import resolve
+        git(self.seed, "rm", "-q", "kit.toml")
+        git(self.seed, "commit", "-q", "-m", "no kit.toml")
+        git(self.seed, "push", "-q", "origin", "HEAD:main")
+        a = self.machine("a", policy=dict(ASK, outgoing="ask"))
+        a.sync()
+        path = a.layout.config / "kit.toml"
+        path.write_text(kit({"code_changes": "apply"}), encoding="utf-8")
+        engine, _report = a.sync()
+        held = self.held_policy(engine)
+        self.assertEqual(len(held), 1)
+        self.assertFalse(path.exists())
+        self.assertNotIn("kit.toml", git(self.remote, "ls-tree", "--name-only", "main"))
+        with a.env(), redirect_stdout(io.StringIO()):
+            self.assertEqual(resolve(a.layout, held[0]["id"], "approve"), 0)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn("[policy]", self.remote_kit())
+        self.assertFalse(self.held_policy(engine))
 
     def test_policy_edit_is_pushed_when_outgoing_pushes(self):
         a = self.machine("a", policy=dict(ASK, outgoing="push"))

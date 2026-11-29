@@ -395,8 +395,9 @@ def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
 
     The built-in defaults come first, then `defaults.skills` in kit.toml, then the machine file's
     own rows, then kit.toml's [policy] rows unless the machine sets `repository_policy = "ignore"`.
-    A repository row that is not valid is left out here and reported, so the machine can still
-    fetch the correction; `load_inventory` refuses to install from such a config repo.
+    When any repository row is not valid, the whole table is left out here and reported, so the
+    machine keeps its own rows and can still fetch the correction; `load_inventory` refuses to
+    install from such a config repo.
     """
     if not isinstance(rows, dict):
         raise ConfigError(f"{path}: policy must be a table")
@@ -422,11 +423,12 @@ def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
         if repository:
             notes.append(f"This machine ignores the config repo's [policy] table, because {path} sets repository_policy = \"ignore\".")
         return policy, sources, notes, problems
+    refused = repository_policy_problems(repository)
+    if refused:
+        problems.extend(f"kit.toml: {problem}." for problem in refused)
+        problems.append("Because of that, this machine ignores the whole [policy] table of kit.toml and keeps its own rows until the config repo is corrected.")
+        return policy, sources, notes, problems
     for key, value in repository.items():
-        problem = repository_row_problem(key, value)
-        if problem:
-            problems.append(f"kit.toml {problem}, so this machine ignores that row.")
-            continue
         if key in rows and rows[key] != value:
             sources[key] = f"config repo kit.toml [policy]; this machine's own row says {rows[key]}"
             notes.append(f"The config repo's [policy] sets {key} = {value}, which replaces this machine's own row ({rows[key]}). Set repository_policy = \"ignore\" in {path} to keep this machine's rows.")
