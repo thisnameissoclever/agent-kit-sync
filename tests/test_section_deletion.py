@@ -241,7 +241,7 @@ class PartialSectionDeletionTests(SectionMachines):
     def test_disable_here_on_a_hold_kept_by_a_rule_file_stays_resolved(self):
         self.check_resolved_hold_stays_resolved("disable-here", ("claude", "cursor"))
 
-    def test_restore_keeps_an_edit_made_to_the_kept_copy_while_held(self):
+    def test_restore_writes_the_config_repo_version_over_an_edit_made_while_held(self):
         a, _b, engine, _report = self.held_partial()
         hold = self.deletion_holds(engine)[0]
         codex = a.path(".codex", "AGENTS.md")
@@ -249,12 +249,14 @@ class PartialSectionDeletionTests(SectionMachines):
         a.sync()
         self.resolve(a, hold, "restore")
         engine, report = a.sync()
-        self.assertEqual((report.errors, report.edits, report.held), ([], ["writing/plain"], []))
-        self.assertIn("Write plainly and briefly.", a.read(".codex", "AGENTS.md"))
-        self.assertIn("Write plainly and briefly.", a.read(".claude", "CLAUDE.md"))
-        self.assertIn("briefly", (a.layout.config / "modules/writing/sections/plain.md").read_text(encoding="utf-8"))
+        self.assertEqual((report.errors, report.edits, report.held, report.deletions), ([], [], [], []))
+        for parts in ((".codex", "AGENTS.md"), (".claude", "CLAUDE.md")):
+            self.assertIn("Write plainly.", a.read(*parts))
+            self.assertNotIn("briefly", a.read(*parts))
+        self.assertNotIn("briefly", (a.layout.config / "modules/writing/sections/plain.md").read_text(encoding="utf-8"))
         _engine, report = a.sync()
         self.assertEqual((report.errors, report.edits, report.held, report.deletions), ([], [], [], []))
+        self.assertIn('name = "plain"', self.remote_manifest())
 
     def unpaired_hold(self):
         """CLAUDE.md keeps the section but gains a stray marker; AGENTS.md loses the block."""
@@ -551,15 +553,114 @@ class RestoreTests(SectionMachines):
         self.assert_both_blocks_once(a)
         self.assert_settled(a)
 
-    def test_restore_keeps_an_edit_to_the_kept_copy_and_settles(self):
+    def test_restore_writes_the_config_repo_version_over_an_edit_to_the_kept_copy_and_settles(self):
         a, hold, _before = self.held_plain()
         codex = a.path(".codex", "AGENTS.md")
         a.write(codex, codex.read_text(encoding="utf-8").replace("Write plainly.", "Write plainly and briefly."))
         self.resolve(a, hold, "restore")
         _engine, report = a.sync()
-        self.assertEqual((report.errors, report.edits, report.deletions), ([], ["writing/plain"], []))
-        self.assertIn("Write plainly and briefly.", a.read(".claude", "CLAUDE.md"))
+        self.assertEqual((report.errors, report.edits, report.deletions), ([], [], []))
+        self.assert_both_blocks_once(a)
+        self.assertNotIn("briefly", a.read(".codex", "AGENTS.md"))
         self.assert_settled(a)
+
+    def test_restore_then_the_other_block_lost_before_the_next_sync_is_written_again(self):
+        # Probe p1: nothing is recorded after restore, so the loss is not read as a deletion.
+        a, hold, _before = self.held_plain()
+        self.resolve(a, hold, "restore")
+        drop_block(a, a.path(".codex", "AGENTS.md"))
+        self.assert_settled(a)
+        self.assert_both_blocks_once(a)
+
+    def test_restore_sync_then_the_other_block_lost_is_held_again(self):
+        a, hold, _before = self.held_plain()
+        self.resolve(a, hold, "restore")
+        a.sync()
+        drop_block(a, a.path(".codex", "AGENTS.md"))
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual(report.deletions, [])
+            self.assertEqual(len(self.deletion_holds(engine)), 1)
+        self.assertIn('name = "plain"', self.remote_manifest())
+        self.assertIn("Write plainly.", a.read(".claude", "CLAUDE.md"))
+
+    def four_held_by_count(self):
+        """Four sections vanish from CLAUDE.md, more than the count guard allows, and each is restored."""
+        names = ["plain", "s1", "s2", "s3"]
+        manifest = 'description = "Writing rules"\n' + "".join(f'\n[[sections]]\nname = "{n}"\nfile = "sections/{n}.md"\n' for n in names)
+        files = {"kit.toml": 'format = 1\n\n[[modules]]\nname = "writing"\n', ".gitattributes": "* text=auto eol=lf\n",
+                 "modules/writing/module.toml": manifest}
+        files.update({f"modules/writing/sections/{n}.md": f"Rule {n}.\n" for n in names})
+        self.seed_files(files)
+        a = self.machine("a")
+        a.sync()
+        for n in names:
+            drop_block(a, a.path(".claude", "CLAUDE.md"), f"writing/{n}")
+        engine, report = a.sync()
+        self.assertEqual(report.deletions, [])
+        holds = [e for e in engine.held.all() if e["kind"] == "deletion"]
+        self.assertEqual(sorted(e["item_key"] for e in holds), [f"writing/{n}" for n in sorted(names)])
+        for entry in holds:
+            self.resolve(a, entry, "restore")
+        return a, names
+
+    def assert_all_settled(self, machine, names):
+        for _ in range(2):
+            engine, report = machine.sync()
+            self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+            self.assertEqual(engine.held.all(), [])
+        manifest = self.remote_manifest()
+        for n in names:
+            self.assertIn(f'name = "{n}"', manifest)
+            for parts in ((".claude", "CLAUDE.md"), (".codex", "AGENTS.md")):
+                self.assertEqual(machine.read(*parts).count(BEGIN.format(key=f"writing/{n}")), 1, (n, parts))
+
+    def test_count_guard_restore_then_one_block_lost_is_written_again(self):
+        # Probe p3.
+        a, names = self.four_held_by_count()
+        drop_block(a, a.path(".codex", "AGENTS.md"), "writing/plain")
+        self.assert_all_settled(a, names)
+
+    def test_count_guard_restore_then_more_than_three_blocks_lost_are_written_again(self):
+        a, names = self.four_held_by_count()
+        for n in names:
+            drop_block(a, a.path(".codex", "AGENTS.md"), f"writing/{n}")
+        self.assert_all_settled(a, names)
+
+    def unpaired_restored_and_synced(self):
+        """A hold on unpaired markers in CLAUDE.md, restore, then a sync that writes only AGENTS.md."""
+        self.standard_config()
+        a = self.machine("a")
+        a.sync()
+        claude = a.path(".claude", "CLAUDE.md")
+        stray = "\n<!-- agent-kit-sync begin writing/stray -->\nhalf\n"
+        a.write(claude, claude.read_text(encoding="utf-8") + stray)
+        drop_block(a, a.path(".codex", "AGENTS.md"))
+        engine, _report = a.sync()
+        self.resolve(a, self.deletion_holds(engine)[0], "restore")
+        _engine, report = a.sync()
+        self.assertEqual(report.deletions, [])
+        self.assertIn("Write plainly.", a.read(".codex", "AGENTS.md"))
+        return a, claude, stray
+
+    def assert_held_not_deleted(self, machine):
+        for _ in range(2):
+            engine, report = machine.sync()
+            self.assertEqual(report.deletions, [])
+            self.assertEqual(len(self.deletion_holds(engine)), 1)
+        self.assertIn('name = "plain"', self.remote_manifest())
+        self.assertIn("Write plainly.", machine.read(".claude", "CLAUDE.md"))
+
+    def test_restore_on_unpaired_markers_then_the_readable_file_loses_its_block_is_held(self):
+        a, _claude, _stray = self.unpaired_restored_and_synced()
+        drop_block(a, a.path(".codex", "AGENTS.md"))
+        self.assert_held_not_deleted(a)
+
+    def test_restore_on_unpaired_markers_repaired_then_the_other_file_loses_its_block_is_held(self):
+        a, claude, stray = self.unpaired_restored_and_synced()
+        a.write(claude, claude.read_text(encoding="utf-8").replace(stray, ""))
+        drop_block(a, a.path(".codex", "AGENTS.md"))
+        self.assert_held_not_deleted(a)
 
     def test_a_hold_with_only_the_fields_of_older_versions_restores(self):
         a, hold, _before = self.held_plain()
@@ -619,6 +720,35 @@ class DisabledItemTests(SectionMachines):
         self.assertIn('name = "plain"', self.remote_manifest())
         engine, report = a.sync()
         self.assertEqual((report.deletions, report.held), ([], []))
+
+    def test_missing_copies_of_items_disabled_here_are_not_deletions_and_return_when_enabled(self):
+        # Probe p4: the Claude folder vanishes, every held deletion is resolved with disable-here, so
+        # the next sync finds recorded copies whose files are gone for items disabled on this machine.
+        import shutil
+        from agent_kit_sync import toml
+        self.standard_config()
+        a = self.machine("a")
+        a.sync()
+        shutil.rmtree(a.path(".claude"))
+        engine, _report = a.sync()
+        holds = [e for e in engine.held.all() if e["kind"] == "deletion"]
+        self.assertIn("writing/review", [e["item_key"] for e in holds])
+        for entry in holds:
+            self.resolve(a, entry, "disable-here")
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assertIn('name = "review"', self.remote_manifest())
+        data = toml.load_file(a.layout.machine_file)
+        for entry in holds:
+            data.get("overrides", {}).pop(entry["item_key"], None)
+        a.write_machine(data)
+        a.path(".claude").mkdir(exist_ok=True)
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+        self.assertTrue(a.path(".claude", "skills", "review", "SKILL.md").is_file())
+        self.assertIn('name = "review"', self.remote_manifest())
 
 
 class BuiltinDeletionGuardTests(SectionMachines):

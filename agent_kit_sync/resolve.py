@@ -171,9 +171,7 @@ def _deletion(layout, machine, index, entry, choice):
     if choice == "restore":
         for key in [k for k, e in index.copies.items() if e["item_key"] == item_key]:
             index.drop_copy(key)
-        # A section's blocks: forget the ones absent now, so they are written again, and keep the ones still
-        # there, so an edit made to one while the deletion was held is carried back.
-        for key in [k for k, e in index.blocks.items() if e["item_key"] == item_key and not _block_may_be_there(machine, e)]:
+        for key in [k for k, e in index.blocks.items() if e["item_key"] == item_key]:
             del index.blocks[key]
         return f"{item_key} will be installed again."
     if choice == "disable-here":
@@ -188,19 +186,6 @@ def _deletion(layout, machine, index, entry, choice):
     if module is not None and item is not None:
         engine._delete_item(module, item)
     return f"{item_key} is deleted from the config repo; every machine removes it at its next sync."
-
-
-def _block_may_be_there(machine, block: dict) -> bool:
-    """Whether an instruction file still holds a section's block, or cannot be read well enough to tell."""
-    from . import sections
-    from .plan import INSTRUCTION_FILES
-    if block["app"] not in machine.apps or block["app"] not in INSTRUCTION_FILES:
-        return False
-    try:
-        raw = read_or_none(machine.app_homes[block["app"]] / INSTRUCTION_FILES[block["app"]])
-        return raw is not None and block["key"] in sections.extract(raw.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, sections.MarkerError):
-        return True
 
 
 def _merge(layout, machine, index, entry, choice):

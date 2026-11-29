@@ -328,19 +328,22 @@ class Engine:
                         continue  # Only the line breaks changed, as an editor on Windows may do; nothing to carry back.
                 changes.append(LocalChange("edit", item_key, module, item, entry["app"], copy_key, path, current, found))
         changes += self._new_skill_files(known)
-        present: Dict[str, Set[str]] = {}   # item key: the apps whose copy still has the section
-        unsure: Dict[str, Set[str]] = {}    # item key: the apps whose copy cannot be read, so may still have it
+        # Decided from the files on disk, not from the index: a block the index does not record still counts.
+        present: Dict[str, Set[str]] = {}   # item key: the apps whose file has the section's block
+        unsure: Dict[str, Set[str]] = {}    # item key: the apps whose file has unpaired markers, so may have it
         for app, path in self._instruction_paths().items():
             text = read_or_none(path)
             try:
                 blocks = sections.extract(text.decode("utf-8")) if text is not None else {}
             except sections.MarkerError as error:
                 self.alerts.raise_(f"markers:{app}", f"The agent-kit-sync markers in {path} do not pair up: {error}. Fix the markers by hand.", "agent-kit-sync status")
-                for entry in self.index.blocks.values():
-                    if entry["app"] == app:
-                        unsure.setdefault(entry["item_key"], set()).add(app)
+                named = {entry["item_key"] for entry in self.index.blocks.values() if entry["app"] == app}
+                for item_key in named | sections.marker_keys(text.decode("utf-8", errors="replace")):
+                    unsure.setdefault(item_key, set()).add(app)
                 continue
             self.alerts.close(f"markers:{app}")
+            for key in blocks:  # A block's marker key is its section's item key.
+                present.setdefault(key, set()).add(app)
             for block_key, entry in sorted(self.index.blocks.items()):
                 if entry["app"] != app or self.frozen(entry["item_key"]) or self.forced(entry["item_key"]):
                     continue
@@ -349,7 +352,6 @@ class Engine:
                     if text is not None and not self._disabled_here(entry["item_key"]):
                         changes.append(LocalChange("section-delete", entry["item_key"], module, item, app, block_key, path))
                     continue
-                present.setdefault(entry["item_key"], set()).add(app)
                 if sha256(blocks[entry["key"]].encode("utf-8")) != entry["hash"]:
                     block = same_line_breaks(blocks[entry["key"]].encode("utf-8"), entry.get("content", "").encode("utf-8"))
                     if sha256(block) != entry["hash"]:
@@ -472,13 +474,16 @@ class Engine:
         """Sections whose block is missing from an instruction file while another copy on this machine
         still has them, or may, with the summary of the held deletion for each.
 
-        A section's copies on this machine are its marker blocks in CLAUDE.md and AGENTS.md that the
-        index records, and its Cursor and Antigravity rule files on disk, for the apps this machine
-        has and the module lists. Only a missing block counts as a deletion: rule files are never
-        carried back, and a lost one is written again. `present` holds the apps whose copy was read and
-        still has the section, and `unsure` the apps whose instruction file has markers that do not
-        pair up, which may still hold it; a missing file is not evidence that the section is there. A
-        block deleted alongside an edit of the same section is left to the edit, which writes it back.
+        A section's copies on this machine are its marker blocks in CLAUDE.md and AGENTS.md and its
+        Cursor and Antigravity rule files, for the apps this machine has and the module lists. Only a
+        recorded block that is now missing counts as a deletion: rule files are never carried back,
+        and a lost one is written again. Presence is read from the files on disk, never from the
+        index, because `restore` forgets every block, so the index can lack a block that a file still
+        has. `present` holds the apps whose readable file has the section's block or whose rule file
+        exists, and `unsure` the apps whose instruction file has markers that do not pair up, when a
+        marker names the section or the index records it there, since that file may still hold it; a missing file is not evidence that
+        the section is there. A block deleted alongside an edit of the same section is left to the
+        edit, which writes it back.
         """
         by_item: Dict[str, List[LocalChange]] = {}
         for change in changes:

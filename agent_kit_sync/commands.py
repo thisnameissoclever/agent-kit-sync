@@ -341,7 +341,12 @@ def cmd_remember(args, layout: Layout) -> int:
     if problems:
         say("Not saved: " + "; ".join(str(p) for p in problems))
         return 1
-    root = _ensure_memory_module(layout)
+    from .model import ConfigError
+    try:
+        root = _ensure_memory_module(layout)
+    except ConfigError as error:
+        say(f"agent-kit-sync: {error}")
+        return 1
     entry_id = time.strftime("%Y%m%d") + "-" + secrets.token_hex(3)
     atomic_write(root / "entries" / f"{entry_id}.md", (text + "\n").encode("utf-8"))
     rebuild_memory(layout)

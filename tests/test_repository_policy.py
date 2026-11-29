@@ -598,13 +598,29 @@ class UnreadableKitTomlTests(TwoMachines):
         out = io.StringIO()
         with self.a.env(), redirect_stdout(out):
             code = cli.main(["add", str(skill), "--module", "fresh"])
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 1)
         lines = out.getvalue().strip().splitlines()
         self.assertEqual(len(lines), 1, lines)
         self.assertIn(str(self.a.layout.config / "kit.toml"), lines[0])
         self.assertIn("cannot be read", lines[0])
         self.assertIn("can't decode", lines[0])
         self.assertFalse((self.a.layout.config / "modules" / "fresh").exists())
+
+    def test_first_remember_reports_a_kit_toml_that_is_not_utf8(self):
+        # Through cli.main, the path `agent-kit-sync remember` takes; the first entry creates the memory module.
+        from agent_kit_sync import cli
+        from agent_kit_sync.commands import SHARED_MEMORY_MODULE
+        (self.a.layout.config / "kit.toml").write_bytes(self.BAD["not UTF-8"])
+        out = io.StringIO()
+        with self.a.env(), redirect_stdout(out):
+            code = cli.main(["remember", "Check the drawer size before printing."])
+        self.assertEqual(code, 1)
+        lines = out.getvalue().strip().splitlines()
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn(str(self.a.layout.config / "kit.toml"), lines[0])
+        self.assertIn("cannot be read", lines[0])
+        self.assertIn("can't decode", lines[0])
+        self.assertFalse((self.a.layout.config / "modules" / SHARED_MEMORY_MODULE).exists())
 
     def test_merge_that_keeps_an_edited_item_reports_a_kit_toml_that_is_not_utf8(self):
         # Another machine deletes a section and breaks kit.toml while this machine edits the section:
