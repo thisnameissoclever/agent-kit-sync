@@ -59,6 +59,9 @@ class RepositoryPolicyModelTests(unittest.TestCase):
         for label, text, shape in (
             ("array of tables", 'format = 2\n[[modules]]\nname = "work"\n[[policy]]\noutgoing = "push"\n', "an array of tables ([[policy]])"),
             ("plain value", 'format = 2\npolicy = "apply"\n[[modules]]\nname = "work"\n', "the value 'apply'"),
+            ("empty array", 'format = 2\npolicy = []\n[[modules]]\nname = "work"\n', "an array"),
+            ("array of values", 'format = 2\npolicy = ["apply"]\n[[modules]]\nname = "work"\n', "an array"),
+            ("boolean", 'format = 2\npolicy = false\n[[modules]]\nname = "work"\n', "the value false"),
         ):
             with self.subTest(shape=label):
                 self.write(None, ASK)
@@ -69,7 +72,7 @@ class RepositoryPolicyModelTests(unittest.TestCase):
                 self.assertEqual(machine.policy["code_changes"], "ask")
                 problems = " ".join(machine.policy_problems)
                 self.assertIn("policy must be one table", problems)
-                self.assertIn(shape, problems)
+                self.assertIn(f"kit.toml has {shape}.", problems)  # The final period tells "an array" from "an array of tables".
                 self.assertIn("ignores the whole [policy] table", problems)
 
     def test_a_bad_table_arriving_in_the_push_retry_merge_is_alerted_not_raised(self):
@@ -410,7 +413,8 @@ class RepositoryPolicySyncTests(TwoMachines):
             "plain value": ('policy = "apply"\n', "the value 'apply'"),
         }
         self.seed_work(["one"])
-        a = self.machine("a", policy=dict(ASK, new_items="apply"))
+        # other_changes = "apply", so the section change in each commit would install if the bad table were accepted.
+        a = self.machine("a", policy=dict(ASK, new_items="apply", other_changes="apply"))
         a.sync()
         installed = a.read(".claude", "CLAUDE.md")
         for number, (label, (table, problem)) in enumerate(shapes.items()):

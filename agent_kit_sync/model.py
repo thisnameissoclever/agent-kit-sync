@@ -296,7 +296,10 @@ def repository_policy_problems(value) -> List[str]:
     if value is None:
         return []
     if not isinstance(value, dict):
-        shape = "an array of tables ([[policy]])" if isinstance(value, list) else f"the value {value!r}"
+        if isinstance(value, list):
+            shape = "an array of tables ([[policy]])" if value and all(isinstance(entry, dict) for entry in value) else "an array"
+        else:
+            shape = f"the value {str(value).lower() if isinstance(value, bool) else repr(value)}"
         return [f"policy must be one table, written [policy] with rows such as code_changes = \"apply\" under it, but kit.toml has {shape}"]
     return [problem for problem in (repository_row_problem(key, row) for key, row in value.items()) if problem]
 
