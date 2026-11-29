@@ -169,12 +169,13 @@ def _incoming(layout, machine, index, entry, choice):
 def _deletion(layout, machine, index, entry, choice):
     item_key = entry["item_key"]
     if choice == "restore":
-        for key in [k for k, e in index.copies.items() if e["item_key"] == item_key]:
+        # Forget only the missing copies, so they are written again and an edit made to another copy
+        # while the deletion was held is carried back. A hold from before `missing` was saved forgets them all.
+        missing = entry.get("missing")
+        for key in [k for k, e in index.copies.items() if e["item_key"] == item_key and (missing is None or k in missing)]:
             index.drop_copy(key)
-        for key in [k for k, e in index.blocks.items() if e["item_key"] == item_key]:
+        for key in [k for k, e in index.blocks.items() if e["item_key"] == item_key and (missing is None or k in missing)]:
             del index.blocks[key]
-        for records in index.rule_files.values():
-            records.pop(item_key, None)
         return f"{item_key} will be installed again."
     if choice == "disable-here":
         data = toml.load_file(layout.machine_file)

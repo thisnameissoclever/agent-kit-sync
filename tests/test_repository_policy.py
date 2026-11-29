@@ -588,6 +588,19 @@ class UnreadableKitTomlTests(TwoMachines):
         self.assertIn("Rule one, changed.", self.a.read(".claude", "CLAUDE.md"))
         self.assertFalse([p for p in engine.machine.policy_problems if "cannot be read" in p])
 
+    def test_merge_that_keeps_an_edited_item_reports_a_kit_toml_that_is_not_utf8(self):
+        # Another machine deletes a section and breaks kit.toml while this machine edits the section:
+        # the merge keeps the edit and puts back the module.toml entry, which reads kit.toml.
+        git(self.seed, "pull", "-q")
+        (self.seed / "modules/work/module.toml").write_text("", encoding="utf-8")
+        (self.seed / "modules/work/sections/one.md").unlink()
+        self.push_kit(self.BAD["not UTF-8"], "delete one and break kit.toml")
+        path = self.a.path(".claude", "CLAUDE.md")
+        self.a.write(path, path.read_text(encoding="utf-8").replace("Rule one.", "Rule one, edited."))
+        engine, report = self.a.sync()
+        self.assertTrue(any("kit.toml" in error for error in report.errors), report.errors)
+        self.assertIn("config", [x["key"] for x in engine.alerts.open()])
+
     def test_missing_kit_toml_is_not_a_problem(self):
         (self.a.layout.config / "kit.toml").unlink()
         with self.a.env():

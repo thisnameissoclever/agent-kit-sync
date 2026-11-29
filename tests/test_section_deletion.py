@@ -186,34 +186,116 @@ class PartialSectionDeletionTests(SectionMachines):
     def test_antigravity_rule_file_counts_as_a_copy_that_still_has_the_section(self):
         self.check_rule_file_still_has_the_section("antigravity", "Antigravity")
 
-    def check_lost_rule_file_is_held(self, app, label):
+    def check_lost_rule_file_is_written_again(self, app):
         self.standard_config()
         a = self.machine("a", apps=("claude", app))
         a.sync()
         rule = self.rule_file(a, app)
         rule.unlink()
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+            self.assertEqual(engine.held.all(), [])
+        self.assertTrue(rule.exists())
+        self.assertIn('name = "plain"', self.remote_manifest())
+
+    def test_lost_cursor_rule_file_is_written_again(self):
+        self.check_lost_rule_file_is_written_again("cursor")
+
+    def test_lost_antigravity_rule_file_is_written_again(self):
+        self.check_lost_rule_file_is_written_again("antigravity")
+
+    def check_resolved_hold_stays_resolved(self, choice, apps):
+        """A block hold resolved with `choice`, then two syncs: no new hold and the alert closed."""
+        self.standard_config()
+        a, b = self.machine("a", apps=apps), self.machine("b")
+        a.sync()
+        b.sync()
+        drop_block(a, a.path(".claude", "CLAUDE.md"))
+        engine, _report = a.sync()
+        self.resolve(a, self.deletion_holds(engine)[0], choice)
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
+            self.assertEqual(engine.held.all(), [])
+            self.assertNotIn("deletions", [x["key"] for x in engine.alerts.open()])
+        self.assertNotIn("Write plainly.", a.read(".claude", "CLAUDE.md"))
+        if "cursor" in apps:
+            self.assertEqual(list(a.path(".cursor").rglob("agent-kit-sync--writing--plain*")), [])
+        if "codex" in apps:
+            self.assertNotIn("Write plainly.", a.read(".codex", "AGENTS.md"))
+        b.sync()
+        everywhere = choice == "delete-everywhere"
+        self.assertEqual('name = "plain"' in self.remote_manifest(), not everywhere)
+        self.assertEqual("Write plainly." in b.read(".claude", "CLAUDE.md"), not everywhere)
+
+    def test_delete_everywhere_on_a_hold_kept_by_codex_stays_resolved(self):
+        self.check_resolved_hold_stays_resolved("delete-everywhere", ("claude", "codex"))
+
+    def test_disable_here_on_a_hold_kept_by_codex_stays_resolved(self):
+        self.check_resolved_hold_stays_resolved("disable-here", ("claude", "codex"))
+
+    def test_delete_everywhere_on_a_hold_kept_by_a_rule_file_stays_resolved(self):
+        self.check_resolved_hold_stays_resolved("delete-everywhere", ("claude", "cursor"))
+
+    def test_disable_here_on_a_hold_kept_by_a_rule_file_stays_resolved(self):
+        self.check_resolved_hold_stays_resolved("disable-here", ("claude", "cursor"))
+
+    def test_restore_keeps_an_edit_made_to_the_kept_copy_while_held(self):
+        a, _b, engine, _report = self.held_partial()
+        hold = self.deletion_holds(engine)[0]
+        codex = a.path(".codex", "AGENTS.md")
+        a.write(codex, codex.read_text(encoding="utf-8").replace("Write plainly.", "Write plainly and briefly."))
+        a.sync()
+        self.resolve(a, hold, "restore")
         engine, report = a.sync()
+        self.assertEqual((report.errors, report.edits, report.held), ([], ["writing/plain"], []))
+        self.assertIn("Write plainly and briefly.", a.read(".codex", "AGENTS.md"))
+        self.assertIn("Write plainly and briefly.", a.read(".claude", "CLAUDE.md"))
+        self.assertIn("briefly", (a.layout.config / "modules/writing/sections/plain.md").read_text(encoding="utf-8"))
+        _engine, report = a.sync()
+        self.assertEqual((report.errors, report.edits, report.held, report.deletions), ([], [], [], []))
+
+    def unpaired_hold(self):
+        """CLAUDE.md keeps the section but gains a stray marker; AGENTS.md loses the block."""
+        self.standard_config()
+        a = self.machine("a")
+        a.sync()
+        claude = a.path(".claude", "CLAUDE.md")
+        a.write(claude, claude.read_text(encoding="utf-8") + "\n<!-- agent-kit-sync begin writing/stray -->\nhalf\n")
+        drop_block(a, a.path(".codex", "AGENTS.md"))
+        engine, report = a.sync()
+        return a, engine, report
+
+    def test_copy_in_a_file_with_unpaired_markers_counts_as_possibly_present(self):
+        a, engine, report = self.unpaired_hold()
         self.assertEqual(report.deletions, [])
         holds = self.deletion_holds(engine)
         self.assertEqual(len(holds), 1)
-        self.assertIn(label, holds[0]["summary"])
-        self.assertIn(str(rule), holds[0]["summary"])
-        self.assertIn("the Claude Code copy", holds[0]["summary"])
-        self.assertFalse(rule.exists())
+        self.assertIn("Codex", holds[0]["summary"])
+        self.assertIn("may still have it", holds[0]["summary"])
         self.assertIn('name = "plain"', self.remote_manifest())
-        self.resolve(a, holds[0], "restore")
-        engine, report = a.sync()
-        self.assertEqual((report.deletions, report.held, report.errors), ([], [], []))
-        self.assertTrue(rule.exists())
         self.assertIn("Write plainly.", a.read(".claude", "CLAUDE.md"))
-        _engine, report = a.sync()
-        self.assertEqual((report.deletions, report.held), ([], []))
 
-    def test_lost_cursor_rule_file_is_held_while_claude_md_has_the_block(self):
-        self.check_lost_rule_file_is_held("cursor", "Cursor")
+    def check_unpaired_hold_stays_resolved(self, choice):
+        a, engine, _report = self.unpaired_hold()
+        self.resolve(a, self.deletion_holds(engine)[0], choice)
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual((report.deletions, report.held), ([], []))
+            self.assertEqual(engine.held.all(), [])
+            self.assertNotIn("deletions", [x["key"] for x in engine.alerts.open()])
+        self.assertEqual("Write plainly." in a.read(".codex", "AGENTS.md"), choice == "restore")
+        self.assertEqual('name = "plain"' in self.remote_manifest(), choice != "delete-everywhere")
 
-    def test_lost_antigravity_rule_file_is_held_while_claude_md_has_the_block(self):
-        self.check_lost_rule_file_is_held("antigravity", "Antigravity")
+    def test_restore_on_an_unpaired_markers_hold_stays_resolved(self):
+        self.check_unpaired_hold_stays_resolved("restore")
+
+    def test_delete_everywhere_on_an_unpaired_markers_hold_stays_resolved(self):
+        self.check_unpaired_hold_stays_resolved("delete-everywhere")
+
+    def test_disable_here_on_an_unpaired_markers_hold_stays_resolved(self):
+        self.check_unpaired_hold_stays_resolved("disable-here")
 
     def test_block_and_rule_file_both_lost_is_deleted_as_before(self):
         self.standard_config()

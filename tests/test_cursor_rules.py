@@ -95,12 +95,10 @@ class CursorRuleTests(TwoMachines):
         self.rule("plain").unlink()
         self.a.write(self.rule("import"), "Something else entirely.\n")
         for _ in range(2):
-            engine, report = self.a.sync()
-            self.assertEqual((report.deletions, report.edits), ([], []))
-        # A rule file that is gone, or no longer agent-kit-sync's, is held as a deletion while CLAUDE.md and
-        # AGENTS.md still have the section; see test_section_deletion. The config repo stays as it was.
-        self.assertEqual(sorted(e["item_key"] for e in engine.held.all() if e["kind"] == "deletion"), ["writing/import", "writing/plain"])
+            _engine, report = self.a.sync()
+            self.assertEqual((report.deletions, report.edits, report.held), ([], [], []))
         self.assertEqual(self.head(), head)
+        self.assertTrue(self.rule("plain").exists())
         self.assertIn("Write plainly.", self.a.read(".claude", "CLAUDE.md"))
 
     def test_an_edited_rule_is_saved_then_replaced_with_an_alert(self):
