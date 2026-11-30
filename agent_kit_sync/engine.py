@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import checks, gitops, render, sections, settings, toml, tomledit
+from . import checks, gitops, memory, render, sections, settings, toml, tomledit
 from .fsutil import ChangedUnderneath, atomic_write, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
 from .model import ConfigError, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
 from .paths import Layout, antigravity_plugin_dir, default_app_home
@@ -28,6 +28,7 @@ class Report:
     edits: List[str] = field(default_factory=list)
     deletions: List[str] = field(default_factory=list)
     installed: List[str] = field(default_factory=list)
+    sections: List[str] = field(default_factory=list)   # sections whose installed text this run wrote or removed, by item key
     removed: List[str] = field(default_factory=list)
     held: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
@@ -177,7 +178,11 @@ class Engine:
         if changes:
             self.carry_modules = modules
             self.carry_back(modules, changes)
+        unmatched_memory = self.reconcile_memory()
         self.commit_local("Sync edits from " + self.machine.name)
+        if unmatched_memory:
+            # After the commit, which closes the alert of every checkout file it commits.
+            self.alerts.raise_(f"checkout:{memory.section_rel()}", unmatched_memory, "agent-kit-sync held")
         modules = self._load_or_alert()
         if modules is None:
             return self._finish()
@@ -918,6 +923,74 @@ class Engine:
             folder = module.root / item.data["dir"]
             if folder.is_dir():
                 shutil.rmtree(folder)
+
+    # ------------------------------------------------------------ shared memory
+
+    def reconcile_memory(self) -> Optional[str]:
+        """Bring the shared memory entry files and their section together before the commit.
+
+        The section `sections/entries.md` is built from the entry files, which are not the source of
+        any item, so an entry file edited, added, or deleted in the checkout changes nothing installed
+        until the section is built again. An edit carried back from an installed copy of the section
+        is written into the entry files it changed. Only uncommitted changes in the checkout count:
+        they are this machine's own, as in `commit_local`, so a commit from another machine is left
+        to the policy for changes from the config repo.
+
+        Returns the alert to raise after the commit when part of an edit to the section could not be
+        written to entry files; that edit is saved as a held change, and the section is set back.
+        """
+        if not (self.checkout / ".git").exists():
+            return None
+        root = self.checkout / "modules" / memory.MODULE
+        try:
+            listed = toml.load_file(root / "module.toml").get("sections", [])
+        except (OSError, UnicodeDecodeError, toml.TOMLDecodeError):
+            return None  # No shared memory module here, or one the load step reports.
+        if not any(isinstance(entry, dict) and entry.get("file") == memory.SECTION_FILE for entry in listed):
+            return None
+        prefix = memory.module_rel() + "/"
+        if not any(entry[3:].startswith(prefix) or entry.startswith(prefix) for entry in gitops.status_porcelain(self.checkout)):
+            return None
+        head = gitops.head(self.checkout)
+        folder = root / memory.ENTRIES_DIR
+        section_path = root / Path(*PurePosixPath(memory.SECTION_FILE).parts)
+        try:
+            work_entries = memory.read_entries(folder)
+            head_entries: Dict[str, str] = {}
+            for _mode, rel in (gitops.ls_tree(self.checkout, head, memory.entries_rel()) if head else []):
+                data = gitops.show(self.checkout, head, f"{memory.entries_rel()}/{rel}") if "/" not in rel and rel.endswith(".md") else None
+                if data is not None:
+                    head_entries[rel[:-len(".md")]] = memory.plain(data.decode("utf-8"))
+            raw = read_or_none(section_path)
+            head_raw = gitops.show(self.checkout, head, memory.section_rel()) if head else None
+            work_section = raw.decode("utf-8") if raw is not None else None
+            head_section = head_raw.decode("utf-8") if head_raw is not None else None
+        except (OSError, UnicodeDecodeError) as error:
+            self.alerts.raise_("shared-memory", f"agent-kit-sync could not read the shared memory entries in {folder}, so it did not build their section again: {error}", "agent-kit-sync status")
+            return None
+        self.alerts.close("shared-memory")
+        same_section = (work_section or "").replace("\r\n", "\n") == (head_section or "").replace("\r\n", "\n")
+        if work_entries == head_entries and same_section:
+            return None  # Only another file of the module changed, or a change that was set back.
+        result = memory.reconcile(work_entries, head_entries, work_section, head_section)
+        for entry_id in result.written:
+            atomic_write(folder / f"{entry_id}.md", (result.entries[entry_id] + "\n").encode("utf-8"))
+        for entry_id in result.removed:
+            remove_file(folder / f"{entry_id}.md")
+        built = result.section.encode("utf-8")
+        if raw is None or raw.replace(b"\r\n", b"\n") != built:
+            atomic_write(section_path, built)
+        if not result.unmatched:
+            return None
+        path = memory.section_rel()
+        self._hold_checkout_file(path, f"An edit to the installed shared memory section could not be written to its entry files in {memory.entries_rel()}, so the section was built again from them. The edited section is saved here.", raw, built)
+        held = next((entry for entry in self.held.all() if entry.get("key") == f"checkout:{path}"), None)
+        if held is not None and held["id"] not in self.report.held:
+            self.report.held.append(held["id"])
+        return ("agent-kit-sync could not keep an edit to the Shared memory section, because shared memory keeps each rule as one list item "
+                f"ending in its entry id, in its own file in {memory.entries_rel()}, and part of the edit did not fit one. "
+                "The section was built again from the entry files, and the edited section is saved. Add a rule with agent-kit-sync remember, "
+                "change one in its entry file, or remove one with agent-kit-sync forget, then discard the saved edit with agent-kit-sync held resolve.")
 
     # ------------------------------------------------------------ git
 
@@ -2109,6 +2182,10 @@ class Engine:
                     self.journal.finish()
                     continue
                 self.record.file(real(path), raw, kind="instructions")
+                written = sections.extract(new_text)
+                for key in sorted(set(written) | set(present)):
+                    if key in managed and written.get(key) != present.get(key):
+                        self._report_section(key)
             for key in list(self.index.blocks):
                 if self.index.blocks[key]["app"] == app and self.index.blocks[key]["key"] not in desired and self.index.blocks[key]["key"] not in vanished:
                     del self.index.blocks[key]
@@ -2119,6 +2196,10 @@ class Engine:
                 self._settled(f"{app}|{block.key}")
             self.index.save()
             self.journal.finish()
+
+    def _report_section(self, item_key: str) -> None:
+        if item_key not in self.report.sections:
+            self.report.sections.append(item_key)
 
     def write_cursor_rules(self, plan: Plan, everything_removed: bool = False) -> None:
         """Write Cursor's rule files from the sections meant for Cursor. They are output only: nothing
@@ -2136,6 +2217,8 @@ class Engine:
         if "cursor" not in self.machine.apps or everything_removed:
             # Cursor left this machine, or agent-kit-sync is being removed: take only its own files away.
             outcome = cursor_rules.write_rules(folder, [], set(), backups)
+            for item_key in outcome.items:
+                self._report_section(item_key)
             for key in ("cursor-rules", "cursor-rule-import", "cursor-rule-size", "cursor-rule-foreign"):
                 self.alerts.close(key)
             self._close_edited_notice()
@@ -2151,6 +2234,8 @@ class Engine:
         # A module that failed this run, or an item with a held edit, keeps its rule files as they are.
         keep = {(module, item) for module, item in cursor_rules.owners(folder) if module in failed or self.frozen(f"{module}/{item}")}
         outcome = cursor_rules.write_rules(folder, planned.rules, keep, backups)
+        for item_key in outcome.items:
+            self._report_section(item_key)
         self._alert_list("cursor-rule-import", planned.unmatched + planned.unreadable, "Cursor does not follow @path lines, and these lines in synced sections name no file agent-kit-sync installs as text, so Cursor gets the bare line: {listed}. Install the file with a [[files]] item, or write its text into the section.")
         self._alert_list("cursor-rule-size", planned.oversized, f"Cursor reads only the first {cursor_rules.RULE_LIMIT:,} bytes of a rule, and these rule files are still larger after splitting: {{listed}}. Shorten the section's longest paragraph.")
         self._alert_list("cursor-rule-foreign", outcome.foreign, "agent-kit-sync did not write these Cursor rule files, because a file it did not write is at the same name: {listed}. Rename the file, then run agent-kit-sync sync.")
@@ -2177,6 +2262,8 @@ class Engine:
         backups = self.layout.state / "backups" / "antigravity-rules"
         if "antigravity" not in self.machine.apps or everything_removed:
             outcome = antigravity_rules.write_rules(folder, [], set(), backups)
+            for item_key in outcome.items:
+                self._report_section(item_key)
             manifest_error = antigravity_rules.remove_manifest(plugin_dir)
             for key in ("antigravity-rules", "antigravity-rule-import", "antigravity-rule-size", "antigravity-rule-foreign"):
                 self.alerts.close(key)
@@ -2201,6 +2288,8 @@ class Engine:
         planned = antigravity_rules.plan_rules(blocks, support)
         keep = {(module, item) for module, item in antigravity_rules.owners(folder) if module in failed or self.frozen(f"{module}/{item}")}
         outcome = antigravity_rules.write_rules(folder, planned.rules, keep, backups)
+        for item_key in outcome.items:
+            self._report_section(item_key)
         self._alert_list("antigravity-rule-import", planned.unmatched + planned.unreadable, "Antigravity plugins do not follow @path lines, and these lines in synced sections name no file agent-kit-sync installs as text, so Antigravity gets the bare line: {listed}. Install the file with a [[files]] item, or write its text into the section.")
         self._alert_list("antigravity-rule-size", planned.oversized, f"Antigravity reads only the first {antigravity_rules.RULE_LIMIT:,} bytes of a rule, and these rule files are still larger after splitting: {{listed}}. Shorten the section's longest paragraph.")
         self._alert_list("antigravity-rule-foreign", outcome.foreign, "agent-kit-sync did not write these Antigravity rule files, because a file it did not write is at the same name: {listed}. Rename the file, then run agent-kit-sync sync.")

@@ -224,6 +224,7 @@ def plan_rules(blocks: List[Tuple[str, str, str]], support: Dict[str, bytes]) ->
 @dataclass
 class Outcome:
     written: List[str] = field(default_factory=list)
+    items: List[str] = field(default_factory=list)       # module/item of each rule file written or removed
     removed: List[str] = field(default_factory=list)
     backed_up: List[str] = field(default_factory=list)   # backups of rule files someone edited
     foreign: List[str] = field(default_factory=list)     # files at agent-kit-sync's names it did not write
@@ -265,6 +266,7 @@ def write_rules(folder: Path, rules: List[Rule], keep: Set[Tuple[str, str]], bac
                 continue  # Changed while this ran; the next run sees the change.
             path.unlink()
             outcome.removed.append(str(path))
+            outcome.items.append(f"{mark.module}/{mark.item}")
         except OSError as error:
             outcome.errors.append(f"{path}: {error}")
     for name, rule in wanted.items():
@@ -287,6 +289,7 @@ def write_rules(folder: Path, rules: List[Rule], keep: Set[Tuple[str, str]], bac
         try:
             atomic_write(path, rule.text.encode("utf-8"), expect=sha256(raw) if state == "file" else None)
             outcome.written.append(str(path))
+            outcome.items.append(f"{rule.module}/{rule.item}")
         except ChangedUnderneath:
             continue  # Changed while this ran; the next run sees the change.
         except OSError as error:

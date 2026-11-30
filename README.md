@@ -312,6 +312,8 @@ A local module has the same layout as any module, lives in `~/.agent-kit-sync/lo
 
 `agent-kit-sync remember "RULE"` adds a rule to a shared memory section that every app on every machine reads. `agent-kit-sync forget ID` removes one. Each app's own project memory stays on its machine.
 
+Each rule is a file named by its ID in the config repo's `modules/shared-memory/entries` folder, and the section is built from those files. To change a rule, edit its file there, or edit its line in an installed copy of the section; the next sync writes the change into the entry file, builds the section again, and installs it everywhere. An edit to the installed section that is not a list of rules, each ending in its ID, is saved as a held change, and the section is built again from the entry files.
+
 ## Updates to agent-kit-sync itself
 
 Each sync fetches this repository's main branch. A new version is installed beside the running one and runs a self-test, and only then becomes current; a failing version is never used. The two previous versions are kept. Set `tool_updates = "ask"` to approve each update with `agent-kit-sync update --apply`, or `"pin"` to stay where you are. A `tool_updates` row in the config repo's `[policy]` table replaces the machine's own row, but only a version that knows that table reads it. A machine whose own row is `"ask"` or `"pin"` and that runs an older version therefore needs `agent-kit-sync update --apply` once; after that it follows the config repo's row.
