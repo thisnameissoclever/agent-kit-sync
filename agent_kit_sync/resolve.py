@@ -97,14 +97,28 @@ def _edit(layout, machine, index, entry, choice):
         _delete_from_config(layout, index, item_key)
         return f"Approved deleting {item_key}; it is deleted from the config repo, and the next sync commits and pushes the deletion."
     if choice in ("approve",):
-        from .engine import installed_base, moved_sources, record_own_version
+        from .engine import PinNotMoved, installed_base, moved_sources, record_own_version, source_digest
         from .model import Module
         files = {rel: Held(layout).blob(entry, number) for number, rel in entry.get("sources", {}).items()}
         owner = Module(module, root, root != layout.config / "modules" / module)
         base = installed_base(layout.config, machine, index, owner, item_key)
         before = {rel: read_or_none(root / Path(*PurePosixPath(rel).parts)) for rel in files}
+        recorded = entry.get("before")
+        if files and recorded is None:
+            # Held by an earlier version, which recorded no sources, so nothing tells what the edit was based on.
+            raise Refused(
+                f"An earlier version of agent-kit-sync held this edit to {item_key} without recording what it was based on, so approving it "
+                "could undo a change another machine made since. The edit stays held, and the copy you edited keeps it. Save your edit "
+                f"somewhere else, run agent-kit-sync held resolve {entry['id']} discard, and make the edit again after the next sync.")
+        moved = sorted(rel for rel, blob in files.items() if blob != before[rel] and source_digest(before[rel]) != (recorded or {}).get(rel))
+        if moved:
+            raise Refused(
+                f"The config repo changed {', '.join(moved)} of {item_key} since this edit was held, and approving it would write the held "
+                "files over that change and undo it on every machine. The edit stays held, and the copy you edited keeps it. To keep both, "
+                f"save your edit somewhere else, then run agent-kit-sync held resolve {entry['id']} discard: the next sync replaces the edited copies "
+                "with the version this machine installs, and you can make your edit again on that version.")
         if base is not None and moved_sources(layout.config, owner, base, files, before):
-            base = None  # The config repo changed these files since: the next sync judges the result like any change.
+            base = None  # The installed version is not the source the edit was held from, so it cannot be built on.
         for rel, blob in files.items():
             target = root / Path(*PurePosixPath(rel).parts)
             if blob is None:
@@ -113,17 +127,22 @@ def _edit(layout, machine, index, entry, choice):
                     prune_empty_dirs(target.parent, root)
             else:
                 atomic_write(target, blob)
+        warning = ""
         if base is not None:
             try:
                 # The approved edit is this machine's own work, so it is the version installed here from now on.
                 record_own_version(layout, machine, index, owner, item_key, base, files, {})
-            except gitops.GitError:
-                pass
-        # Rewrite this machine's installed copies from the approved source and refresh the index,
-        # so the approved edit is not seen as a new edit on the next run.
+            except gitops.GitError as error:
+                warning = (f" agent-kit-sync could not record the version of {item_key} with this edit ({error}), so until the config repo's version "
+                           "installs here, a change from another machine to it is judged together with the edit.")
+            except PinNotMoved as error:
+                warning = (f" agent-kit-sync could not move the pin of {error.key} in the machine file ({error}), so this machine keeps "
+                           f"installing the pinned version until you fix the file and run agent-kit-sync override {error.key} remove.")
+        # The next sync writes the approved source to this machine's copies, and does not read the
+        # edited copies as a new edit.
         index.items.setdefault(item_key, {})["force"] = True
         index.approvals["outgoing:" + item_key] = "1"
-        return f"Approved the edit to {item_key}; it is committed and pushed at the next sync."
+        return f"Approved the edit to {item_key}; it is committed and pushed at the next sync." + warning
     if choice == "retry":
         return f"agent-kit-sync will try to carry the edit to {item_key} back again; fix the problem in the installed copy first."
     # Discard: the next run overwrites the installed copies and blocks with the config repo's version.

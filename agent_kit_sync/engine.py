@@ -135,6 +135,19 @@ def _unix_breaks(data: Optional[bytes]) -> Optional[bytes]:
     return None if data is None else data.replace(b"\r\n", b"\n")
 
 
+def source_digest(data: Optional[bytes]) -> Optional[str]:
+    """A source file's SHA-256 ignoring line breaks, or None for a missing file."""
+    return None if data is None else sha256(_unix_breaks(data))
+
+
+class PinNotMoved(Exception):
+    """The own version was recorded, but the machine file could not be rewritten to pin it."""
+
+    def __init__(self, key: str, error: Exception):
+        super().__init__(f"{type(error).__name__}: {error}")
+        self.key = key
+
+
 def installed_base(checkout: Path, machine: Machine, index: Index, module: Module, item_key: str) -> Optional[str]:
     """The commit this machine's copies of an item come from: its pin, else the commit recorded when it
     installed. None for a local module, an item with no recorded commit, or one that cannot be read."""
@@ -189,7 +202,11 @@ def record_own_version(layout: Layout, machine: Machine, index: Index, module: M
     for key in (item_key, item_key.split("/", 1)[0]):
         pin = machine.overrides.get(key)
         if pin and pin.get("kind") == "pin" and pin.get("commit") == base:
-            if _move_pin(layout, key, base, commit):
+            try:
+                moved = _move_pin(layout, key, base, commit)
+            except (OSError, UnicodeDecodeError, toml.TOMLDecodeError) as error:
+                raise PinNotMoved(key, error) from None
+            if moved:
                 pin["commit"] = commit
             break
     return commit
@@ -266,6 +283,7 @@ class Engine:
         self._own_only: Set[str] = set()       # items whose config repo version is only this machine's own work; see record_own_version
         self._carried_from: Dict[str, str] = {}  # items carried back this run: the version installed before the run
         self._own_built: Set[str] = set()      # items whose own version this run recorded
+        self._earlier_own_alerts: Set[str] = set()  # own-version alerts open when the run started
 
     # ------------------------------------------------------------ loading
 
@@ -303,6 +321,7 @@ class Engine:
 
     def run(self, network: bool = True) -> Report:
         self._fetched_for_recovery = False
+        self._earlier_own_alerts = {alert["key"] for alert in self.alerts.open() if alert["key"].startswith("own-version:")}
         self.recover()
         # Version 0.1.0 raised an alert for instruction files over 32 KiB, citing a Codex limit that
         # does not apply to the files this tool writes. Close any such alert left open by that version.
@@ -785,13 +804,24 @@ class Engine:
             else:
                 atomic_write(target, data, executable=self._executable_for(changes, source_rel))
         if base is not None:
+            # The source files are written, so a failure here must not stop the carry-back; it is reported.
+            alert = f"own-version:{item.key}"
             try:
                 if record_own_version(self.layout, self.machine, self.index, module, item.key, base, new_files,
                                       {rel: self._executable_for(changes, rel) for rel in new_files}):
                     self._carried_from.setdefault(item.key, base)
                     self._own_built.add(item.key)
-            except gitops.GitError:
-                pass  # Without it the merged item is judged against the version installed before the edit.
+                self.alerts.close(alert)
+            except gitops.GitError as error:
+                self.alerts.raise_(alert, f"agent-kit-sync could not record the version of {item.key} that this machine installs with its own edit: {error}. "
+                                   "The edit is committed and pushed as usual. Until the config repo's version of the item installs here, a change from "
+                                   "another machine to it is judged together with this edit, so this machine may ask about the edit as if it came from "
+                                   "another machine.", "agent-kit-sync status")
+            except PinNotMoved as error:
+                self.alerts.raise_(alert, f"agent-kit-sync could not move the pin of {error.key} in the machine file to the version with this machine's "
+                                   f"edit to {item.key}: {error}. The edit is committed and pushed as usual, but this machine keeps installing the pinned "
+                                   f"version, so its copies of {item.key} go back to that version. Fix the machine file, then run agent-kit-sync override "
+                                   f"{error.key} remove to install the config repo's version.", "agent-kit-sync status")
         for change, kept in conflicts:
             self.held.add(f"edit-conflict:{change.copy_key}", "edit-conflict", f"Two copies of {item.key} on this machine were edited differently before a sync. The {self._app_label(kept.app)} edit was kept; this one, from {self._app_label(change.app)}, is saved here.", ["discard", "use-this"], {"edited": change.new or b""}, item_key=item.key)
         self.report.edits.append(item.key)
@@ -1107,6 +1137,9 @@ class Engine:
         files = {f"{number}": rel for number, (rel, _b) in enumerate(sorted((new_files or {}).items()))}
         # An entry that deletes the whole item says so, because it has no source files for approve to write.
         extra = {"deletes_item": True} if deletes_item else {}
+        if new_files:
+            # Each source as it was when the edit was held, so approving it can refuse to write over a change since.
+            extra["before"] = {rel: source_digest(Tree(module.root).read(rel)) for rel in new_files}
         entry = self.held.add(f"edit:{item.key}", "outgoing" if outgoing else "edit", summary, ["approve", "discard"] if outgoing else ["discard", "retry"], data, item_key=item.key, sources=files, deleted=[rel for rel, blob in (new_files or {}).items() if blob is None], **extra)
         self.index.items.setdefault(item.key, {})["frozen"] = entry["id"]
         self.report.held.append(entry["id"])
@@ -2374,6 +2407,9 @@ class Engine:
                 info["fp"] = fingerprint
                 info["commit"] = head
                 info.pop("own", None)
+                if f"own-version:{item.key}" in self._earlier_own_alerts:
+                    # The config repo's version is installed, so a warning from an earlier run no longer applies.
+                    self.alerts.close(f"own-version:{item.key}")
                 info["local"] = module.local
                 info.pop("approved", None)
                 if item.key in getattr(self, "untested", ()) or (item.kind == "hook" and module.name in plan.skipped):

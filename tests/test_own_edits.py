@@ -533,3 +533,117 @@ class UnreadableVersionTests(OwnEditCase):
         self.assertIn("cannot be read", entry["summary"])
         self.assertIn("Take notes.", a.read(".claude", "skills", "notes", "SKILL.md"))
         self.assertFalse(self.script_here(a))
+
+
+SKILL = "---\nname: notes\ndescription: Notes\n---\nTake notes.\n\nSecond paragraph.\n"
+CODE_EDIT = "---\nname: notes\ndescription: Notes\nallowed-tools: Bash\n---\nTake notes.\n\nSecond paragraph.\n"
+ASK_OUT = dict(CODE_ASKS, outgoing="ask-code")
+
+
+class ApproveTests(OwnEditCase):
+    def held_outgoing(self):
+        """An own code edit held before it leaves this machine."""
+        self.start(APPS, NOTES, extra={"modules/work/skills/notes/SKILL.md": SKILL})
+        a = self.machine("a", policy=ASK_OUT)
+        a.sync()
+        self.edit_notes(a, CODE_EDIT)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("outgoing", "work/notes")])
+        return a, engine
+
+    def approve(self, machine, engine):
+        from agent_kit_sync.resolve import resolve
+        entry = next(e for e in engine.held.all() if e["kind"] == "outgoing")
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            code = resolve(machine.layout, entry["id"], "approve")
+        return code, out.getvalue()
+
+    def remote_skill(self):
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        return (self.seed / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8")
+
+    def test_approving_over_a_change_merged_since_is_refused(self):
+        a, _engine = self.held_outgoing()
+        self.other({"modules/work/skills/notes/SKILL.md": SKILL.replace("Second paragraph.", "Second paragraph, from B.")})
+        engine, _report = a.sync()
+        code, out = self.approve(a, engine)
+        self.assertEqual(code, 1)
+        self.assertIn("undo it on every machine", out)
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("outgoing", "work/notes")])
+        remote = self.remote_skill()
+        self.assertIn("Second paragraph, from B.", remote)
+        self.assertNotIn("allowed-tools", remote)
+        self.assertIn("allowed-tools", a.read(".claude", "skills", "notes", "SKILL.md"))
+
+    def forget_sources(self, machine):
+        """Make the held entries look as an earlier version of the tool left them: no recorded sources."""
+        held_file = machine.layout.state / "held.json"
+        entries = json.loads(held_file.read_text(encoding="utf-8"))
+        for entry in entries:
+            entry.pop("before", None)
+        held_file.write_text(json.dumps(entries), encoding="utf-8")
+
+    def test_an_edit_held_by_an_earlier_version_is_not_approved(self):
+        a, engine = self.held_outgoing()
+        self.forget_sources(a)
+        code, out = self.approve(a, engine)
+        self.assertEqual(code, 1)
+        self.assertIn("earlier version of agent-kit-sync", out)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("outgoing", "work/notes")])
+        self.assertNotIn("allowed-tools", self.remote_skill())
+        self.assertIn("allowed-tools", a.read(".claude", "skills", "notes", "SKILL.md"))
+
+    def test_an_edit_held_by_an_earlier_version_can_still_be_discarded(self):
+        from agent_kit_sync.resolve import resolve
+        a, engine = self.held_outgoing()
+        self.forget_sources(a)
+        entry = next(e for e in engine.held.all() if e["kind"] == "outgoing")
+        with a.env(), redirect_stdout(io.StringIO()):
+            self.assertEqual(resolve(a.layout, entry["id"], "discard"), 0)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        for folder in FOLDERS:
+            self.assertNotIn("allowed-tools", a.read(folder, "skills", "notes", "SKILL.md"))
+        self.assertNotIn("allowed-tools", self.remote_skill())
+
+    def test_approving_over_an_unchanged_source_pushes_the_edit(self):
+        a, engine = self.held_outgoing()
+        code, _out = self.approve(a, engine)
+        self.assertEqual(code, 0)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertIn("allowed-tools", self.remote_skill())
+
+    def test_a_source_that_differs_only_in_line_breaks_still_approves(self):
+        a, engine = self.held_outgoing()
+        source = a.layout.config / "modules/work/skills/notes/SKILL.md"
+        data = source.read_bytes()
+        unix = data.replace(b"\r\n", b"\n")
+        source.write_bytes(unix if data != unix else unix.replace(b"\n", b"\r\n"))  # Only the line breaks change.
+        code, _out = self.approve(a, engine)
+        self.assertEqual(code, 0)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertIn("allowed-tools", self.remote_skill())
+
+
+class OwnVersionFailureTests(OwnEditCase):
+    def test_a_failure_to_record_the_own_version_is_reported_and_the_edit_still_leaves(self):
+        from agent_kit_sync import gitops
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.edit_notes(a)
+        with mock.patch("agent_kit_sync.gitops.commit_with_files", side_effect=gitops.GitError(["commit-tree"], 1, "simulated failure")):
+            engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.held(engine), [])
+        alert = next(alert for alert in engine.alerts.open() if alert["key"] == "own-version:work/notes")
+        self.assertIn("simulated failure", alert["message"])
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        self.assertIn("Local notes.", (self.seed / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8"))
+        self.assert_edit_installed(a)
