@@ -2469,6 +2469,10 @@ class Engine:
             self.alerts.raise_(f"module:{name}", f"agent-kit-sync could not install module {name}, so this machine keeps its previous version. {reason}", "agent-kit-sync status")
         for name in {m.name for m in effective} - set(plan.failed):
             self.alerts.close(f"module:{name}")
+        for alert in self.alerts.open():
+            name = alert.get("key", "")[len("module:"):] if alert.get("key", "").startswith("module:") else None
+            if name and name not in plan.failed and not any(m.name == name for m in effective):
+                self.alerts.close(alert["key"])  # Such as a module kept while it left the config repo, now removed.
         previous_hooks = [h for h in self.index.hooks if h["module"] in self.failed_modules]
         hooks = previous_hooks + [
             {"module": h.module, "name": h.name, "path": str(h.path), "events": h.events, "tools": h.tools, "protocol": h.protocol,

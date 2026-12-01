@@ -89,19 +89,24 @@ def _read(repo: Path, *args: str, input_bytes: Optional[bytes] = None) -> subpro
         raise GitReadError(list(args), -3, f"git could not start: {error}") from None
 
 
-def _absent(repo: Path, name: str) -> bool:
-    """True when Git, exiting normally, says that `name`, a commit and a path, names nothing.
+def _absent(repo: Path, commit: str, path: str) -> bool:
+    """True when Git, exiting normally, says that `commit` has no `path`, or that the repository has no `commit`.
 
-    `git show` exits 128 both for a path the commit lacks and for a failure, and only its message
-    tells them apart. cat-file's batch protocol, which is not translated, prints "<name> missing" for
-    a path the commit lacks or a commit the repository lacks, and prints the object name for a path
-    that is there, even one whose contents cannot be read. When Git cannot read the commit or a
-    folder on the way, it exits nonzero.
+    `git show` exits 128 both for a path the commit lacks and for a failure, and only its message,
+    which a locale or a Git version can change, tells them apart. `git ls-tree` with the exact path
+    exits 0 and lists nothing for a path the commit lacks, and lists the path when it is there, even
+    when its contents cannot be read. It exits nonzero for a commit the repository lacks as well as
+    for a failure; cat-file's batch protocol, which is not translated, then prints "<commit> missing"
+    only for the first.
     """
-    if "\n" in name:
+    listed = _read(repo, "ls-tree", "-z", "--full-tree", commit, "--", path)
+    if listed.returncode == 0:
+        wanted = path.encode("utf-8")
+        return not any(record.split(b"\t", 1)[-1] == wanted for record in (listed.stdout or b"").split(b"\0"))
+    if "\n" in commit:
         return False  # The batch protocol reads one name per line, so it cannot ask about this one.
-    result = _read(repo, "cat-file", "--batch-check=%(objectname)", input_bytes=(name + "\n").encode("utf-8"))
-    return result.returncode == 0 and result.stdout == (name + " missing\n").encode("utf-8")
+    found = _read(repo, "cat-file", "--batch-check=%(objectname)", input_bytes=(commit + "\n").encode("utf-8"))
+    return found.returncode == 0 and found.stdout == (commit + " missing\n").encode("utf-8")
 
 
 def show(repo: Path, commit: str, path: str) -> Optional[bytes]:
@@ -111,7 +116,7 @@ def show(repo: Path, commit: str, path: str) -> Optional[bytes]:
     result = _read(repo, "show", name)
     if result.returncode == 0:
         return result.stdout
-    if _absent(repo, name):
+    if _absent(repo, commit, path):
         return None
     raise GitReadError(["show", name], result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
 

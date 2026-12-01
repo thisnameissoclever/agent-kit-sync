@@ -6,12 +6,14 @@ commit truly lacks reads as missing. Git is made to fail here by replacing the p
 start with a result that exits 128, as Git does when it runs out of memory.
 """
 
+import io
 import subprocess
+from contextlib import redirect_stdout
 from unittest import mock
 
 from support import git
 from test_module_fields import ALL_APPLY, CODE_ASKS, HOOK, NOTES, PLAIN, FieldsCase
-from test_own_edits import APPS, FOLDERS, SCRIPT, OwnEditCase
+from test_own_edits import APPS, ASK_OUT, CODE_EDIT, FOLDERS, SCRIPT, SKILL, OwnEditCase
 
 from agent_kit_sync import gitops, processes
 
@@ -33,30 +35,31 @@ class FailingGit:
     """Stands in for processes.run: Git fails each read of `path` from a commit after `after` reads succeed.
 
     `how` is "exit" for Git stopping with an error, or "start" for Git that cannot start. Once it
-    fails, the check that tells a missing path from a failure fails too, as it would for real.
+    fails, the check that tells a missing path from a failure, a listing of that one path, fails
+    too, as it would for real, unless `checks` is False.
     """
 
-    def __init__(self, path: str, after: int = 0, how: str = "exit"):
-        self.path, self.after, self.how = path, after, how
+    def __init__(self, path: str, after: int = 0, how: str = "exit", checks: bool = True):
+        self.path, self.after, self.how, self.checks = path, after, how, checks
         self.reads = 0
         self.failed = 0
 
-    def _target(self, args, given) -> str:
+    @staticmethod
+    def _target(args) -> str:
         if args[:1] == ["show"]:
             return args[-1].split(":", 1)[-1]
         if args[:1] == ["ls-tree"]:
             return args[-1]
-        if args[:1] == ["cat-file"] and given:
-            return given.decode("utf-8").strip().split(":", 1)[-1]
         return ""
 
     def __call__(self, cmd, *args, **kwargs):
         if isinstance(cmd, list) and cmd and cmd[0] == "git":
             sub = _subcommand(cmd)
-            if self._target(sub, kwargs.get("input")) == self.path:
-                if sub[0] != "cat-file":
+            if self._target(sub) == self.path:
+                check = sub[0] == "ls-tree" and "-r" not in sub
+                if not check:
                     self.reads += 1
-                if self.reads > self.after:
+                if self.reads > self.after and (self.checks or not check):
                     self.failed += 1
                     if self.how == "start":
                         raise OSError(22, "The paging file is too small for this operation to complete")
@@ -65,8 +68,8 @@ class FailingGit:
         return REAL_RUN(cmd, *args, **kwargs)
 
 
-def failing(path: str, after: int = 0, how: str = "exit"):
-    return mock.patch("agent_kit_sync.processes.run", FailingGit(path, after, how))
+def failing(path: str, after: int = 0, how: str = "exit", checks: bool = True):
+    return mock.patch("agent_kit_sync.processes.run", FailingGit(path, after, how, checks))
 
 
 class ReadTests(FieldsCase):
@@ -87,6 +90,28 @@ class ReadTests(FieldsCase):
                 gitops.show(self.seed, self.head, "kit.toml")
         self.assertIn("simulated failure", str(caught.exception))
         self.assertEqual(fake.failed, 2)  # The read, and the check that would have found it missing.
+
+    def test_a_failed_read_of_a_path_git_still_lists_raises(self):
+        with failing("kit.toml", checks=False):
+            with self.assertRaises(gitops.GitReadError):
+                gitops.show(self.seed, self.head, "kit.toml")
+
+    def test_a_failed_read_of_a_path_the_commit_lacks_reads_as_missing(self):
+        with failing("modules/work/nothing.md", checks=False) as fake:
+            self.assertIsNone(gitops.show(self.seed, self.head, "modules/work/nothing.md"))
+        self.assertEqual(fake.failed, 1)
+
+    def test_a_listed_path_whose_object_is_gone_raises(self):
+        """A path the commit lists but the repository has no contents for, as in a damaged or partial clone."""
+        blob = git(self.seed, "rev-parse", f"{self.head}:kit.toml").strip()
+        packed = list((self.seed / ".git" / "objects" / "pack").glob("*.pack"))
+        loose = self.seed / ".git" / "objects" / blob[:2] / blob[2:]
+        if packed or not loose.is_file():
+            self.skipTest("the object is not stored loose here")
+        loose.chmod(0o644)
+        loose.unlink()
+        with self.assertRaises(gitops.GitReadError):
+            gitops.show(self.seed, self.head, "kit.toml")
 
     def test_git_that_cannot_start_raises(self):
         with failing("kit.toml", how="start"):
@@ -190,6 +215,24 @@ class JudgingReadTests(OwnEditCase):
             self.assertTrue(a.path(folder, "skills", "notes", "SKILL.md").exists())  # The removal did not go ahead.
         self.assertIn("work/notes", engine.index.items)
         self.assertIn("simulated failure", " ".join(report.errors))
+        engine, report = a.sync()  # Git works again: the removal goes ahead, and the alert closes.
+        self.assertEqual(report.errors, [])
+        self.assertFalse(a.path(".claude", "skills", "notes", "SKILL.md").exists())
+        self.assertFalse(any(alert["key"] == "module:work" for alert in engine.alerts.open()))
+
+    def test_a_module_kept_while_it_left_the_config_repo_loses_its_alert_once_removed(self):
+        self.start(APPS, NOTES, PLAIN)
+        a = self.machine("a", policy=ALL_APPLY)
+        a.sync()
+        self.seed_files({"kit.toml": "format = 2\n"}, "drop the module")
+        with failing("modules/work/module.toml"):
+            engine, _report = a.sync()
+        self.assertTrue(a.path(".claude", "skills", "notes", "SKILL.md").exists())
+        self.assertTrue(any(alert["key"] == "module:work" for alert in engine.alerts.open()))
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertFalse(a.path(".claude", "skills", "notes", "SKILL.md").exists())
+        self.assertFalse(any(alert["key"] == "module:work" for alert in engine.alerts.open()))
 
     def test_a_change_judged_on_a_version_git_fails_to_read_waits_without_a_question(self):
         self.start(APPS, NOTES)
@@ -217,6 +260,23 @@ class JudgingReadTests(OwnEditCase):
         self.assertNotIn("the config repo changed", entry["summary"])
         self.assertIn("Local notes.", a.read(".claude", "skills", "notes", "SKILL.md"))
         self.assertNotIn("Local notes.", (a.layout.config / "modules" / "work" / "skills" / "notes" / "SKILL.md").read_text(encoding="utf-8"))
+
+    def test_approving_a_held_edit_while_git_fails_to_read_the_installed_version_is_refused(self):
+        from agent_kit_sync.resolve import resolve
+        from agent_kit_sync.state import Held
+        self.start(APPS, NOTES, extra={"modules/work/skills/notes/SKILL.md": SKILL})
+        a = self.machine("a", policy=ASK_OUT)
+        a.sync()
+        self.edit_notes(a, CODE_EDIT)
+        engine, _report = a.sync()
+        entry = next(e for e in engine.held.all() if e["kind"] == "outgoing")
+        out = io.StringIO()
+        with failing("modules/work/skills/notes/SKILL.md"), a.env(), redirect_stdout(out):
+            code = resolve(a.layout, entry["id"], "approve")
+        self.assertEqual(code, 1)
+        self.assertIn("simulated failure", out.getvalue())
+        self.assertNotIn("allowed-tools", (a.layout.config / "modules" / "work" / "skills" / "notes" / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertIsNotNone(Held(a.layout).find(entry["id"]))
 
 
 class OwnWorkReadTests(FieldsCase):
