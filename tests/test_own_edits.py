@@ -777,6 +777,32 @@ class PinnedOwnVersionFailureTests(OwnEditCase):
         self.assertEqual(raised.exception.key, "work/notes")
         self.assertEqual(a.layout.machine_file.read_bytes(), before)
 
+    def test_moving_a_pin_reports_a_machine_file_that_cannot_be_written(self):
+        from agent_kit_sync import engine as engine_module
+        a, engine = self.held_code("a")
+        self.answer(a, engine, "work/notes", "decline")
+        before = a.layout.machine_file.read_bytes()
+        pinned = a.machine_data()["overrides"]["work/notes"]["commit"]
+        with mock.patch.object(engine_module, "atomic_write", side_effect=PermissionError("simulated: file is read-only")):
+            with self.assertRaises(engine_module.PinNotMoved) as raised:
+                engine_module._move_pin(a.layout, "work/notes", pinned, "f" * 40)
+        self.assertEqual(raised.exception.key, "work/notes")
+        self.assertIn("PermissionError", str(raised.exception))
+        self.assertEqual(a.layout.machine_file.read_bytes(), before)
+
+    def test_the_alert_closes_when_the_item_is_deleted_from_the_config_repo(self):
+        from agent_kit_sync import gitops
+        a, engine = self.declined_then_failed("agent_kit_sync.gitops.commit_with_files", gitops.GitError(["commit-tree"], 1, "simulated failure"))
+        self.assertIsNotNone(self.own_alert(engine))
+        self.cli(a, "override", "work/notes", "remove")
+        self.change(APPS)  # Another machine deletes work/notes; the seed was pulled by declined_then_failed.
+        engine, _report = a.sync()
+        self.assertNotIn("work/notes", engine.index.items)
+        for folder in FOLDERS:
+            self.assertFalse(a.path(folder, "skills", "notes", "SKILL.md").exists())
+        engine, _report = a.sync()
+        self.assertIsNone(self.own_alert(engine))
+
 
 class PinnedApproveFailureTests(OwnEditCase):
     """Approving an own edit to a pinned item, when the version with the edit or the pin to it cannot be recorded."""

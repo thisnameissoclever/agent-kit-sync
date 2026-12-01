@@ -345,13 +345,16 @@ class Engine:
 
     def _close_stale_own_alerts(self) -> None:
         """Close each own-version alert once this machine no longer installs the version it was raised about:
-        its pin was removed or moved, or the config repo's version installed."""
+        its pin was removed or moved, or the config repo's version installed. An item no longer installed,
+        such as one deleted from the config repo, has no index entry, so its alert closes too."""
         for alert in self.alerts.open():
             if not alert["key"].startswith("own-version:"):
                 continue
             item_key = alert["key"].split(":", 1)[1]
-            info = self.index.items.get(item_key) or {}
-            if "own_alert" in info and _installed_commit(self.machine, self.index, item_key) != info["own_alert"]:
+            info = self.index.items.get(item_key)
+            if info is None:
+                self.alerts.close(alert["key"])
+            elif "own_alert" in info and _installed_commit(self.machine, self.index, item_key) != info["own_alert"]:
                 self.alerts.close(alert["key"])
                 info.pop("own_alert")
 
