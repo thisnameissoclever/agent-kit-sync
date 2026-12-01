@@ -93,9 +93,40 @@ def _edit(layout, machine, index, entry, choice):
     item_key = entry["item_key"]
     module, _item = item_key.split("/", 1)
     root = _module_root(layout, module)
+    if choice == "approve" and entry.get("deletes_item"):
+        _delete_from_config(layout, index, item_key)
+        return f"Approved deleting {item_key}; it is deleted from the config repo, and the next sync commits and pushes the deletion."
     if choice in ("approve",):
-        for number, rel in entry.get("sources", {}).items():
-            blob = Held(layout).blob(entry, number)
+        from .engine import PinNotMoved, installed_base, moved_sources, own_failure_text, pin_in_effect, record_own_version, source_digest
+        from .model import Module
+        files = {rel: Held(layout).blob(entry, number) for number, rel in entry.get("sources", {}).items()}
+        owner = Module(module, root, root != layout.config / "modules" / module)
+        base = installed_base(layout.config, machine, index, owner, item_key)
+        before = {rel: read_or_none(root / Path(*PurePosixPath(rel).parts)) for rel in files}
+        recorded = entry.get("before")
+        if files and recorded is None:
+            # Held by an earlier version, which recorded no sources, so nothing tells what the edit was based on.
+            raise Refused(
+                f"An earlier version of agent-kit-sync held this edit to {item_key} without recording what it was based on, so approving it "
+                "could undo a change another machine made since. The edit stays held, and the copy you edited keeps it. Save your edit "
+                f"somewhere else, run agent-kit-sync held resolve {entry['id']} discard, and make the edit again after the next sync.")
+        missing = sorted(rel for rel, blob in files.items() if blob is None and rel not in entry.get("deleted", []))
+        if missing:
+            # A held file that is gone from this machine's state is not a deletion the edit made.
+            raise Refused(
+                f"The saved copy of {', '.join(missing)} from this held edit to {item_key} is missing, so approving it would delete "
+                "that file from the config repo. The edit stays held, and the copy you edited keeps it. Save your edit somewhere else, "
+                f"run agent-kit-sync held resolve {entry['id']} discard, and make the edit again after the next sync.")
+        moved = sorted(rel for rel, blob in files.items() if blob != before[rel] and source_digest(before[rel]) != (recorded or {}).get(rel))
+        if moved:
+            raise Refused(
+                f"The config repo changed {', '.join(moved)} of {item_key} since this edit was held, and approving it would write the held "
+                "files over that change. The edit stays held, and the copy you edited keeps it. To keep both, "
+                f"save your edit somewhere else, then run agent-kit-sync held resolve {entry['id']} discard: the next sync replaces the edited copies "
+                "with the version this machine installs, and you can make your edit again on that version.")
+        if base is not None and moved_sources(layout.config, owner, base, files, before):
+            base = None  # The installed version is not the source the edit was held from, so it cannot be built on.
+        for rel, blob in files.items():
             target = root / Path(*PurePosixPath(rel).parts)
             if blob is None:
                 if target.exists():
@@ -103,11 +134,26 @@ def _edit(layout, machine, index, entry, choice):
                     prune_empty_dirs(target.parent, root)
             else:
                 atomic_write(target, blob)
-        # Rewrite this machine's installed copies from the approved source and refresh the index,
-        # so the approved edit is not seen as a new edit on the next run.
+        warning = ""
+        if base is not None:
+            pin_key = pin_in_effect(machine, item_key)
+            try:
+                # The approved edit is this machine's own work, so it is the version installed here from now on.
+                record_own_version(layout, machine, index, owner, item_key, base, files, {})
+            except gitops.GitError as error:
+                if pin_key:
+                    warning = f" agent-kit-sync could not record the version of {item_key} with this edit ({error}). " + own_failure_text(item_key, pin_key, recorded=False)
+                else:
+                    warning = (f" agent-kit-sync could not record the version of {item_key} with this edit ({error}), so until the config repo's version "
+                               "installs here, a change from another machine to it is judged together with the edit.")
+            except PinNotMoved as error:
+                warning = (f" agent-kit-sync could not move the pin of {error.key} in the machine file ({error}). "
+                           + own_failure_text(item_key, error.key, recorded=True))
+        # The next sync writes the approved source to this machine's copies, and does not read the
+        # edited copies as a new edit.
         index.items.setdefault(item_key, {})["force"] = True
         index.approvals["outgoing:" + item_key] = "1"
-        return f"Approved the edit to {item_key}; it is committed and pushed at the next sync."
+        return f"Approved the edit to {item_key}; it is committed and pushed at the next sync." + warning
     if choice == "retry":
         return f"agent-kit-sync will try to carry the edit to {item_key} back again; fix the problem in the installed copy first."
     # Discard: the next run overwrites the installed copies and blocks with the config repo's version.
@@ -141,6 +187,17 @@ def _setting(layout, machine, index, entry, choice):
 
 def _incoming(layout, machine, index, entry, choice):
     item_key = entry["item_key"]
+    if entry.get("module_fields"):
+        # A change to where a whole module installs. Both choices use the change as it was held, never
+        # the working tree, which may hold a later one.
+        if choice == "apply":
+            index.approvals["fields:" + item_key] = entry["digest"]
+            return f"Approved the change to where module {item_key} installs."
+        record = index.modules.setdefault(item_key, {})
+        record["declined"] = entry["digest"]
+        kept = ("this machine keeps installing it as before" if "apps" in record else
+                "this machine has no earlier apps and requirements to install it with, so the module stays exactly as installed and its other changes wait")
+        return f"Declined the change to where module {item_key} installs; {kept}. Run agent-kit-sync override {item_key} remove to be asked again."
     if choice == "apply":
         from .engine import Engine, item_fingerprint
         engine = Engine(layout)
@@ -179,6 +236,16 @@ def _deletion(layout, machine, index, entry, choice):
         data.setdefault("overrides", {})[item_key] = {"kind": "disable"}
         atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"))
         return f"{item_key} is disabled on this machine and stays everywhere else."
+    _delete_from_config(layout, index, item_key)
+    return f"{item_key} is deleted from the config repo; every machine removes it at its next sync."
+
+
+def _delete_from_config(layout, index, item_key: str) -> None:
+    """Delete an item from the config repo checkout, for the next sync to commit and push.
+
+    The item is also forgotten here, so the next sync removes its copies on this machine as a
+    deletion this machine made, instead of holding it as a removal that came from the config repo.
+    """
     from .engine import Engine
     engine = Engine(layout)
     _inv, modules = engine.load_modules()
@@ -187,7 +254,7 @@ def _deletion(layout, machine, index, entry, choice):
         raise Refused(f"{item_key} comes with agent-kit-sync, so it cannot be deleted everywhere; choose restore or disable-here.")
     if module is not None and item is not None:
         engine._delete_item(module, item)
-    return f"{item_key} is deleted from the config repo; every machine removes it at its next sync."
+    index.items.pop(item_key, None)
 
 
 def _merge(layout, machine, index, entry, choice):

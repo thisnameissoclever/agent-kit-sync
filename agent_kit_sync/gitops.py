@@ -162,6 +162,44 @@ def is_ancestor(repo: Path, older: str, newer: str) -> bool:
     return run(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
 
 
+LOCAL_REFS = "refs/agent-kit-sync/own/"
+
+
+def commit_with_files(repo: Path, base: str, files: Dict[str, Optional[tuple]], message: str, identity: Dict[str, str]) -> str:
+    """A commit whose tree is `base`'s with `files` replaced, referenced under LOCAL_REFS.
+
+    `files` maps a path in the repository to (bytes, mode), or to None to leave the file out. The
+    commit's parent is `base`. It uses a separate index, so the checkout's branch, index, and working
+    tree stay as they are, and it is never pushed: pushes send only the branch.
+    """
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="aks-index-") as tmp:
+        env = dict(identity_env(identity), GIT_INDEX_FILE=str(Path(tmp) / "index"))
+        run(repo, "read-tree", base, env=env)
+        for path, entry in sorted(files.items()):
+            if entry is None:
+                run(repo, "update-index", "--force-remove", "--", path, env=env)
+                continue
+            data, mode = entry
+            blob = run(repo, "hash-object", "-w", "--stdin", "--path", path, input_bytes=data).stdout.decode().strip()
+            run(repo, "update-index", "--add", "--cacheinfo", f"{mode},{blob},{path}", env=env)
+        tree = run(repo, "write-tree", env=env).stdout.decode().strip()
+        commit = run(repo, "commit-tree", tree, "-p", base, "-m", message, env=env).stdout.decode().strip()
+    run(repo, "update-ref", LOCAL_REFS + commit, commit)
+    return commit
+
+
+def prune_local_refs(repo: Path, keep) -> None:
+    """Delete each ref under LOCAL_REFS whose commit is not in `keep`."""
+    listed = run(repo, "for-each-ref", "--format=%(refname) %(objectname)", LOCAL_REFS, check=False)
+    if listed.returncode != 0:
+        return
+    for line in listed.stdout.decode("utf-8", "replace").splitlines():
+        name, _, commit = line.strip().partition(" ")
+        if name and commit not in keep:
+            run(repo, "update-ref", "-d", name, check=False)
+
+
 def unmerged(repo: Path) -> Dict[str, str]:
     """Paths left conflicted by a merge, with Git's two-letter status such as UU, AA, DU, or UD."""
     entries = {}

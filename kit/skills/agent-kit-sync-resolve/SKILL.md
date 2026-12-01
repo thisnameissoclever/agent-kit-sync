@@ -13,10 +13,11 @@ description: Handle an agent-kit-sync alert or held change by explaining it to t
 | Kind | What happened | Usually recommend |
 |---|---|---|
 | `edit` | A local edit failed the checks or could not be carried back exactly | Fix the problem in the installed copy, then `retry`; `discard` when the edit was a mistake |
-| `outgoing` | A local edit waits for approval before leaving this machine | `approve` after showing the user the change |
+| `outgoing` | A local edit or deletion waits for approval before leaving this machine | `approve` after showing the user the change; approving a deletion deletes the item from the config repo, and `discard` writes the installed copy back. `approve` is refused when the config repo changed the files since the edit was held or an earlier version held it: have the user save the edit somewhere else, then `discard`, sync, and make the edit again |
 | `incoming` | A change from the config repo waits for approval | `apply` for a change the user recognizes; `decline` otherwise, which keeps the earlier version here |
+| `incoming` named after a module, with no item | The config repo changed the module's `apps` or `requires`, so it would install or remove things on this machine; the whole module stays as installed, and its other changes wait too | `apply` when the user wants the module where the summary says; `decline` keeps it where it was installed while its other changes resume, and `agent-kit-sync override MODULE remove` asks again |
 | `new-item` | A new item from the config repo waits for approval | `apply` after showing what it is; `decline` disables it here |
-| `removal` | An item was removed from the config repo | `apply` |
+| `removal` | An item was removed from the config repo; a removal of code waits when `code_changes` or `other_changes` is `ask`, and a removal of text when `other_changes` is `ask` | `apply` |
 | `setting` | Another program changed a synced setting | `restore` once; `always-restore` when the same program keeps resetting it; `keep-and-sync` when the user changed it on purpose |
 | `deletion` | Copies vanished in a way that looks like an app reset, or a section's block is missing from one instruction file while another copy on this machine still has it or may | `restore`, which writes the config repo's version back: a section's blocks replace any edit made while it was held, and an edited copy of any other item is kept and held as a `collision`; `delete-everywhere` only when the user meant it, and it is not offered for an item that comes with agent-kit-sync |
 | `merge-conflict` | Two machines changed the same lines | Compare both versions; `discard` keeps the other machine's, `use-this` keeps this machine's |

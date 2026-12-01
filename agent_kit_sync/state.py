@@ -46,6 +46,9 @@ class Index:
         self.hooks: List[dict] = list(raw.get("hooks", []))
         self.instruction_sigs: Dict[str, list] = dict(raw.get("instruction_sigs", {}))
         self.approvals: Dict[str, str] = dict(raw.get("approvals", {}))
+        # Per config-repo module: the `apps` and `requires` this machine last accepted, and the
+        # digest of fields it declined, if any. See Engine._judge_module_fields.
+        self.modules: Dict[str, dict] = dict(raw.get("modules", {}))
         # Config repo paths this machine committed itself, with the committed Git file mode and the
         # SHA-256 of the committed bytes, so a later run can tell its own earlier commit from
         # another machine's.
@@ -115,6 +118,7 @@ class Index:
             "hooks": self.hooks,
             "instruction_sigs": self.instruction_sigs,
             "approvals": self.approvals,
+            "modules": self.modules,
             "own_files": self.own_files,
             "always_restore": self.always_restore,
             "last_fetch": self.last_fetch,
