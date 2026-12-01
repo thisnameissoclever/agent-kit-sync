@@ -122,6 +122,99 @@ def item_change_is_code(old_module: Module, old_item: Item, old_tree: Tree, new_
     return change_is_code(new_item.kind, old_files, new_files)
 
 
+# ---------------------------------------------------------------- this machine's own version of an item
+#
+# When this machine carries an edit back, or approves one held before it left, it records the version it
+# now installs: the version it had installed, with only the files of that edit laid over it, as a local
+# commit under gitops.LOCAL_REFS. The item's `commit` names that version, and `own` the installed commit it
+# was built on. A change from another machine is then judged against it, so this machine's own edit never
+# carries another machine's change past the policy, and a decline or an undo pins that version.
+
+
+def _unix_breaks(data: Optional[bytes]) -> Optional[bytes]:
+    return None if data is None else data.replace(b"\r\n", b"\n")
+
+
+def installed_base(checkout: Path, machine: Machine, index: Index, module: Module, item_key: str) -> Optional[str]:
+    """The commit this machine's copies of an item come from: its pin, else the commit recorded when it
+    installed. None for a local module, an item with no recorded commit, or one that cannot be read."""
+    if module.local:
+        return None
+    pin = machine.overrides.get(item_key) or machine.overrides.get(item_key.split("/", 1)[0])
+    if pin and pin.get("kind") == "pin" and pin.get("commit"):
+        base = pin["commit"]
+    else:
+        base = (index.items.get(item_key) or {}).get("commit")
+    if not base or not (checkout / ".git").exists() or gitops.rev(checkout, base) is None:
+        return None
+    return base
+
+
+def moved_sources(checkout: Path, module: Module, base: str, files: Dict[str, Optional[bytes]], before: Dict[str, Optional[bytes]]) -> List[str]:
+    """The files an edit writes whose source in the checkout, before the write, is not the one this machine
+    installed from `base`, ignoring line breaks. Carrying an edit onto such a file would mix a change this
+    machine has not installed, possibly in lines only another app's copy shows, into its own edit."""
+    installed = CommitTree(checkout, base, module.root.relative_to(checkout).as_posix())
+    return sorted(rel for rel, data in files.items()
+                  if data != before.get(rel) and _unix_breaks(before.get(rel)) != _unix_breaks(installed.read(rel)))
+
+
+def record_own_version(layout: Layout, machine: Machine, index: Index, module: Module, item_key: str, base: str,
+                       files: Dict[str, Optional[bytes]], executable: Dict[str, Optional[bool]]) -> Optional[str]:
+    """Record `base` with `files` laid over it as the version of the item this machine installs.
+
+    A file whose edit gives it no executable bit, as on Windows, keeps the bit it has at `base`. A pin
+    in effect for the item moves to the new version with it. Returns the new commit, or None when the
+    files are what `base` already has.
+    """
+    checkout = layout.config
+    prefix = module.root.relative_to(checkout).as_posix()
+    installed = CommitTree(checkout, base, prefix)
+    changed: Dict[str, Optional[tuple]] = {}
+    for rel, data in files.items():
+        old = installed.read(rel)
+        if _unix_breaks(data) == _unix_breaks(old):
+            continue
+        if data is None:
+            changed[f"{prefix}/{rel}"] = None
+            continue
+        bit = executable.get(rel) or (old is not None and installed.executable(rel))
+        changed[f"{prefix}/{rel}"] = (data, "100755" if bit else "100644")
+    if not changed:
+        return None
+    commit = gitops.commit_with_files(checkout, base, changed, f"agent-kit-sync: this machine's own edit to {item_key}", machine.git_identity)
+    info = index.items.setdefault(item_key, {})
+    info["own"] = info["own"] if info.get("own") and info.get("commit") == base else base
+    info["commit"] = commit
+    for key in (item_key, item_key.split("/", 1)[0]):
+        pin = machine.overrides.get(key)
+        if pin and pin.get("kind") == "pin" and pin.get("commit") == base:
+            if _move_pin(layout, key, base, commit):
+                pin["commit"] = commit
+            break
+    return commit
+
+
+def _move_pin(layout: Layout, key: str, base: str, commit: str) -> bool:
+    """Point the pin for `key` in the machine file from `base` to `commit`; False when the file no longer
+    pins `key` at `base`. The file is read again just before the write, and the write is refused if the
+    file changed since that read, so an edit made to it meanwhile is never overwritten. The rest of the
+    file is written back as it was read, as every writer of the machine file does, without its comments."""
+    for _attempt in range(3):
+        raw = layout.machine_file.read_bytes()
+        data = toml.loads(raw.decode("utf-8"))
+        written = data.get("overrides", {}).get(key)
+        if not (isinstance(written, dict) and written.get("kind") == "pin" and written.get("commit") == base):
+            return False
+        written["commit"] = commit
+        try:
+            atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"), expect=sha256(raw))
+            return True
+        except ChangedUnderneath:
+            continue
+    return False
+
+
 def module_fields(module: Module) -> dict:
     """The module.toml fields that decide where a module installs, as this machine records them.
 
@@ -170,6 +263,9 @@ class Engine:
         self.carried: Dict[str, Optional[str]] = {}  # copy or block keys carried back, with their hash when found
         self.carried_text: Dict[str, str] = {}       # the same keys, with the hash of the text that was carried back
         self.restoring = False                  # uninstall: put back files the tool replaced
+        self._own_only: Set[str] = set()       # items whose config repo version is only this machine's own work; see record_own_version
+        self._carried_from: Dict[str, str] = {}  # items carried back this run: the version installed before the run
+        self._own_built: Set[str] = set()      # items whose own version this run recorded
 
     # ------------------------------------------------------------ loading
 
@@ -222,6 +318,7 @@ class Engine:
         if changes:
             self.carry_modules = modules
             self.carry_back(modules, changes)
+            self.index.save()  # The own versions recorded for the edits, which a later failure must not lose.
         self.commit_local("Sync edits from " + self.machine.name)
         modules = self._load_or_alert()
         if modules is None:
@@ -272,7 +369,28 @@ class Engine:
         self.index.save()
         self.record.data["edits"] = sorted(set(self.report.edits))
         self.record.save()
+        self._prune_own_versions()
         return self.report
+
+    def _prune_own_versions(self) -> None:
+        """Delete the refs of own versions nothing names any more: no item, pin, or kept run record."""
+        if not (self.checkout / ".git").exists():
+            return
+        try:
+            keep = {value for info in self.index.items.values() for value in (info.get("commit"), info.get("own")) if value}
+            overrides = toml.load_file(self.layout.machine_file).get("overrides", {}) if self.layout.machine_file.is_file() else {}
+            keep |= {entry.get("commit") for entry in overrides.values() if isinstance(entry, dict) and entry.get("commit")}
+            runs = self.layout.state / "runs"
+            for folder in runs.iterdir() if runs.is_dir() else ():
+                try:
+                    data = json.loads((folder / "record.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                keep |= set((data.get("incoming") or {}).values()) if isinstance(data, dict) else set()
+            keep |= set(self.record.data.get("incoming", {}).values())
+            gitops.prune_local_refs(self.checkout, keep)
+        except (gitops.GitError, OSError, ValueError, toml.TOMLDecodeError):
+            pass  # A ref left behind only keeps a commit; the next run tries again.
 
     def refresh_signatures(self) -> None:
         """Save each installed copy's size and modification time, which the dispatcher compares cheaply."""
@@ -643,6 +761,12 @@ class Engine:
         for change in edits:
             if change.kind in ("edit", "section-edit"):
                 self._verify_render(module, item, change, new_files)
+        base = installed_base(self.checkout, self.machine, self.index, module, item.key)
+        if base is not None:
+            moved = moved_sources(self.checkout, module, base, new_files, {rel: tree.read(rel) for rel in new_files})
+            if moved:
+                raise render.RenderError(f"the config repo changed {', '.join(moved)} since this machine installed {item.key}, and that change is not "
+                                         "installed here, so this edit cannot be told apart from it")
         problems = self._check_sources(module, item, new_files, tree)
         if not problems and item.kind == "hook":
             problems = self._run_hook_tests(module, item, new_files)
@@ -660,6 +784,14 @@ class Engine:
                     prune_empty_dirs(target.parent, module.root)
             else:
                 atomic_write(target, data, executable=self._executable_for(changes, source_rel))
+        if base is not None:
+            try:
+                if record_own_version(self.layout, self.machine, self.index, module, item.key, base, new_files,
+                                      {rel: self._executable_for(changes, rel) for rel in new_files}):
+                    self._carried_from.setdefault(item.key, base)
+                    self._own_built.add(item.key)
+            except gitops.GitError:
+                pass  # Without it the merged item is judged against the version installed before the edit.
         for change, kept in conflicts:
             self.held.add(f"edit-conflict:{change.copy_key}", "edit-conflict", f"Two copies of {item.key} on this machine were edited differently before a sync. The {self._app_label(kept.app)} edit was kept; this one, from {self._app_label(change.app)}, is saved here.", ["discard", "use-this"], {"edited": change.new or b""}, item_key=item.key)
         self.report.edits.append(item.key)
@@ -847,6 +979,17 @@ class Engine:
                                           added_lines=checks.added_line_numbers(old, data), systems=self.module_systems(module))
         return problems
 
+    def _kept_version(self, module: Module, item: Item) -> Optional[Tuple[Item, Tree, Module]]:
+        """The version of an item this machine keeps installing in place of the config repo's, because
+        it is pinned or its change from the config repo waits here; None when the config repo's installs."""
+        base = installed_base(self.checkout, self.machine, self.index, module, item.key)
+        pin = self.machine.overrides.get(item.key) or self.machine.overrides.get(module.name)
+        pinned = bool(pin and pin.get("kind") == "pin" and pin.get("commit"))
+        waiting = any(entry.get("item_key") == item.key and entry["kind"] == "incoming" for entry in self.held.all())
+        if base is None or not (pinned or waiting):
+            return None
+        return self._item_module_at(module, item.name, base)
+
     def _run_hook_tests(self, module: Module, item: Item, new_files: Dict[str, Optional[bytes]]) -> List[checks.Finding]:
         """Run a hook's tests against the files this machine would install with the edit applied."""
         import tempfile
@@ -856,9 +999,22 @@ class Engine:
             return [checks.Finding("module-tests", item.data.get("file", item.key), 0, missing)]
         if not item.data.get("tests"):
             return []
+        # A change to the hook from the config repo that waits here, or a pin, keeps an earlier version
+        # installed: the edit installs on top of that version, so the tests run against it.
+        installing = self._kept_version(module, item)
         with tempfile.TemporaryDirectory(prefix="aks-module-") as tmp:
             copy_root = Path(tmp) / module.name
             shutil.copytree(module.root, copy_root, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".git"))
+            if installing is not None:
+                kept_item, kept_tree, kept_module = installing
+                for rel in item_source_files(module, item, Tree(module.root)):
+                    target = copy_root / Path(*PurePosixPath(rel).parts)
+                    if target.exists():
+                        target.unlink()
+                for rel in item_source_files(kept_module, kept_item, kept_tree):
+                    data = kept_tree.read(rel)
+                    if data is not None:
+                        atomic_write(copy_root / Path(*PurePosixPath(rel).parts), data, executable=kept_tree.executable(rel) or None)
             for rel, data in new_files.items():
                 target = copy_root / Path(*PurePosixPath(rel).parts)
                 if data is None:
@@ -871,6 +1027,8 @@ class Engine:
             except ConfigError as error:
                 return [checks.Finding("module-tests", "module.toml", 0, str(error))]
             edited_item = next((i for i in edited.items if i.key == item.key), None)
+            if edited_item is not None and installing is not None:
+                edited_item = installing[0]  # Its module.toml entry as that version has it.
             if edited_item is None:
                 return []  # The edit removes the hook, so there is nothing left to test.
             # Test against what this machine installs: an item held for approval here is left out, or kept
@@ -888,7 +1046,7 @@ class Engine:
                     continue
                 kind = held.get(other.key) if other.key != item.key else None
                 if kind is None:
-                    items.append(other)
+                    items.append(edited_item if other.key == item.key else other)
                     continue
                 info = self.index.items.get(other.key) or {}
                 old = self._item_at(module, other.name, info["commit"]) if kind == "incoming" and info.get("commit") else None
@@ -1166,6 +1324,24 @@ class Engine:
         mode = next((m for m, rel in gitops.ls_tree(self.checkout, commit, parent) if rel == name), "") if parent else ""
         digest = sha256(data)
         return f"{mode}:{digest}"
+
+    @staticmethod
+    def _same_content(module: Module, item: Item, tree: Tree, other: Tuple[Item, Tree, Module]) -> bool:
+        """True when an item in the working tree has the content of another version: the same entry, the
+        same files with the same bytes apart from line breaks, and the same executable bits where the
+        working tree can report them, which it cannot on Windows."""
+        other_item, other_tree, other_module = other
+        if item.kind != other_item.kind or item.data != other_item.data:
+            return False
+        here = set(item_source_files(module, item, tree))
+        if here != set(item_source_files(other_module, other_item, other_tree)):
+            return False
+        for rel in here:
+            if _unix_breaks(tree.read(rel)) != _unix_breaks(other_tree.read(rel)):
+                return False
+            if not WINDOWS and tree.executable(rel) != other_tree.executable(rel):
+                return False
+        return True
 
     @staticmethod
     def _same_as_committed(module: Module, item: Item, tree: Tree, committed: Tree) -> bool:
@@ -1454,6 +1630,8 @@ class Engine:
         head = gitops.head(self.checkout) if (self.checkout / ".git").exists() else None
         result = []
         present = set()
+        self.frozen_fields = set()
+        self._own_only = set()
         for held in self.held.all():
             if held.get("kind") in ("new-item", "incoming", "removal") and held.get("item_key"):
                 self._disabled_incoming(held["item_key"])
@@ -1474,13 +1652,24 @@ class Engine:
                 pin = self.machine.overrides.get(item.key) or self.machine.overrides.get(module.name)
                 if pin and pin.get("kind") == "pin" and pin.get("commit"):
                     old = self._item_at(module, item.name, pin["commit"])
+                    target = item.key if self.machine.overrides.get(item.key) else module.name
                     if old is not None:
                         kept.append(old[0])
                         trees[item.key] = old[1]
+                        self.alerts.close(f"pin:{item.key}")
+                    else:
+                        # Nothing can be planned from it, so the module stays exactly as installed.
+                        self.frozen_fields.add(module.name)
+                        self.alerts.raise_(f"pin:{item.key}", f"agent-kit-sync cannot read {item.key} at the commit this machine pins it to ({pin['commit'][:12]}), "
+                                           f"so module {module.name} stays as installed. Run agent-kit-sync override {target} remove, or pin it to a commit "
+                                           "the config repo has.", "agent-kit-sync status")
                     continue
                 fingerprint = item_fingerprint(module, item, tree)
-                if item.key in self.report.edits or (self.forced(item.key) and self.index.approvals.get("outgoing:" + item.key)):
-                    kept.append(item)  # This machine's own edit, carried back or approved in this run.
+                own = self._item_module_at(module, item.name, info["commit"]) if info and info.get("own") and info.get("commit") else None
+                if own is not None and self._same_content(module, item, tree, own):
+                    kept.append(item)  # Only this machine's own edit: nothing from another machine to judge.
+                    self._own_only.add(item.key)
+                    self._clear_incoming_approval(item.key)
                     continue
                 approved = self.index.approvals.get(item.key) == fingerprint
                 skill_policy = self.machine.policy.get("skills") if item.kind == "skill" else None
@@ -1496,7 +1685,7 @@ class Engine:
                     self._hold_incoming(item, "new-item", f"{item.key} is new from the config repo.", head,
                                         self._incoming_reason("new-item", code, policy, skill_policy is not None))
                     continue
-                if info["fp"] == fingerprint:
+                if info["fp"] == fingerprint and not info.get("own"):
                     kept.append(item)
                     self._clear_incoming_approval(item.key)
                     if info.get("untested") and self._needs_incoming_tests(module, item, tree):
@@ -1531,13 +1720,16 @@ class Engine:
                     old = self._item_at(module, item.name, info["commit"])
                 reason = ("This machine's policy asks before installing any change to an item." if rows_agree
                           else self._incoming_reason("incoming", code, skill_policy or policy, skill_policy is not None))
+                if old is None:
+                    # Nothing can be planned from it, so the whole module stays exactly as installed.
+                    self.frozen_fields.add(module.name)
+                    reason += f" The version installed here cannot be read, so module {module.name} stays as installed until you decide."
                 self._hold_incoming(item, "incoming", f"{item.key} changed in the config repo.", head, reason)
                 if old is not None:
                     kept.append(old[0])
                     trees[item.key] = old[1]
             clone = Module(module.name, module.root, module.local, module.description, module.apps, module.requires, module.ignore, kept, module.source, module.apps_default)
             result.append(clone)
-        self.frozen_fields = set()
         self._incoming_removals(modules, present, head, result, trees)
         self._judge_module_fields(modules, result, trees, pending, head)
         self._retest_unchanged_hooks(pending, result, trees)
@@ -1574,6 +1766,9 @@ class Engine:
                         break
                     continue
                 if item.key in trees:
+                    if item.key in self._own_built:
+                        touched.add(module.name)  # Kept at the own version this run recorded, whose files changed.
+                        break
                     continue  # Kept at a pinned or held version: its files do not change.
                 info = self.index.items.get(item.key) or {}
                 if "fp" not in info or info.get("fp") != item_fingerprint(module, item, current):
@@ -1893,7 +2088,8 @@ class Engine:
             pin = self.machine.overrides.get(key) or self.machine.overrides.get(module.name)
             return bool(pin and pin.get("kind") == "pin" and pin.get("commit"))
         newest = None
-        for commit in sorted({info["commit"] for key, info in self.index.items.items() if key.startswith(module.name + "/") and info.get("commit") and not pinned(key)}):
+        # An own version is a local commit on top of the one it was built from, with the same module.toml.
+        for commit in sorted({info.get("own") or info["commit"] for key, info in self.index.items.items() if key.startswith(module.name + "/") and info.get("commit") and not pinned(key)}):
             found = self._module_at(module, commit)
             if found and (newest is None or gitops.is_ancestor(self.checkout, newest[0], commit)):
                 newest = (commit, found)
@@ -2170,10 +2366,14 @@ class Engine:
                 if item.key in trees and not module.local:
                     continue
                 fingerprint = item_fingerprint(module, item, tree)
-                if incoming and info.get("fp") and info["fp"] != fingerprint and info.get("commit") and item.key not in self.report.edits:
-                    self.record.data["incoming"][item.key] = info["commit"]
+                # A change that waited here installs at the first install after `apply`, before the merge.
+                arrived = incoming or self.index.approvals.get(item.key) == fingerprint
+                if arrived and info.get("fp") and info["fp"] != fingerprint and info.get("commit") and item.key not in self._own_only:
+                    # Undo pins the version before this run, so it also reverses an edit this run carried back.
+                    self.record.data["incoming"][item.key] = self._carried_from.get(item.key, info["commit"])
                 info["fp"] = fingerprint
                 info["commit"] = head
+                info.pop("own", None)
                 info["local"] = module.local
                 info.pop("approved", None)
                 if item.key in getattr(self, "untested", ()) or (item.kind == "hook" and module.name in plan.skipped):

@@ -1,0 +1,535 @@
+"""Another machine's change to an item this machine edited follows this machine's policy.
+
+This machine's own edit installs here at once. The version it judges another machine's change
+against is the version it installed with only its own edit laid over it, so code that arrives
+together with the edit, in the same sync, in a push retry, or while the item waits, is asked about
+like any other incoming change, and the edit stays installed while it waits.
+"""
+
+import io
+import json
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from support import git
+from test_module_fields import CODE_ASKS, HOOK, NOTES, PLAIN, TEXT_ASKS, TOOLING, FieldsCase
+
+EDITED = "---\nname: notes\ndescription: Notes\n---\nLocal notes.\n"
+SCRIPT = {"modules/work/skills/notes/run.py": "print('another machine')\n"}
+APPS = 'apps = ["claude", "codex"]\n'
+FOLDERS = (".claude", ".agents")  # Where Claude Code and Codex read skills.
+
+
+class OwnEditCase(FieldsCase):
+    def held(self, engine):
+        """Held changes of items, as kind and item."""
+        return sorted((entry["kind"], entry["item_key"]) for entry in engine.held.all() if entry.get("item_key"))
+
+    def other(self, files=None, message="another machine's change", remove=()):
+        """Commit a change from another machine to the config repo."""
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        for rel in remove:
+            git(self.seed, "rm", "-q", rel)
+        if files:
+            self.seed_files(files, message)
+        else:
+            git(self.seed, "commit", "-q", "-m", message)
+            git(self.seed, "push", "-q", "origin", "HEAD:main")
+
+    def script_here(self, machine, skill="notes"):
+        return any(machine.path(folder, "skills", skill, "run.py").exists() for folder in FOLDERS)
+
+    def assert_edit_installed(self, machine, text="Local notes."):
+        for folder in FOLDERS:
+            self.assertIn(text, machine.read(folder, "skills", "notes", "SKILL.md"))
+
+    def edit_notes(self, machine, text=EDITED):
+        machine.write(machine.path(".claude", "skills", "notes", "SKILL.md"), text)
+
+    def answer(self, machine, engine, item_key, choice):
+        from agent_kit_sync.resolve import resolve
+        entry = next(e for e in engine.held.all() if e.get("item_key") == item_key)
+        with machine.env(), redirect_stdout(io.StringIO()):
+            self.assertEqual(resolve(machine.layout, entry["id"], choice), 0)
+
+    def hook_copy(self, engine, rel="hooks/guard.py"):
+        return Path(next(e["path"] for e in engine.index.copies.values() if e["item_key"] == "work/guard" and e["source_rel"] == rel))
+
+    def held_code(self, machine):
+        """A held change from another machine to work/notes, with nothing edited here."""
+        self.start(APPS, NOTES)
+        a = self.machine(machine, policy=CODE_ASKS)
+        a.sync()
+        self.other(SCRIPT)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        return a, engine
+
+    def held_code_with_edit(self, machine):
+        """The same, after an own text edit made while the change waits."""
+        a, _engine = self.held_code(machine)
+        self.edit_notes(a)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        self.assertFalse(self.script_here(a))
+        self.assert_edit_installed(a)
+        return a, engine
+
+
+class MixedChangeTests(OwnEditCase):
+    def test_code_merged_in_the_same_sync_waits_and_the_edit_stays(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.other(SCRIPT)
+        self.edit_notes(a)
+        for _sync in range(3):  # The sync that merges it, then two more while it waits.
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+        self.answer(a, engine, "work/notes", "apply")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        for folder in FOLDERS:
+            self.assertTrue(a.path(folder, "skills", "notes", "run.py").exists())
+        self.assert_edit_installed(a)
+
+    def test_declining_keeps_the_edit_and_leaves_the_code_out(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.other(SCRIPT)
+        self.edit_notes(a)
+        engine, _report = a.sync()
+        self.answer(a, engine, "work/notes", "decline")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+        code, _out = self.cli(a, "override", "work/notes", "remove")
+        self.assertEqual(code, 0)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        self.assertFalse(self.script_here(a))
+        self.assert_edit_installed(a)
+
+    def test_code_already_waiting_stays_waiting_after_an_own_text_edit(self):
+        a, _engine = self.held_code_with_edit("a")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+        self.answer(a, engine, "work/notes", "apply")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertTrue(self.script_here(a))
+        self.assert_edit_installed(a)
+
+    def test_code_merged_by_the_push_retry_waits(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.edit_notes(a)
+        from agent_kit_sync import gitops
+        real_push = gitops.push
+        calls = []
+
+        def push(repo, branch="main", remote="origin"):
+            if not calls:
+                self.other(SCRIPT, "another machine pushes first")  # The push below is then rejected.
+            calls.append(branch)
+            return real_push(repo, branch, remote)
+        with mock.patch("agent_kit_sync.gitops.push", side_effect=push):
+            engine, _report = a.sync()
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        self.assertFalse(self.script_here(a))
+        self.assert_edit_installed(a)
+
+    def test_code_merged_after_an_approved_outgoing_edit_waits(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=dict(CODE_ASKS, outgoing="ask"))
+        a.sync()
+        self.edit_notes(a)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("outgoing", "work/notes")])
+        self.other(SCRIPT)
+        self.answer(a, engine, "work/notes", "approve")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+
+    def test_code_merged_into_a_held_module_waits_after_the_module_is_applied(self):
+        self.start('apps = ["claude"]\n', NOTES, HOOK)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.change('apps = ["claude", "codex"]\n', NOTES, HOOK)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work")])
+        self.other(SCRIPT)
+        a.sync()  # Merged while the module waits.
+        self.edit_notes(a)
+        engine, _report = a.sync()
+        self.assertIn("Local notes.", a.read(".claude", "skills", "notes", "SKILL.md"))
+        self.resolve(a, engine, "apply")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+
+    def test_a_text_change_merged_with_an_own_section_edit_follows_other_changes(self):
+        lines = {"modules/work/sections/plain.md": "Line one.\n\nLine two.\n\nLine three.\n"}
+        self.start(APPS, PLAIN, extra=lines)
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        self.other({"modules/work/sections/plain.md": "Line one.\n\nLine two.\n\nLine three, changed.\n"})
+        path = a.path(".claude", "CLAUDE.md")
+        a.write(path, path.read_text(encoding="utf-8").replace("Line one.", "Line one, edited."))
+        for _sync in range(3):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("incoming", "work/plain")])
+            for app_file in (a.path(".claude", "CLAUDE.md"), a.path(".codex", "AGENTS.md")):
+                text = app_file.read_text(encoding="utf-8")
+                self.assertIn("Line one, edited.", text)
+                self.assertNotIn("Line three, changed.", text)
+
+    def test_declining_while_the_edit_waits_keeps_it(self):
+        a, engine = self.held_code_with_edit("a")
+        self.answer(a, engine, "work/notes", "decline")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+
+    def test_undo_of_a_sync_that_carried_an_edit_and_applied_a_change_reverses_both(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a")
+        a.sync()
+        self.other(SCRIPT)
+        self.edit_notes(a)
+        a.sync()
+        self.assertTrue(self.script_here(a))
+        code, _out = self.cli(a, "undo", "--yes")
+        self.assertEqual(code, 0)
+        a.sync()
+        self.assertFalse(self.script_here(a))
+        for folder in FOLDERS:
+            self.assertIn("Take notes.", a.read(folder, "skills", "notes", "SKILL.md"))
+
+    def test_undo_after_applying_reverses_only_the_other_machines_part(self):
+        a, engine = self.held_code_with_edit("a")
+        self.answer(a, engine, "work/notes", "apply")
+        a.sync()
+        self.assertTrue(self.script_here(a))
+        code, _out = self.cli(a, "undo", "--yes")
+        self.assertEqual(code, 0)
+        a.sync()
+        self.assertFalse(self.script_here(a))
+        self.assert_edit_installed(a)
+
+
+class EditWhileWaitingTests(OwnEditCase):
+    def test_another_edit_to_a_file_the_other_machine_left_alone_is_carried(self):
+        a, _engine = self.held_code_with_edit("a")
+        self.edit_notes(a, EDITED.replace("Local notes.", "Local notes, again."))
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a, "Local notes, again.")
+        self.assertIn("Local notes, again.", (a.layout.config / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8"))
+
+    def test_an_edit_to_a_file_the_other_machine_changed_is_held(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        changed = "---\nname: notes\ndescription: Notes, shared\n---\nTake notes.\n"
+        self.other(dict(SCRIPT, **{"modules/work/skills/notes/SKILL.md": changed}))
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        self.edit_notes(a)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("edit", "work/notes"), ("incoming", "work/notes")])
+        self.assertFalse(self.script_here(a))
+        self.assertIn("Local notes.", a.read(".claude", "skills", "notes", "SKILL.md"))
+
+    def test_an_edit_to_a_section_whose_waiting_change_touched_other_lines_is_held(self):
+        lines = {"modules/work/sections/plain.md": "Line one.\n\nLine two.\n\nLine three.\n"}
+        self.start(APPS, PLAIN, extra=lines)
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        self.other({"modules/work/sections/plain.md": "Line one.\n\nLine two.\n\nLine three, changed.\n"})
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/plain")])
+        path = a.path(".claude", "CLAUDE.md")
+        a.write(path, path.read_text(encoding="utf-8").replace("Line one.", "Line one, edited."))
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("edit", "work/plain"), ("incoming", "work/plain")])
+            text = a.read(".claude", "CLAUDE.md")
+            self.assertIn("Line one, edited.", text)
+            self.assertNotIn("Line three, changed.", text)
+            self.assertNotIn("Line three, changed.", a.read(".codex", "AGENTS.md"))
+
+    def test_an_edit_cannot_carry_a_waiting_change_hidden_from_its_app(self):
+        source = "Line one.\n\n{{kit.only codex}}\nCodex line.\n{{kit.end}}\n\nLine three.\n"
+        self.start(APPS, PLAIN, extra={"modules/work/sections/plain.md": source})
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        self.other({"modules/work/sections/plain.md": source.replace("Codex line.", "Codex line, changed.")})
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/plain")])
+        path = a.path(".claude", "CLAUDE.md")
+        self.assertNotIn("Codex line", path.read_text(encoding="utf-8"))  # Claude Code's copy does not show it.
+        a.write(path, path.read_text(encoding="utf-8").replace("Line one.", "Line one, edited."))
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("edit", "work/plain"), ("incoming", "work/plain")])
+            self.assertNotIn("Codex line, changed.", a.read(".codex", "AGENTS.md"))
+
+    def test_the_other_machine_taking_its_code_back_closes_the_question(self):
+        a, _engine = self.held_code_with_edit("a")
+        self.other(remove=["modules/work/skills/notes/run.py"])
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+
+    def test_an_own_edit_after_a_decline_stays_and_the_decline_holds(self):
+        a, engine = self.held_code("a")
+        self.answer(a, engine, "work/notes", "decline")
+        pinned = a.machine_data()["overrides"]["work/notes"]["commit"]
+        self.edit_notes(a)
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+        self.assertNotEqual(a.machine_data()["overrides"]["work/notes"]["commit"], pinned)
+        self.cli(a, "override", "work/notes", "remove")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        self.assert_edit_installed(a)
+
+    def test_an_own_hook_edit_is_tested_against_the_version_that_installs(self):
+        guard_test = ("import os, sys\n"
+                      "here = os.path.dirname(os.path.abspath(__file__))\n"
+                      "sys.exit(0 if 'VERSION2' in open(os.path.join(here, 'guard.py')).read() else 1)\n")
+        self.start(APPS, HOOK)
+        a = self.machine("a", policy=CODE_ASKS)
+        engine, _report = a.sync()
+        self.other({"modules/work/hooks/test_guard.py": guard_test})
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/guard")])
+        copy = self.hook_copy(engine)
+        a.write(copy, copy.read_text(encoding="utf-8") + "# checked here\n")
+        for _sync in range(3):
+            engine, _report = a.sync()
+            # Carried back and installed here on top of the version this machine has. The config repo's
+            # version with the edit fails the new test, so the commit step keeps it from leaving.
+            self.assertEqual(self.held(engine), [("incoming", "work/guard")])
+            self.assertEqual([(e["kind"], e["path"]) for e in engine.held.all() if not e.get("item_key")],
+                             [("checkout-edit", "modules/work/hooks/guard.py")])
+            self.assertIn("# checked here", self.hook_copy(engine).read_text(encoding="utf-8"))
+            self.assertIn("guard", self.hooks(engine))
+
+
+class PinMoveTests(OwnEditCase):
+    def declined_then_edited(self, before_sync=None):
+        a, engine = self.held_code("a")
+        self.answer(a, engine, "work/notes", "decline")
+        data = a.machine_data()
+        data["overrides"]["other/thing"] = {"kind": "disable"}
+        data["policy"]["approval"] = "agent"
+        a.write_machine(data)
+        self.edit_notes(a)
+        if before_sync:
+            before_sync(a)
+        engine, _report = a.sync()
+        return a, engine, data
+
+    def test_moving_a_pin_keeps_every_other_setting(self):
+        a, engine, before = self.declined_then_edited()
+        after = a.machine_data()
+        moved = after["overrides"]["work/notes"]["commit"]
+        self.assertNotEqual(moved, before["overrides"]["work/notes"]["commit"])
+        before["overrides"]["work/notes"]["commit"] = moved
+        self.assertEqual(after, before)
+        self.assertEqual([key for key in after], [key for key in before])
+        self.assertEqual(self.held(engine), [])
+        self.assert_edit_installed(a)
+
+    def test_moving_a_pin_never_overwrites_a_change_made_meanwhile(self):
+        from agent_kit_sync import engine as engine_module
+        real_write = engine_module.atomic_write
+        edits = []
+
+        def write(path, data, **kwargs):
+            if Path(path) == machine.layout.machine_file and not edits:
+                # Another program saves the machine file between the read and the write.
+                text = path.read_text(encoding="utf-8")
+                path.write_text(text + '\n[overrides."late/item"]\nkind = "disable"\n', encoding="utf-8")
+                edits.append(path)
+            return real_write(path, data, **kwargs)
+
+        machine = None
+
+        def patch(a):
+            nonlocal machine
+            machine = a
+            patcher = mock.patch.object(engine_module, "atomic_write", side_effect=write)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        a, _engine, before = self.declined_then_edited(patch)
+        mock.patch.stopall()
+        after = a.machine_data()
+        self.assertEqual(edits, [a.layout.machine_file])
+        self.assertEqual(after["overrides"]["late/item"], {"kind": "disable"})
+        self.assertNotEqual(after["overrides"]["work/notes"]["commit"], before["overrides"]["work/notes"]["commit"])
+
+    def test_a_pin_changed_meanwhile_is_left_as_the_user_set_it(self):
+        from agent_kit_sync import engine as engine_module
+        real_write = engine_module.atomic_write
+        state = {}
+
+        def write(path, data, **kwargs):
+            if Path(path) == state["machine"].layout.machine_file and "done" not in state:
+                doc = state["machine"].machine_data()
+                doc["overrides"]["work/notes"] = {"kind": "disable"}
+                state["machine"].write_machine(doc)
+                state["done"] = True
+            return real_write(path, data, **kwargs)
+
+        def patch(a):
+            state["machine"] = a
+            patcher = mock.patch.object(engine_module, "atomic_write", side_effect=write)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        a, _engine, _before = self.declined_then_edited(patch)
+        mock.patch.stopall()
+        self.assertTrue(state.get("done"))
+        self.assertEqual(a.machine_data()["overrides"]["work/notes"], {"kind": "disable"})
+
+
+class OwnWorkTests(OwnEditCase):
+    def test_an_own_code_edit_installs_without_asking(self):
+        self.start(APPS, TOOLING)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        a.write(a.path(".claude", "skills", "tooling", "run.py"), "print('edited here')\n")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            for folder in FOLDERS:
+                self.assertEqual(a.read(folder, "skills", "tooling", "run.py"), "print('edited here')\n")
+
+    def test_an_own_code_edit_with_another_machines_text_edit_installs(self):
+        self.start(APPS, TOOLING)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.other({"modules/work/skills/tooling/SKILL.md": "---\nname: tooling\ndescription: Tool\n---\nRun the tool twice.\n"})
+        a.write(a.path(".claude", "skills", "tooling", "run.py"), "print('edited here')\n")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        for folder in FOLDERS:
+            self.assertEqual(a.read(folder, "skills", "tooling", "run.py"), "print('edited here')\n")
+            self.assertIn("Run the tool twice.", a.read(folder, "skills", "tooling", "SKILL.md"))
+
+    def test_a_text_edit_to_a_skill_with_an_executable_script_installs(self):
+        self.start(APPS, TOOLING)
+        git(self.seed, "update-index", "--chmod=+x", "modules/work/skills/tooling/run.py")
+        git(self.seed, "commit", "-q", "-m", "make the script executable")
+        git(self.seed, "push", "-q", "origin", "HEAD:main")
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        a.write(a.path(".claude", "skills", "tooling", "SKILL.md"), "---\nname: tooling\ndescription: Tool\n---\nRun the tool here.\n")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            for folder in FOLDERS:
+                self.assertIn("Run the tool here.", a.read(folder, "skills", "tooling", "SKILL.md"))
+        mode = git(a.layout.config, "ls-tree", "HEAD", "modules/work/skills/tooling/run.py")
+        self.assertIn("100755", str(mode))
+
+    def test_an_own_hook_edit_installs_and_stays_registered(self):
+        self.start(APPS, HOOK)
+        a = self.machine("a", policy=CODE_ASKS)
+        engine, _report = a.sync()
+        copy = self.hook_copy(engine)
+        a.write(copy, copy.read_text(encoding="utf-8") + "# checked here\n")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            self.assertIn("guard", self.hooks(engine))
+            self.assertIn("# checked here", self.hook_copy(engine).read_text(encoding="utf-8"))
+
+    def test_an_own_file_deletion_installs_without_asking(self):
+        self.start(APPS, TOOLING)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        a.path(".claude", "skills", "tooling", "run.py").unlink()
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            self.assertFalse(self.script_here(a, "tooling"))
+
+    def test_an_own_hook_added_with_add_follows_the_new_items_row(self):
+        self.start("", NOTES)
+        a = self.machine("a", policy=dict(CODE_ASKS, new_items="ask-code"))
+        a.sync()
+        source = self.tmp / "guard.py"
+        source.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        test = self.tmp / "test_guard.py"
+        test.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        code, _out = self.cli(a, "add", str(source), "--module", "work", "--kind", "hook", "--events", "pre_tool_use", "--tests", str(test))
+        self.assertEqual(code, 0)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("new-item", "work/guard")])
+
+    def test_a_merge_conflict_keeps_the_other_machines_text(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.other({"modules/work/skills/notes/SKILL.md": EDITED.replace("Local notes.", "Other notes.")})
+        self.edit_notes(a)
+        engine, _report = a.sync()
+        self.assertIn("merge-conflict", [entry["kind"] for entry in engine.held.all()])
+        self.assertNotIn(("incoming", "work/notes"), self.held(engine))
+        for folder in FOLDERS:
+            self.assertIn("Other notes.", a.read(folder, "skills", "notes", "SKILL.md"))
+
+
+class UnreadableVersionTests(OwnEditCase):
+    def test_a_pin_that_cannot_be_read_keeps_the_module_as_installed(self):
+        self.start(APPS, NOTES, PLAIN)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        data = a.machine_data()
+        data.setdefault("overrides", {})["work/notes"] = {"kind": "pin", "commit": "0" * 40}
+        a.write_machine(data)
+        self.other({"modules/work/sections/plain.md": "Write plainly, please.\n"})
+        engine, _report = a.sync()
+        self.assertIn("Take notes.", a.read(".claude", "skills", "notes", "SKILL.md"))
+        self.assertNotIn("Write plainly, please.", a.read(".claude", "CLAUDE.md"))
+        self.assertTrue(any(alert["key"] == "pin:work/notes" for alert in engine.alerts.open()))
+
+    def test_a_held_change_whose_installed_version_cannot_be_read_keeps_the_module(self):
+        a, _engine = self.held_code("a")
+        path = a.layout.state / "index.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["items"]["work/notes"]["commit"] = "0" * 40
+        path.write_text(json.dumps(data), encoding="utf-8")
+        engine, _report = a.sync()
+        entry = next(e for e in engine.held.all() if e.get("item_key") == "work/notes")
+        self.assertIn("cannot be read", entry["summary"])
+        self.assertIn("Take notes.", a.read(".claude", "skills", "notes", "SKILL.md"))
+        self.assertFalse(self.script_here(a))

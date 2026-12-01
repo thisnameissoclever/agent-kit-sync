@@ -97,8 +97,15 @@ def _edit(layout, machine, index, entry, choice):
         _delete_from_config(layout, index, item_key)
         return f"Approved deleting {item_key}; it is deleted from the config repo, and the next sync commits and pushes the deletion."
     if choice in ("approve",):
-        for number, rel in entry.get("sources", {}).items():
-            blob = Held(layout).blob(entry, number)
+        from .engine import installed_base, moved_sources, record_own_version
+        from .model import Module
+        files = {rel: Held(layout).blob(entry, number) for number, rel in entry.get("sources", {}).items()}
+        owner = Module(module, root, root != layout.config / "modules" / module)
+        base = installed_base(layout.config, machine, index, owner, item_key)
+        before = {rel: read_or_none(root / Path(*PurePosixPath(rel).parts)) for rel in files}
+        if base is not None and moved_sources(layout.config, owner, base, files, before):
+            base = None  # The config repo changed these files since: the next sync judges the result like any change.
+        for rel, blob in files.items():
             target = root / Path(*PurePosixPath(rel).parts)
             if blob is None:
                 if target.exists():
@@ -106,6 +113,12 @@ def _edit(layout, machine, index, entry, choice):
                     prune_empty_dirs(target.parent, root)
             else:
                 atomic_write(target, blob)
+        if base is not None:
+            try:
+                # The approved edit is this machine's own work, so it is the version installed here from now on.
+                record_own_version(layout, machine, index, owner, item_key, base, files, {})
+            except gitops.GitError:
+                pass
         # Rewrite this machine's installed copies from the approved source and refresh the index,
         # so the approved edit is not seen as a new edit on the next run.
         index.items.setdefault(item_key, {})["force"] = True
