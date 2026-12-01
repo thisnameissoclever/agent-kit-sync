@@ -1736,17 +1736,24 @@ class Engine:
             commit = pin["commit"] if pinned else info.get("commit")
             found = self._item_module_at(source, item_name, commit) if commit else None
             old = found[:2] if found is not None else None
-            # Judged with that version's module, whose ignore patterns decide which files it had. A version
-            # that cannot be read may have held code, so it counts as code.
-            code = found is None or item_is_code(found[2], found[0], found[1])
+            # Judged with that version's module, whose ignore patterns decide which files it had. A recorded
+            # version that cannot be read, or whose module does not load, may have held code, so it counts as
+            # code. A readable version without the item, or no recorded version, keeps the earlier rule, under
+            # which the removal goes ahead, unless what this machine installed for the item includes code.
+            unreadable = found is None and bool(commit) and (gitops.rev(self.checkout, commit) is None or self._module_at(source, commit) is False)
+            code_here = found is None and not unreadable and self._installed_code(item_key)
+            code = unreadable or code_here or (found is not None and item_is_code(found[2], found[0], found[1]))
             reason = self._removal_reason(code)
             if reason is None and not pinned:
                 self._clear_incoming_approval(item_key)  # A removal held under an earlier policy is applied now.
                 continue
+            if old is None and not (unreadable or code_here):
+                continue  # No version to keep it at, as before, so the removal goes ahead.
             module = next((m for m in result if m.name == module_name), None)
             if not pinned:
                 if old is None:
-                    reason += (f" The version installed here cannot be read, so module {module_name} stays as installed; after a decline it"
+                    why = "cannot be read" if unreadable else "is not in the config repo's history as recorded here"
+                    reason += (f" The version installed here {why}, so module {module_name} stays as installed; after a decline it"
                                f" stays that way until you run agent-kit-sync override {item_key} remove.")
                 self._hold_incoming_raw(item_key, "removal", f"{item_key} was removed from the config repo.", head, reason)
             if old is None:
@@ -1762,6 +1769,22 @@ class Engine:
                 result.append(module)
             module.items.append(old[0])
             trees[item_key] = old[1]
+
+    def _installed_code(self, item_key: str) -> bool:
+        """True when what this machine installed for an item includes code: a hook registration, a code
+        setting, or a copy that is code."""
+        from .plan import agent_is_code, is_code_setting
+
+        def copy_is_code(entry: dict) -> bool:
+            data = read_or_none(Path(entry["path"]))
+            if entry["kind"] == "agent":
+                return agent_is_code(data or b"")
+            return is_code_path(entry["source_rel"], entry["kind"], data, bool(entry.get("executable")))
+        if any(f"{hook['module']}/{hook['name']}" == item_key for hook in self.index.hooks):
+            return True
+        if any(entry.get("item_key") == item_key and is_code_setting(entry["app"], entry["key"]) for entry in self.index.settings.values()):
+            return True
+        return any(entry["item_key"] == item_key and copy_is_code(entry) for entry in self.index.copies.values())
 
     # ------------------------------------------------------------ where a module installs
 
@@ -2102,7 +2125,7 @@ class Engine:
         own_edits: Set[str] = set()  # Items of modules kept as installed whose copies now record this run's own edit.
         for name in set(self.held_back) | self.frozen_fields:
             if name not in plan.failed:
-                own_edits |= self._record_own_edits(plan, name)
+                own_edits |= self._record_own_edits(self._installed_plan(plan, name, effective, tree_for), name)
                 # Keep everything this machine installed for the module, exactly as a module that cannot be planned keeps it.
                 plan.drop_module(name)
         self.failed_modules = set(plan.failed)
@@ -2292,6 +2315,18 @@ class Engine:
     def _copy_line_breaks_only(self, copy_key: str, entry: dict, current: bytes) -> bool:
         """The same, for a copy this run did not carry back, so it can be replaced or removed."""
         return copy_key not in self.carried and self._line_breaks_only(copy_key, entry, current)
+
+    def _installed_plan(self, plan: Plan, name: str, effective: List[Module], tree_for) -> Plan:
+        """The plan for a module kept as installed, with the fields this machine accepted for it.
+
+        The run's plan uses the config repo's fields, which may place the module elsewhere or nowhere
+        here while a change to them is held; what is on disk was installed with the accepted ones.
+        """
+        record = self.index.modules.get(name) or {}
+        module = next((m for m in effective if m.name == name), None)
+        if module is None or name not in self.frozen_fields or "apps" not in record:
+            return plan
+        return Planner(self.layout, self.machine, effective, tree_for).plan_one(with_fields(module, record))
 
     def _record_own_edits(self, plan: Plan, name: str) -> Set[str]:
         """Record this run's own carried-back edits in a module kept as installed; returns their items.

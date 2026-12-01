@@ -684,3 +684,82 @@ class ReviewFixTests(FieldsCase):
         status = self.cli(a, "status")[1]
         self.assertIn("the config repo has changed it since", status)
         self.assertNotIn("stays exactly as installed", status)
+
+
+class SecondReviewFixTests(FieldsCase):
+    def record_commit(self, machine, item_key, commit):
+        path = machine.layout.state / "index.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["items"][item_key]["commit"] = commit
+        path.write_text(json.dumps(data), encoding="utf-8")
+
+    def test_g1_a_local_edit_while_a_narrowing_is_held_reaches_every_app_after_the_revert(self):
+        self.start('apps = ["claude", "codex"]\n', NOTES, HOOK)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.change('apps = ["claude", "codex"]\nrequires = { os = ["no-such-os"] }\n', NOTES, HOOK)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work")])
+        a.write(a.path(".claude", "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Notes\n---\nLocal notes.\n")
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual(report.errors, [])
+            self.assertEqual(self.held(engine), [("incoming", "work")])
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")  # The edit this machine pushed.
+        self.change('apps = ["claude", "codex"]\n', NOTES, HOOK, message="revert")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertIn("Local notes.", a.read(".agents", "skills", "notes", "SKILL.md"))
+        self.assertIn("Local notes.", a.read(".claude", "skills", "notes", "SKILL.md"))
+
+    def removal_from(self, item, recorded):
+        """Install `item` beside a section, record `recorded` as its installed commit, then remove it by a hand pull."""
+        self.start("", PLAIN)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        without_item = git(self.seed, "rev-parse", "HEAD").strip()
+        self.change("", PLAIN, item, message="add the item")
+        engine, _report = a.sync()
+        key = "work/" + ("guard" if item == HOOK else "notes")
+        self.record_commit(a, key, without_item if recorded == "without the item" else recorded)
+        self.change("", PLAIN, message="remove the item")
+        git(a.layout.config, "pull", "-q", "--ff-only", "origin", "main")
+        return a, key
+
+    def test_g3_a_text_item_whose_recorded_version_lacks_it_is_removed_as_before(self):
+        a, key = self.removal_from(NOTES, "without the item")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.held(engine), [])
+        self.assertFalse(a.path(".claude", "skills", "notes").exists())
+
+    def test_g3_a_text_item_with_no_recorded_version_is_removed_as_before(self):
+        a, key = self.removal_from(NOTES, None)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertFalse(a.path(".claude", "skills", "notes").exists())
+
+    def hook_removal_is_held(self, recorded):
+        a, key = self.removal_from(HOOK, recorded)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("removal", "work/guard")])
+        self.assertEqual(self.hooks(engine), ["guard"])
+
+    def test_g3_a_hook_whose_recorded_version_lacks_it_is_held_and_stays(self):
+        self.hook_removal_is_held("without the item")
+
+    def test_g3_a_hook_with_no_recorded_version_is_held_and_stays(self):
+        self.hook_removal_is_held(None)
+
+    def test_g3_a_recorded_version_whose_module_does_not_load_counts_as_code(self):
+        self.start("", PLAIN, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.seed_files({"modules/work/module.toml": "[[skills]\n"}, "break module.toml")
+        broken = git(self.seed, "rev-parse", "HEAD").strip()
+        self.change("", PLAIN, message="remove notes")
+        git(a.layout.config, "pull", "-q", "--ff-only", "origin", "main")
+        self.record_commit(a, "work/notes", broken)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("removal", "work/notes")])
+        self.assertTrue(a.path(".claude", "skills", "notes", "SKILL.md").is_file())
