@@ -143,9 +143,37 @@ def source_digest(data: Optional[bytes]) -> Optional[str]:
 class PinNotMoved(Exception):
     """The own version was recorded, but the machine file could not be rewritten to pin it."""
 
-    def __init__(self, key: str, error: Exception):
-        super().__init__(f"{type(error).__name__}: {error}")
+    def __init__(self, key: str, reason: str):
+        super().__init__(reason)
         self.key = key
+
+
+def pin_in_effect(machine: Machine, item_key: str) -> Optional[str]:
+    """The key of the pin that sets which version of an item installs here: the item's, else its module's."""
+    for key in (item_key, item_key.split("/", 1)[0]):
+        pin = machine.overrides.get(key)
+        if pin:
+            return key if pin.get("kind") == "pin" and pin.get("commit") else None
+    return None
+
+
+def _installed_commit(machine: Machine, index: Index, item_key: str) -> Optional[str]:
+    """The commit of an item this machine installs: its pin, else the commit recorded when it installed."""
+    key = pin_in_effect(machine, item_key)
+    return machine.overrides[key]["commit"] if key else (index.items.get(item_key) or {}).get("commit")
+
+
+def own_failure_text(item_key: str, pin_key: str, recorded: bool) -> str:
+    """What happens to a pinned item's copies when its own version, or the pin to it, could not be
+    recorded, and how to get the edit back."""
+    text = (f"This machine keeps installing the version pinned for {pin_key}, so its copies of {item_key} go back to that "
+            f"version without the edit. To get the edit back, run agent-kit-sync override {pin_key} remove")
+    if recorded:
+        # The version with the edit exists, so the config repo's version is judged against it.
+        return (text + ", after fixing the machine file if it cannot be read. This machine then installs the config repo's "
+                "version or asks about the other changes in it, and declining them keeps the edit.")
+    return (text + f" and apply the change to {item_key} if this machine asks about it. That change holds the edit together "
+            "with any change the pin kept out, and declining it leaves the edit out again.")
 
 
 def installed_base(checkout: Path, machine: Machine, index: Index, module: Module, item_key: str) -> Optional[str]:
@@ -153,11 +181,7 @@ def installed_base(checkout: Path, machine: Machine, index: Index, module: Modul
     installed. None for a local module, an item with no recorded commit, or one that cannot be read."""
     if module.local:
         return None
-    pin = machine.overrides.get(item_key) or machine.overrides.get(item_key.split("/", 1)[0])
-    if pin and pin.get("kind") == "pin" and pin.get("commit"):
-        base = pin["commit"]
-    else:
-        base = (index.items.get(item_key) or {}).get("commit")
+    base = _installed_commit(machine, index, item_key)
     if not base or not (checkout / ".git").exists() or gitops.rev(checkout, base) is None:
         return None
     return base
@@ -202,11 +226,7 @@ def record_own_version(layout: Layout, machine: Machine, index: Index, module: M
     for key in (item_key, item_key.split("/", 1)[0]):
         pin = machine.overrides.get(key)
         if pin and pin.get("kind") == "pin" and pin.get("commit") == base:
-            try:
-                moved = _move_pin(layout, key, base, commit)
-            except (OSError, UnicodeDecodeError, toml.TOMLDecodeError) as error:
-                raise PinNotMoved(key, error) from None
-            if moved:
+            if _move_pin(layout, key, base, commit):
                 pin["commit"] = commit
             break
     return commit
@@ -216,20 +236,24 @@ def _move_pin(layout: Layout, key: str, base: str, commit: str) -> bool:
     """Point the pin for `key` in the machine file from `base` to `commit`; False when the file no longer
     pins `key` at `base`. The file is read again just before the write, and the write is refused if the
     file changed since that read, so an edit made to it meanwhile is never overwritten. The rest of the
-    file is written back as it was read, as every writer of the machine file does, without its comments."""
-    for _attempt in range(3):
-        raw = layout.machine_file.read_bytes()
-        data = toml.loads(raw.decode("utf-8"))
-        written = data.get("overrides", {}).get(key)
-        if not (isinstance(written, dict) and written.get("kind") == "pin" and written.get("commit") == base):
-            return False
-        written["commit"] = commit
-        try:
-            atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"), expect=sha256(raw))
-            return True
-        except ChangedUnderneath:
-            continue
-    return False
+    file is written back as it was read, as every writer of the machine file does, without its comments.
+    Raises PinNotMoved when the file cannot be read or written, or changes during every attempt."""
+    try:
+        for _attempt in range(3):
+            raw = layout.machine_file.read_bytes()
+            data = toml.loads(raw.decode("utf-8"))
+            written = data.get("overrides", {}).get(key)
+            if not (isinstance(written, dict) and written.get("kind") == "pin" and written.get("commit") == base):
+                return False
+            written["commit"] = commit
+            try:
+                atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"), expect=sha256(raw))
+                return True
+            except ChangedUnderneath:
+                continue
+    except (OSError, UnicodeDecodeError, toml.TOMLDecodeError) as error:
+        raise PinNotMoved(key, f"{type(error).__name__}: {error}") from None
+    raise PinNotMoved(key, "the machine file changed during each of 3 attempts to rewrite it")
 
 
 def module_fields(module: Module) -> dict:
@@ -319,8 +343,21 @@ class Engine:
 
     # ------------------------------------------------------------ the run
 
+    def _close_stale_own_alerts(self) -> None:
+        """Close each own-version alert once this machine no longer installs the version it was raised about:
+        its pin was removed or moved, or the config repo's version installed."""
+        for alert in self.alerts.open():
+            if not alert["key"].startswith("own-version:"):
+                continue
+            item_key = alert["key"].split(":", 1)[1]
+            info = self.index.items.get(item_key) or {}
+            if "own_alert" in info and _installed_commit(self.machine, self.index, item_key) != info["own_alert"]:
+                self.alerts.close(alert["key"])
+                info.pop("own_alert")
+
     def run(self, network: bool = True) -> Report:
         self._fetched_for_recovery = False
+        self._close_stale_own_alerts()
         self._earlier_own_alerts = {alert["key"] for alert in self.alerts.open() if alert["key"].startswith("own-version:")}
         self.recover()
         # Version 0.1.0 raised an alert for instruction files over 32 KiB, citing a Codex limit that
@@ -806,22 +843,27 @@ class Engine:
         if base is not None:
             # The source files are written, so a failure here must not stop the carry-back; it is reported.
             alert = f"own-version:{item.key}"
+            pin_key = pin_in_effect(self.machine, item.key)
             try:
                 if record_own_version(self.layout, self.machine, self.index, module, item.key, base, new_files,
                                       {rel: self._executable_for(changes, rel) for rel in new_files}):
                     self._carried_from.setdefault(item.key, base)
                     self._own_built.add(item.key)
                 self.alerts.close(alert)
+                self.index.items.setdefault(item.key, {}).pop("own_alert", None)
             except gitops.GitError as error:
+                after = (own_failure_text(item.key, pin_key, recorded=False) if pin_key else
+                         "Until the config repo's version of the item installs here, a change from another machine to it is judged together "
+                         "with this edit, so this machine may ask about the edit as if it came from another machine.")
                 self.alerts.raise_(alert, f"agent-kit-sync could not record the version of {item.key} that this machine installs with its own edit: {error}. "
-                                   "The edit is committed and pushed as usual. Until the config repo's version of the item installs here, a change from "
-                                   "another machine to it is judged together with this edit, so this machine may ask about the edit as if it came from "
-                                   "another machine.", "agent-kit-sync status")
+                                   "The edit is committed and pushed as usual. " + after, "agent-kit-sync status")
+                # Open while this machine installs `base`, the version without the edit.
+                self.index.items.setdefault(item.key, {})["own_alert"] = base
             except PinNotMoved as error:
                 self.alerts.raise_(alert, f"agent-kit-sync could not move the pin of {error.key} in the machine file to the version with this machine's "
-                                   f"edit to {item.key}: {error}. The edit is committed and pushed as usual, but this machine keeps installing the pinned "
-                                   f"version, so its copies of {item.key} go back to that version. Fix the machine file, then run agent-kit-sync override "
-                                   f"{error.key} remove to install the config repo's version.", "agent-kit-sync status")
+                                   f"edit to {item.key}: {error}. The edit is committed and pushed as usual. "
+                                   + own_failure_text(item.key, error.key, recorded=True), "agent-kit-sync status")
+                self.index.items.setdefault(item.key, {})["own_alert"] = base
         for change, kept in conflicts:
             self.held.add(f"edit-conflict:{change.copy_key}", "edit-conflict", f"Two copies of {item.key} on this machine were edited differently before a sync. The {self._app_label(kept.app)} edit was kept; this one, from {self._app_label(change.app)}, is saved here.", ["discard", "use-this"], {"edited": change.new or b""}, item_key=item.key)
         self.report.edits.append(item.key)
@@ -2410,6 +2452,7 @@ class Engine:
                 if f"own-version:{item.key}" in self._earlier_own_alerts:
                     # The config repo's version is installed, so a warning from an earlier run no longer applies.
                     self.alerts.close(f"own-version:{item.key}")
+                    info.pop("own_alert", None)
                 info["local"] = module.local
                 info.pop("approved", None)
                 if item.key in getattr(self, "untested", ()) or (item.kind == "hook" and module.name in plan.skipped):

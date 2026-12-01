@@ -13,7 +13,7 @@ description: Handle an agent-kit-sync alert or held change by explaining it to t
 | Kind | What happened | Usually recommend |
 |---|---|---|
 | `edit` | A local edit failed the checks or could not be carried back exactly | Fix the problem in the installed copy, then `retry`; `discard` when the edit was a mistake |
-| `outgoing` | A local edit or deletion waits for approval before leaving this machine | `approve` after showing the user the change; approving a deletion deletes the item from the config repo, and `discard` writes the installed copy back |
+| `outgoing` | A local edit or deletion waits for approval before leaving this machine | `approve` after showing the user the change; approving a deletion deletes the item from the config repo, and `discard` writes the installed copy back. `approve` is refused when the config repo changed the files since the edit was held or an earlier version held it: have the user save the edit somewhere else, then `discard`, sync, and make the edit again |
 | `incoming` | A change from the config repo waits for approval | `apply` for a change the user recognizes; `decline` otherwise, which keeps the earlier version here |
 | `incoming` named after a module, with no item | The config repo changed the module's `apps` or `requires`, so it would install or remove things on this machine; the whole module stays as installed, and its other changes wait too | `apply` when the user wants the module where the summary says; `decline` keeps it where it was installed while its other changes resume, and `agent-kit-sync override MODULE remove` asks again |
 | `new-item` | A new item from the config repo waits for approval | `apply` after showing what it is; `decline` disables it here |

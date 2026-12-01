@@ -97,7 +97,7 @@ def _edit(layout, machine, index, entry, choice):
         _delete_from_config(layout, index, item_key)
         return f"Approved deleting {item_key}; it is deleted from the config repo, and the next sync commits and pushes the deletion."
     if choice in ("approve",):
-        from .engine import PinNotMoved, installed_base, moved_sources, record_own_version, source_digest
+        from .engine import PinNotMoved, installed_base, moved_sources, own_failure_text, pin_in_effect, record_own_version, source_digest
         from .model import Module
         files = {rel: Held(layout).blob(entry, number) for number, rel in entry.get("sources", {}).items()}
         owner = Module(module, root, root != layout.config / "modules" / module)
@@ -110,11 +110,18 @@ def _edit(layout, machine, index, entry, choice):
                 f"An earlier version of agent-kit-sync held this edit to {item_key} without recording what it was based on, so approving it "
                 "could undo a change another machine made since. The edit stays held, and the copy you edited keeps it. Save your edit "
                 f"somewhere else, run agent-kit-sync held resolve {entry['id']} discard, and make the edit again after the next sync.")
+        missing = sorted(rel for rel, blob in files.items() if blob is None and rel not in entry.get("deleted", []))
+        if missing:
+            # A held file that is gone from this machine's state is not a deletion the edit made.
+            raise Refused(
+                f"The saved copy of {', '.join(missing)} from this held edit to {item_key} is missing, so approving it would delete "
+                "that file from the config repo. The edit stays held, and the copy you edited keeps it. Save your edit somewhere else, "
+                f"run agent-kit-sync held resolve {entry['id']} discard, and make the edit again after the next sync.")
         moved = sorted(rel for rel, blob in files.items() if blob != before[rel] and source_digest(before[rel]) != (recorded or {}).get(rel))
         if moved:
             raise Refused(
                 f"The config repo changed {', '.join(moved)} of {item_key} since this edit was held, and approving it would write the held "
-                "files over that change and undo it on every machine. The edit stays held, and the copy you edited keeps it. To keep both, "
+                "files over that change. The edit stays held, and the copy you edited keeps it. To keep both, "
                 f"save your edit somewhere else, then run agent-kit-sync held resolve {entry['id']} discard: the next sync replaces the edited copies "
                 "with the version this machine installs, and you can make your edit again on that version.")
         if base is not None and moved_sources(layout.config, owner, base, files, before):
@@ -129,15 +136,19 @@ def _edit(layout, machine, index, entry, choice):
                 atomic_write(target, blob)
         warning = ""
         if base is not None:
+            pin_key = pin_in_effect(machine, item_key)
             try:
                 # The approved edit is this machine's own work, so it is the version installed here from now on.
                 record_own_version(layout, machine, index, owner, item_key, base, files, {})
             except gitops.GitError as error:
-                warning = (f" agent-kit-sync could not record the version of {item_key} with this edit ({error}), so until the config repo's version "
-                           "installs here, a change from another machine to it is judged together with the edit.")
+                if pin_key:
+                    warning = f" agent-kit-sync could not record the version of {item_key} with this edit ({error}). " + own_failure_text(item_key, pin_key, recorded=False)
+                else:
+                    warning = (f" agent-kit-sync could not record the version of {item_key} with this edit ({error}), so until the config repo's version "
+                               "installs here, a change from another machine to it is judged together with the edit.")
             except PinNotMoved as error:
-                warning = (f" agent-kit-sync could not move the pin of {error.key} in the machine file ({error}), so this machine keeps "
-                           f"installing the pinned version until you fix the file and run agent-kit-sync override {error.key} remove.")
+                warning = (f" agent-kit-sync could not move the pin of {error.key} in the machine file ({error}). "
+                           + own_failure_text(item_key, error.key, recorded=True))
         # The next sync writes the approved source to this machine's copies, and does not read the
         # edited copies as a new edit.
         index.items.setdefault(item_key, {})["force"] = True

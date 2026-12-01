@@ -537,6 +537,7 @@ class UnreadableVersionTests(OwnEditCase):
 
 SKILL = "---\nname: notes\ndescription: Notes\n---\nTake notes.\n\nSecond paragraph.\n"
 CODE_EDIT = "---\nname: notes\ndescription: Notes\nallowed-tools: Bash\n---\nTake notes.\n\nSecond paragraph.\n"
+TOOL_EDIT = "---\nname: tooling\ndescription: Tool\nallowed-tools: Bash\n---\nRun the tool.\n"
 ASK_OUT = dict(CODE_ASKS, outgoing="ask-code")
 
 
@@ -569,7 +570,8 @@ class ApproveTests(OwnEditCase):
         engine, _report = a.sync()
         code, out = self.approve(a, engine)
         self.assertEqual(code, 1)
-        self.assertIn("undo it on every machine", out)
+        self.assertIn("since this edit was held", out)
+        self.assertNotIn("every machine", out)  # The newer change may be one not yet pushed from this checkout.
         for _sync in range(2):
             engine, _report = a.sync()
             self.assertEqual(self.held(engine), [("outgoing", "work/notes")])
@@ -618,6 +620,48 @@ class ApproveTests(OwnEditCase):
         self.assertEqual(self.held(engine), [])
         self.assertIn("allowed-tools", self.remote_skill())
 
+    def test_approving_an_edit_of_several_files_writes_each_one(self):
+        self.start(APPS, TOOLING)
+        a = self.machine("a", policy=ASK_OUT)
+        a.sync()
+        a.write(a.path(".claude", "skills", "tooling", "SKILL.md"), TOOL_EDIT)
+        a.path(".claude", "skills", "tooling", "run.py").unlink()
+        a.write(a.path(".claude", "skills", "tooling", "usage.md"), "Use it daily.\n")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("outgoing", "work/tooling")])
+        entry = next(e for e in engine.held.all() if e["kind"] == "outgoing")
+        self.assertEqual(sorted(entry["sources"].values()), [f"skills/tooling/{name}" for name in ("SKILL.md", "run.py", "usage.md")])
+        self.assertEqual(entry["deleted"], ["skills/tooling/run.py"])
+        code, _out = self.approve(a, engine)
+        self.assertEqual(code, 0)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.held(engine), [])
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        remote = self.seed / "modules/work/skills/tooling"
+        self.assertIn("allowed-tools", (remote / "SKILL.md").read_text(encoding="utf-8"))
+        self.assertFalse((remote / "run.py").exists())
+        self.assertEqual((remote / "usage.md").read_text(encoding="utf-8"), "Use it daily.\n")
+        for folder in FOLDERS:
+            self.assertIn("allowed-tools", a.read(folder, "skills", "tooling", "SKILL.md"))
+            self.assertFalse(a.path(folder, "skills", "tooling", "run.py").exists())
+            self.assertEqual(a.read(folder, "skills", "tooling", "usage.md"), "Use it daily.\n")
+
+    def test_a_held_file_whose_saved_copy_is_missing_is_not_approved(self):
+        a, engine = self.held_outgoing()
+        entry = next(e for e in engine.held.all() if e["kind"] == "outgoing")
+        for saved in entry["files"].values():
+            Path(saved).unlink()
+        source = a.layout.config / "modules/work/skills/notes/SKILL.md"
+        code, out = self.approve(a, engine)
+        self.assertEqual(code, 1)
+        self.assertIn("missing", out)
+        self.assertIn("discard", out)
+        self.assertTrue(source.exists())
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("outgoing", "work/notes")])
+        self.assertIn("Take notes.", self.remote_skill())
+
     def test_a_source_that_differs_only_in_line_breaks_still_approves(self):
         a, engine = self.held_outgoing()
         source = a.layout.config / "modules/work/skills/notes/SKILL.md"
@@ -647,3 +691,150 @@ class OwnVersionFailureTests(OwnEditCase):
         git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
         self.assertIn("Local notes.", (self.seed / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8"))
         self.assert_edit_installed(a)
+
+
+class PinnedOwnVersionFailureTests(OwnEditCase):
+    """An own edit to a pinned item, when the version with the edit or the pin to it cannot be recorded."""
+
+    def declined_then_failed(self, target, effect):
+        a, engine = self.held_code("a")
+        self.answer(a, engine, "work/notes", "decline")
+        self.edit_notes(a)
+        with mock.patch(target, side_effect=effect):
+            engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.held(engine), [])
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        self.assertIn("Local notes.", (self.seed / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8"))
+        self.assert_edit_left_out(a)
+        return a, engine
+
+    def assert_edit_left_out(self, machine):
+        for folder in FOLDERS:
+            self.assertNotIn("Local notes.", machine.read(folder, "skills", "notes", "SKILL.md"))
+
+    def own_alert(self, engine):
+        return next((alert for alert in engine.alerts.open() if alert["key"] == "own-version:work/notes"), None)
+
+    def test_a_pin_that_cannot_be_moved_is_reported_and_removing_it_keeps_the_edit(self):
+        from agent_kit_sync.engine import PinNotMoved
+        a, engine = self.declined_then_failed("agent_kit_sync.engine._move_pin", PinNotMoved("work/notes", "simulated failure"))
+        alert = self.own_alert(engine)
+        self.assertIn("simulated failure", alert["message"])
+        self.assertIn("without the edit", alert["message"])
+        self.assertIn("declining them keeps the edit", alert["message"])
+        engine, _report = a.sync()
+        self.assertIsNotNone(self.own_alert(engine))  # The stale pin is still there.
+        self.cli(a, "override", "work/notes", "remove")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        self.assertIsNone(self.own_alert(engine))
+        self.assert_edit_installed(a)
+        self.answer(a, engine, "work/notes", "decline")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            self.assertFalse(self.script_here(a))
+            self.assert_edit_installed(a)
+            self.assertIsNone(self.own_alert(engine))
+
+    def test_a_failure_to_record_a_pinned_items_version_is_reported_until_the_edit_installs(self):
+        from agent_kit_sync import gitops
+        a, engine = self.declined_then_failed("agent_kit_sync.gitops.commit_with_files", gitops.GitError(["commit-tree"], 1, "simulated failure"))
+        alert = self.own_alert(engine)
+        self.assertIn("simulated failure", alert["message"])
+        self.assertIn("without the edit", alert["message"])
+        self.assertIn("declining it leaves the edit out again", alert["message"])
+        self.cli(a, "override", "work/notes", "remove")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        self.assertIsNotNone(self.own_alert(engine))  # The change asked about holds the edit.
+        self.answer(a, engine, "work/notes", "decline")
+        engine, _report = a.sync()
+        self.assert_edit_left_out(a)
+        self.assertIsNotNone(self.own_alert(engine))
+        self.cli(a, "override", "work/notes", "remove")
+        engine, _report = a.sync()
+        self.answer(a, engine, "work/notes", "apply")
+        for _sync in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [])
+            self.assert_edit_installed(a)
+            self.assertTrue(self.script_here(a))
+            self.assertIsNone(self.own_alert(engine))
+
+    def test_moving_a_pin_gives_up_when_the_machine_file_keeps_changing(self):
+        from agent_kit_sync import engine as engine_module
+        from agent_kit_sync.fsutil import ChangedUnderneath
+        a, engine = self.held_code("a")
+        self.answer(a, engine, "work/notes", "decline")
+        before = a.layout.machine_file.read_bytes()
+        pinned = a.machine_data()["overrides"]["work/notes"]["commit"]
+        with mock.patch.object(engine_module, "atomic_write", side_effect=ChangedUnderneath()) as write:
+            with self.assertRaises(engine_module.PinNotMoved) as raised:
+                engine_module._move_pin(a.layout, "work/notes", pinned, "f" * 40)
+        self.assertEqual(write.call_count, 3)
+        self.assertEqual(raised.exception.key, "work/notes")
+        self.assertEqual(a.layout.machine_file.read_bytes(), before)
+
+
+class PinnedApproveFailureTests(OwnEditCase):
+    """Approving an own edit to a pinned item, when the version with the edit or the pin to it cannot be recorded."""
+
+    approve = ApproveTests.approve
+    remote_skill = ApproveTests.remote_skill
+
+    def pinned_outgoing(self):
+        self.start(APPS, NOTES, extra={"modules/work/skills/notes/SKILL.md": SKILL})
+        a = self.machine("a", policy=ASK_OUT)
+        a.sync()
+        self.other(SCRIPT)
+        engine, _report = a.sync()
+        self.answer(a, engine, "work/notes", "decline")
+        self.edit_notes(a, CODE_EDIT)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("outgoing", "work/notes")])
+        return a, engine
+
+    def approve_failing(self, target, effect):
+        a, engine = self.pinned_outgoing()
+        with mock.patch(target, side_effect=effect):
+            code, out = self.approve(a, engine)
+        self.assertEqual(code, 0)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.held(engine), [])
+        self.assertIn("allowed-tools", self.remote_skill())
+        for folder in FOLDERS:
+            self.assertNotIn("allowed-tools", a.read(folder, "skills", "notes", "SKILL.md"))
+        return a, out
+
+    def test_approving_when_the_pin_cannot_be_moved_warns_and_removing_it_keeps_the_edit(self):
+        from agent_kit_sync.engine import PinNotMoved
+        a, out = self.approve_failing("agent_kit_sync.engine._move_pin", PinNotMoved("work/notes", "simulated failure"))
+        self.assertIn("simulated failure", out)
+        self.assertIn("without the edit", out)
+        self.assertIn("declining them keeps the edit", out)
+        self.cli(a, "override", "work/notes", "remove")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/notes")])
+        self.answer(a, engine, "work/notes", "decline")
+        engine, _report = a.sync()
+        self.assertFalse(self.script_here(a))
+        for folder in FOLDERS:
+            self.assertIn("allowed-tools", a.read(folder, "skills", "notes", "SKILL.md"))
+
+    def test_approving_when_the_version_cannot_be_recorded_warns_how_to_get_the_edit_back(self):
+        from agent_kit_sync import gitops
+        a, out = self.approve_failing("agent_kit_sync.gitops.commit_with_files", gitops.GitError(["commit-tree"], 1, "simulated failure"))
+        self.assertIn("simulated failure", out)
+        self.assertIn("without the edit", out)
+        self.assertIn("declining it leaves the edit out again", out)
+        self.cli(a, "override", "work/notes", "remove")
+        engine, _report = a.sync()
+        self.answer(a, engine, "work/notes", "apply")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertTrue(self.script_here(a))
+        for folder in FOLDERS:
+            self.assertIn("allowed-tools", a.read(folder, "skills", "notes", "SKILL.md"))
