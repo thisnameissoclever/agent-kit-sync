@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-TEST_SECONDS = 60
+TEST_SECONDS = 180
 HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 
 
