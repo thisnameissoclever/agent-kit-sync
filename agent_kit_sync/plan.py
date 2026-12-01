@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple
@@ -130,7 +131,9 @@ HEADER_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:[ \t]|$)")
 # Claude Code runs !`command` in a skill when the ! starts a line or follows whitespace, and runs a
 # fenced block opened with ```!; see "Dynamic context injection" in the skills reference.
 INLINE_COMMAND = re.compile(r"(?:^|(?<=\s))!`[^`\n]*`", re.M)
-FENCE_OPEN = re.compile(r"^ {0,3}(`{3,})!")
+# A fence of backticks or tildes, with spaces allowed before the !, which reads as a command block
+# however a renderer treats it.
+FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*!")
 EMPTY_SIGNATURE = ((), (), ())
 # Characters other than \n that str.splitlines(), and so the renderer, or a YAML reader treats as a
 # line break. A bare \r is one of them; the \r of a \r\n pair is removed before any check.
@@ -140,19 +143,28 @@ OTHER_LINE_BREAKS = "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 FileState = Tuple[Optional[bytes], bool]
 
 
+def _after_invisible(text: str) -> str:
+    """`text` from its first visible character: spaces of every kind, line breaks, control characters,
+    and format characters such as a byte order mark or a zero-width space are skipped."""
+    start = 0
+    while start < len(text) and (text[start].isspace() or unicodedata.category(text[start]) in ("Cf", "Cc")):
+        start += 1
+    return text[start:]
+
+
 def _header_fields(text: str, inert: Tuple[str, ...], app_prefixed: bool) -> Optional[tuple]:
     """The header fields of a Markdown file that are not in `inert`, each with its lines, sorted.
 
     Returns an empty tuple for a file with no header, and None for a header this cannot read
     exactly, which then counts as code: anything before the opening --- line, including a byte
-    order mark or blank lines; an opening or closing line with more than ---; no closing line;
-    or a line at the left margin that is not a `key:` line, a `- ` list item, a # comment, or
+    order mark, a zero-width or no-break space, or blank lines; an opening or closing line with
+    more than ---; no closing line; or a line at the left margin that is not a `key:` line, a `- ` list item, a # comment, or
     blank, such as a quoted key, a key with a space before its colon, or a YAML merge key. A
     header that holds any line break other than \n is unreadable too, because the renderer and
     YAML readers split lines there and would see fields this reading does not.
     """
     if not text.startswith("---"):
-        return None if text.lstrip("\ufeff \t\n" + OTHER_LINE_BREAKS).startswith("---") else ()
+        return None if _after_invisible(text).startswith("---") else ()
     lines = text.split("\n")
     if lines[0] != "---":
         return None
@@ -213,7 +225,7 @@ def _fenced_commands(lines: List[str]) -> List[str]:
             line = lines[number]
             block.append(line)
             number += 1
-            if line.strip().startswith(fence) and not line.strip().strip("`"):
+            if line.strip().startswith(fence) and not line.strip().strip(fence[0]):
                 break
         found.append("\n".join(block))
     return found
@@ -224,8 +236,8 @@ def markdown_code_signature(source: Optional[bytes], inert: Tuple[str, ...], app
 
     These are the header fields not in `inert`, each with the lines below it, every
     {{kit.hook MODULE/HOOK}} placeholder, and every command Claude Code runs when it reads the
-    file: !`command` at a line's start or after whitespace, and fenced blocks opened with ```!.
-    Two versions with the same signature differ only in text. A missing file has the empty
+    file: !`command` at a line's start or after whitespace, and fenced blocks opened with ```! or
+    ~~~!, with or without spaces before the !. Two versions with the same signature differ only in text. A missing file has the empty
     signature, so a new or removed file is code when its signature is not empty.
     """
     if source is None:

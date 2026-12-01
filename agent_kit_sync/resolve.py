@@ -150,9 +150,11 @@ def _incoming(layout, machine, index, entry, choice):
         if choice == "apply":
             index.approvals["fields:" + item_key] = entry["digest"]
             return f"Approved the change to where module {item_key} installs."
-        index.modules.setdefault(item_key, {})["declined"] = entry["digest"]
-        return (f"Declined the change to where module {item_key} installs; this machine keeps installing it as before. "
-                f"Run agent-kit-sync override {item_key} remove to be asked again.")
+        record = index.modules.setdefault(item_key, {})
+        record["declined"] = entry["digest"]
+        kept = ("this machine keeps installing it as before" if "apps" in record else
+                "this machine has no earlier apps and requirements to install it with, so the module stays exactly as installed and its other changes wait")
+        return f"Declined the change to where module {item_key} installs; {kept}. Run agent-kit-sync override {item_key} remove to be asked again."
     if choice == "apply":
         from .engine import Engine, item_fingerprint
         engine = Engine(layout)

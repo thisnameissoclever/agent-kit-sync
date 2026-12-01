@@ -229,9 +229,17 @@ def cmd_status(args, layout: Layout) -> int:
     say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine.index.blocks)}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
     for name, reason in sorted(skipped.items()):
         say(f"Skipped module {name}: {reason}")
+    from .engine import fields_digest, module_fields
+    current = {} if config_error else {module.name: fields_digest(module_fields(module)) for module in modules if not module.local}
     for name, record in sorted(engine.index.modules.items()):
-        if record.get("declined"):
+        if not record.get("declined"):
+            continue
+        if not config_error and current.get(name) != record["declined"]:
+            say(f"Module {name}: this machine declined an earlier change to where it installs; the config repo has changed it since, and the next sync judges the new change.")
+        elif "apps" in record:
             say(f"Module {name}: this machine declined the config repo's change to where it installs and keeps the earlier apps and requirements. Run agent-kit-sync override {name} remove to be asked again.")
+        else:
+            say(f"Module {name}: this machine declined the config repo's change to where it installs and has no earlier apps and requirements to install it with, so the module stays exactly as installed and its other changes wait. Run agent-kit-sync override {name} remove to be asked again.")
     from .plan import INSTRUCTION_FILES
     for app, file_name in INSTRUCTION_FILES.items():
         if app in engine.machine.apps:

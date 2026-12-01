@@ -767,3 +767,26 @@ class ChangeIsCodeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class ReviewFenceAndHeaderTests(unittest.TestCase):
+    def test_r7_tilde_fences_and_a_space_before_the_bang_are_command_blocks(self):
+        from agent_kit_sync.plan import EMPTY_SIGNATURE, skill_code_signature
+        for opening in ("~~~!", "``` !", "~~~ !"):
+            with self.subTest(opening):
+                closing = opening.split()[0].rstrip("!")
+                body = "---\nname: x\ndescription: x\n---\n" + opening + "\ngit status\n" + closing + "\n"
+                self.assertNotEqual(skill_code_signature(body.encode("utf-8"))[2], (), opening)
+
+    def test_r7_invisible_characters_before_a_header_make_it_unreadable(self):
+        from agent_kit_sync.plan import skill_code_signature
+        for name, char in (("no-break space", chr(0xA0)), ("zero-width space", chr(0x200B)), ("word joiner", chr(0x2060))):
+            with self.subTest(name):
+                body = char + "---\nname: x\nallowed-tools: Bash\n---\nBody.\n"
+                self.assertIsNone(skill_code_signature(body.encode("utf-8")))
+
+    def test_r7_an_inline_bang_elsewhere_is_still_text(self):
+        from agent_kit_sync.plan import skill_code_signature
+        body = "---\nname: x\ndescription: x\n---\nUse the ! operator and x!`y` freely.\n"
+        self.assertEqual(skill_code_signature(body.encode("utf-8"))[2], ())

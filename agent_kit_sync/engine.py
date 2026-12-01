@@ -162,7 +162,7 @@ class Engine:
         self.throttle_fetch = False             # set for runs started after a file write
         self.approve_new: Set[str] = set()      # item keys approved during setup
         self.start_head: Optional[str] = None
-        self.frozen_fields: Set[str] = set()     # modules kept as installed while a change to where they install is held
+        self.frozen_fields: Set[str] = set()     # modules kept as installed while a change to where they install, or a removal from an unreadable version, is held
         self.field_accepts: Dict[str, dict] = {}  # module fields to record once the module installs; see _judge_module_fields
         self.config_modules: Optional[Set[str]] = None
         self.carry_modules: List[Module] = []   # the modules edits are carried back to, for {{kit.hook}} commands
@@ -1537,6 +1537,7 @@ class Engine:
                     trees[item.key] = old[1]
             clone = Module(module.name, module.root, module.local, module.description, module.apps, module.requires, module.ignore, kept, module.source, module.apps_default)
             result.append(clone)
+        self.frozen_fields = set()
         self._incoming_removals(modules, present, head, result, trees)
         self._judge_module_fields(modules, result, trees, pending, head)
         self._retest_unchanged_hooks(pending, result, trees)
@@ -1735,17 +1736,23 @@ class Engine:
             commit = pin["commit"] if pinned else info.get("commit")
             found = self._item_module_at(source, item_name, commit) if commit else None
             old = found[:2] if found is not None else None
-            # Judged with that version's module, whose ignore patterns decide which files it had.
-            code = found is not None and item_is_code(found[2], found[0], found[1])
+            # Judged with that version's module, whose ignore patterns decide which files it had. A version
+            # that cannot be read may have held code, so it counts as code.
+            code = found is None or item_is_code(found[2], found[0], found[1])
             reason = self._removal_reason(code)
             if reason is None and not pinned:
                 self._clear_incoming_approval(item_key)  # A removal held under an earlier policy is applied now.
                 continue
             module = next((m for m in result if m.name == module_name), None)
-            if old is None:
-                continue
             if not pinned:
+                if old is None:
+                    reason += (f" The version installed here cannot be read, so module {module_name} stays as installed; after a decline it"
+                               f" stays that way until you run agent-kit-sync override {item_key} remove.")
                 self._hold_incoming_raw(item_key, "removal", f"{item_key} was removed from the config repo.", head, reason)
+            if old is None:
+                # Nothing can be planned from a version that cannot be read, so the whole module stays as installed.
+                self.frozen_fields.add(module_name)
+                continue
             if module is None:
                 # The whole module left the config repo. Its held items install where that version of the
                 # module did, not with the defaults of an empty module.toml.
@@ -1767,8 +1774,7 @@ class Engine:
         decline the module installs with the accepted fields. A failure here keeps the module as
         installed and raises an alert.
         """
-        self.frozen_fields = set()
-        self.field_accepts = {}
+        self.field_accepts = {}  # frozen_fields was reset before _incoming_removals, which can add to it.
         config = {module.name for module in modules if not module.local}
         self.config_modules = config
         for entry in self.held.all():
@@ -1828,7 +1834,11 @@ class Engine:
                 return None
             return with_fields(clone, accepted)
         if accepted == candidate:
+            # The repo is back at what this machine has, so an earlier answer no longer applies: the same
+            # change made again asks again.
             self._clear_incoming_approval(name)
+            self.index.drop_approval("fields:" + name)
+            record.pop("declined", None)
             return None
         real, hypothetical = get_planners()
         gained, lost = self._field_changes(real, clone, accepted)
@@ -1852,17 +1862,19 @@ class Engine:
         That is the newest commit recorded on any of its items, because install records the commit only
         for what it installed; the run's starting commit is the fallback. A pinned item's commit is left
         out: earlier versions installed it with the module's fields at the head, not at the pin. None when
-        that version cannot be read, which then counts as a module that applied nowhere.
+        that version cannot be read, which then counts as a module that applied nowhere. Only recorded
+        commits at which the module loads count, taken in a fixed order so the choice never depends on
+        the order of a set.
         """
         def pinned(key: str) -> bool:
             pin = self.machine.overrides.get(key) or self.machine.overrides.get(module.name)
             return bool(pin and pin.get("kind") == "pin" and pin.get("commit"))
         newest = None
-        for commit in {info["commit"] for key, info in self.index.items.items() if key.startswith(module.name + "/") and info.get("commit") and not pinned(key)}:
-            if newest is None or gitops.is_ancestor(self.checkout, newest, commit):
-                newest = commit
-        commit = newest or self.start_head
-        found = self._module_at(module, commit) if commit else None
+        for commit in sorted({info["commit"] for key, info in self.index.items.items() if key.startswith(module.name + "/") and info.get("commit") and not pinned(key)}):
+            found = self._module_at(module, commit)
+            if found and (newest is None or gitops.is_ancestor(self.checkout, newest[0], commit)):
+                newest = (commit, found)
+        found = newest[1] if newest else (self._module_at(module, self.start_head) if self.start_head else None)
         return module_fields(found[0]) if found else None
 
     def _field_changes(self, planner: Planner, clone: Module, accepted: Optional[dict]) -> Tuple[Dict[tuple, Tuple[str, bool]], Dict[tuple, Tuple[str, bool]]]:
@@ -2087,8 +2099,10 @@ class Engine:
 
         plan = Planner(self.layout, self.machine, effective, tree_for).build()
         self._preserve_migrated_references(plan, effective, trees)
+        own_edits: Set[str] = set()  # Items of modules kept as installed whose copies now record this run's own edit.
         for name in set(self.held_back) | self.frozen_fields:
             if name not in plan.failed:
+                own_edits |= self._record_own_edits(plan, name)
                 # Keep everything this machine installed for the module, exactly as a module that cannot be planned keeps it.
                 plan.drop_module(name)
         self.failed_modules = set(plan.failed)
@@ -2121,9 +2135,11 @@ class Engine:
         self.index.save()
         head = gitops.head(self.checkout) if (self.checkout / ".git").exists() else None
         for module in effective:
-            if module.name in self.failed_modules:
+            if module.name in self.failed_modules and not any(item.key in own_edits for item in module.items):
                 continue
             for item in module.items:
+                if module.name in self.failed_modules and item.key not in own_edits:
+                    continue
                 if self._disabled_incoming(item.key):
                     continue  # A disabled source version has not been approved or installed.
                 tree = tree_for(module, item)
@@ -2276,6 +2292,48 @@ class Engine:
     def _copy_line_breaks_only(self, copy_key: str, entry: dict, current: bytes) -> bool:
         """The same, for a copy this run did not carry back, so it can be replaced or removed."""
         return copy_key not in self.carried and self._line_breaks_only(copy_key, entry, current)
+
+    def _record_own_edits(self, plan: Plan, name: str) -> Set[str]:
+        """Record this run's own carried-back edits in a module kept as installed; returns their items.
+
+        Nothing is written. A copy or section block on record is recorded as the one on disk only
+        when it is the edit this run carried back and the config repo now renders to exactly that,
+        so the next run does not read the edit again as a change against a source that moved. An
+        item counts only when every copy and block of it on record was recorded this way.
+        """
+        settled: Set[str] = set()
+        items: Set[str] = set()
+        for copy in plan.copies:
+            item_key = f"{copy.module}/{copy.item}"
+            if copy.module != name or item_key not in self.report.edits or copy.key not in self.index.copies:
+                continue
+            if read_or_none(copy.path) == copy.data and self.carried_text.get(copy.key) == sha256(copy.data):
+                self.index.put_copy(copy.key, self._copy_entry(copy), copy.data)
+                self._settled(copy.key)
+                settled.add(copy.key)
+                items.add(item_key)
+        present_by_app: Dict[str, Dict[str, str]] = {}
+        for block in plan.sections:
+            item_key, block_key = f"{block.module}/{block.item}", f"{block.app}|{block.key}"
+            if block.module != name or item_key not in self.report.edits or block_key not in self.index.blocks:
+                continue
+            if block.app not in present_by_app:
+                raw = read_or_none(self.machine.app_homes[block.app] / INSTRUCTION_FILES[block.app])
+                try:
+                    present_by_app[block.app] = sections.extract(raw.decode("utf-8")) if raw is not None else {}
+                except sections.MarkerError:
+                    present_by_app[block.app] = {}
+            content = block.content.encode("utf-8")
+            present = present_by_app[block.app].get(block.key)
+            if (present is not None and same_line_breaks(present.encode("utf-8"), content) == content
+                    and self.carried_text.get(block_key) == sha256(content)):
+                self.index.blocks[block_key] = {"app": block.app, "key": block.key, "item_key": item_key, "source_rel": block.source_rel,
+                                                "hash": sha256(content), "content": block.content, "local": block.local}
+                self._settled(block_key)
+                settled.add(block_key)
+                items.add(item_key)
+        on_record = [(key, entry["item_key"]) for key, entry in list(self.index.copies.items()) + list(self.index.blocks.items())]
+        return {item_key for item_key in items if all(key in settled for key, owner in on_record if owner == item_key)}
 
     def _copy_entry(self, copy: Copy) -> dict:
         return {"path": str(copy.path), "app": copy.app, "item_key": f"{copy.module}/{copy.item}", "kind": copy.kind,

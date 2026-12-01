@@ -531,3 +531,156 @@ class FailureTests(FieldsCase):
         engine, _report = a.sync()
         self.assertNotIn("module-fields:work", [alert["key"] for alert in engine.alerts.open()])
         self.assertEqual(self.held(engine), [("incoming", "work")])
+
+
+def set_item_commit(machine, item_key, commit):
+    """Make the index look as an earlier version left it: no module records, and `commit` recorded for one item."""
+    path = machine.layout.state / "index.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["items"][item_key]["commit"] = commit
+    data.pop("modules", None)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+class ReviewFixTests(FieldsCase):
+    def test_r1_a_recorded_commit_where_the_module_does_not_load_never_decides_the_seed(self):
+        self.start('apps = ["claude"]\n', TOOLING, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        readable = git(a.layout.config, "rev-parse", "HEAD").strip()
+        self.seed_files({"modules/work/module.toml": 'apps = [\n'}, "break module.toml")
+        broken = git(self.seed, "rev-parse", "HEAD").strip()
+        self.change('apps = ["claude"]\n', TOOLING, NOTES, message="repair module.toml")
+        git(a.layout.config, "pull", "-q", "--ff-only", "origin", "main")
+        # The broken commit is newer than the readable one, so it would win the newest choice.
+        set_item_commit(a, "work/tooling", broken)
+        set_item_commit(a, "work/notes", readable)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.held(engine), [])
+        self.assertEqual(self.record(a)["apps"], ["claude"])
+
+    def test_r2_a_removal_whose_installed_version_cannot_be_read_counts_as_code(self):
+        self.start("", HOOK, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        engine, _report = a.sync()
+        self.assertEqual(self.hooks(engine), ["guard"])
+        path = a.layout.state / "index.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["items"]["work/guard"]["commit"] = "0" * 40
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.change("", NOTES, message="remove the hook")
+        # Pulled by hand, so the sync judges the removal before it records any newer commit for the hook.
+        git(a.layout.config, "pull", "-q", "--ff-only", "origin", "main")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.held(engine), [("removal", "work/guard")])
+        self.assertIn("The version installed here cannot be read", engine.held.all()[0]["summary"])
+        self.assertEqual(self.hooks(engine), ["guard"])
+        self.assertTrue((a.layout.installed_module("work") / "hooks" / "guard.py").is_file())
+
+    def test_r3_a_repo_that_goes_back_forgets_an_apply(self):
+        self.start('apps = ["claude"]\n', TOOLING)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.change('apps = ["claude", "codex"]\n', TOOLING)
+        engine, _report = a.sync()
+        self.resolve(a, engine, "apply")
+        self.change('apps = ["claude"]\n', TOOLING, message="revert")
+        git(a.layout.config, "pull", "-q", "--ff-only", "origin", "main")  # The revert arrives before the approval is used.
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.change('apps = ["claude", "codex"]\n', TOOLING, message="again")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work")])
+        self.assertEqual(self.where(a), [".claude/skills/tooling/run.py"])
+
+    def test_r3_a_repo_that_goes_back_forgets_a_decline(self):
+        self.start('apps = ["claude"]\n', TOOLING)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.change('apps = ["claude", "codex"]\n', TOOLING)
+        engine, _report = a.sync()
+        self.resolve(a, engine, "decline")
+        self.change('apps = ["claude"]\n', TOOLING, message="revert")
+        a.sync()
+        self.assertNotIn("declined", self.record(a))
+        self.change('apps = ["claude", "codex"]\n', TOOLING, message="again")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work")])
+
+    def held_module_with_notes(self):
+        self.start('apps = ["claude"]\n', TOOLING, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        return a
+
+    def test_r4_a_local_text_edit_in_a_held_module_is_not_held_as_an_edit(self):
+        a = self.held_module_with_notes()
+        self.change('apps = ["claude", "codex"]\n', TOOLING, NOTES)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work")])
+        edited = "---\nname: notes\ndescription: Notes\n---\nLocal edit.\n"
+        a.write(a.path(".claude", "skills", "notes", "SKILL.md"), edited)
+        for _ in range(2):
+            engine, report = a.sync()
+            self.assertEqual(report.errors, [])
+            self.assertEqual(self.held(engine), [("incoming", "work")])
+        self.assertIn("Local edit.", (a.layout.config / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8"))
+        self.assertIn("Local edit.", a.read(".claude", "skills", "notes", "SKILL.md"))
+        self.resolve(a, engine, "apply")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertIn("Local edit.", a.read(".agents", "skills", "notes", "SKILL.md"))
+
+    def test_r4_a_local_section_edit_in_a_held_module_is_not_held_as_an_edit(self):
+        self.start('apps = ["claude"]\n', TOOLING, PLAIN)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.change('apps = ["claude", "codex"]\n', TOOLING, PLAIN)
+        a.sync()
+        a.write(a.path(".claude", "CLAUDE.md"), a.read(".claude", "CLAUDE.md").replace("Write plainly.", "Write plainly and briefly."))
+        for _ in range(2):
+            engine, _report = a.sync()
+            self.assertEqual(self.held(engine), [("incoming", "work")])
+        self.resolve(a, engine, "apply")
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertIn("Write plainly and briefly.", a.read(".codex", "AGENTS.md"))
+
+    def test_r4_a_local_edit_against_a_change_made_elsewhere_is_still_held(self):
+        a = self.held_module_with_notes()
+        b = self.machine("b", policy=CODE_ASKS)
+        b.sync()
+        self.change('apps = ["claude", "codex"]\n', TOOLING, NOTES)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work")])
+        b.sync()
+        b.write(b.path(".claude", "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Notes\n---\nEdited on b.\n")
+        b.sync()
+        a.sync()  # Merges b's edit, which waits with the held module.
+        a.write(a.path(".claude", "skills", "notes", "SKILL.md"), "---\nname: notes\ndescription: Notes\n---\nEdited on a.\n")
+        engine, _report = a.sync()
+        self.assertIn(("edit", "work/notes"), self.held(engine))
+
+    def test_r5_status_and_decline_describe_the_declined_state(self):
+        self.start('apps = ["claude"]\n', TOOLING)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.change('apps = ["claude", "codex"]\n', TOOLING)
+        engine, _report = a.sync()
+        path = a.layout.state / "index.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["modules"]["work"] = {}  # As if this machine had no earlier fields for the module.
+        path.write_text(json.dumps(data), encoding="utf-8")
+        from agent_kit_sync.resolve import resolve
+        out = io.StringIO()
+        with a.env(), redirect_stdout(out):
+            self.assertEqual(resolve(a.layout, self.field_entry(engine)["id"], "decline"), 0)
+        self.assertIn("stays exactly as installed", out.getvalue())
+        self.assertIn("stays exactly as installed", self.cli(a, "status")[1])
+        self.change('apps = ["claude", "codex", "cursor"]\n', TOOLING, message="replace the declined change")
+        git(a.layout.config, "pull", "-q", "--ff-only", "origin", "main")
+        status = self.cli(a, "status")[1]
+        self.assertIn("the config repo has changed it since", status)
+        self.assertNotIn("stays exactly as installed", status)
