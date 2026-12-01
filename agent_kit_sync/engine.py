@@ -122,6 +122,27 @@ def item_change_is_code(old_module: Module, old_item: Item, old_tree: Tree, new_
     return change_is_code(new_item.kind, old_files, new_files)
 
 
+def module_fields(module: Module) -> dict:
+    """The module.toml fields that decide where a module installs, as this machine records them.
+
+    A missing `apps` key is recorded as "default", so a tool update that supports another app is
+    not read as a change to the module.
+    """
+    return {"apps": "default" if module.apps_default else list(module.apps), "requires": dict(module.requires)}
+
+
+def fields_digest(fields: dict) -> str:
+    return sha256(json.dumps({"apps": fields["apps"], "requires": fields["requires"]}, sort_keys=True).encode("utf-8"))
+
+
+def with_fields(module: Module, fields: dict) -> Module:
+    """The module with other `apps` and `requires`, as recorded by module_fields."""
+    from .model import APPS
+    default = fields["apps"] == "default"
+    return Module(module.name, module.root, module.local, module.description, list(APPS) if default else list(fields["apps"]),
+                  dict(fields["requires"]), module.ignore, module.items, module.source, default)
+
+
 class Engine:
     def __init__(self, layout: Layout):
         self.layout = layout
@@ -140,6 +161,10 @@ class Engine:
         self.held_back: Dict[str, str] = {}       # modules kept as installed because a new version breaks a hook
         self.throttle_fetch = False             # set for runs started after a file write
         self.approve_new: Set[str] = set()      # item keys approved during setup
+        self.start_head: Optional[str] = None
+        self.frozen_fields: Set[str] = set()     # modules kept as installed while a change to where they install is held
+        self.field_accepts: Dict[str, dict] = {}  # module fields to record once the module installs; see _judge_module_fields
+        self.config_modules: Optional[Set[str]] = None
         self.carry_modules: List[Module] = []   # the modules edits are carried back to, for {{kit.hook}} commands
         self.replace_existing: Set[str] = set() # "app|module/item" allowed to overwrite unmanaged files
         self.carried: Dict[str, Optional[str]] = {}  # copy or block keys carried back, with their hash when found
@@ -188,6 +213,8 @@ class Engine:
         for alert in self.alerts.open():
             if alert.get("key", "").startswith("size:"):
                 self.alerts.close(alert["key"])
+        # Taken before any merge: the fallback for what this machine last installed; see _seed_fields.
+        self.start_head = gitops.head(self.checkout) if (self.checkout / ".git").exists() else None
         modules = self._load_or_alert(recover_from_remote=network)
         if modules is None:
             return self._finish()
@@ -527,8 +554,9 @@ class Engine:
             if module is None or module.source == "builtin" or item_key not in {i.key for i in module.items}:
                 continue
             lost = {change.app for change in group}
-            kept = sorted(app for app in present.get(item_key, set()) - lost if app in module.apps)
-            maybe = sorted(app for app in unsure.get(item_key, set()) - lost - set(kept) if app in module.apps)
+            apps = self._installed_apps(module)
+            kept = sorted(app for app in present.get(item_key, set()) - lost if app in apps)
+            maybe = sorted(app for app in unsure.get(item_key, set()) - lost - set(kept) if app in apps)
             if not kept and not maybe:
                 continue
             lost_text = " and ".join(f"{self._app_label(change.app)}'s {change.path}" for change in sorted(group, key=lambda c: c.app))
@@ -1429,6 +1457,7 @@ class Engine:
         for held in self.held.all():
             if held.get("kind") in ("new-item", "incoming", "removal") and held.get("item_key"):
                 self._disabled_incoming(held["item_key"])
+        self._mark_unregistered_hooks_untested(modules)
         pending: List[Tuple[Module, Item, Optional[str]]] = []  # Hooks to test once every item is decided.
         for module in modules:
             kept = []
@@ -1506,9 +1535,10 @@ class Engine:
                 if old is not None:
                     kept.append(old[0])
                     trees[item.key] = old[1]
-            clone = Module(module.name, module.root, module.local, module.description, module.apps, module.requires, module.ignore, kept, module.source)
+            clone = Module(module.name, module.root, module.local, module.description, module.apps, module.requires, module.ignore, kept, module.source, module.apps_default)
             result.append(clone)
         self._incoming_removals(modules, present, head, result, trees)
+        self._judge_module_fields(modules, result, trees, pending, head)
         self._retest_unchanged_hooks(pending, result, trees)
         self._test_incoming_hooks(pending, result, trees)
         return result, trees
@@ -1548,6 +1578,7 @@ class Engine:
                 if "fp" not in info or info.get("fp") != item_fingerprint(module, item, current):
                     touched.add(module.name)
                     break
+        touched -= self.frozen_fields  # Kept exactly as installed this sync, so nothing of it is tested.
         self._touched = set(touched)
         for module in result:
             if module.name not in touched or module.local:
@@ -1716,10 +1747,212 @@ class Engine:
             if not pinned:
                 self._hold_incoming_raw(item_key, "removal", f"{item_key} was removed from the config repo.", head, reason)
             if module is None:
-                module = Module(module_name, self.checkout / "modules" / module_name, False)
+                # The whole module left the config repo. Its held items install where that version of the
+                # module did, not with the defaults of an empty module.toml.
+                base = found[2]
+                module = Module(module_name, self.checkout / "modules" / module_name, False, base.description, list(base.apps),
+                                dict(base.requires), list(base.ignore), [], None, base.apps_default)
                 result.append(module)
             module.items.append(old[0])
             trees[item_key] = old[1]
+
+    # ------------------------------------------------------------ where a module installs
+
+    def _judge_module_fields(self, modules: List[Module], result: List[Module], trees: Dict[str, Tree], pending, head: Optional[str]) -> None:
+        """Apply this machine's policy to a config repo change of a module's `apps` or `requires`.
+
+        The fields this machine accepted and the config repo's are compared by planning the module with
+        each on this machine as it is now, so a change to the machine itself never asks. A change the
+        policy asks about leaves the whole module as installed until it is applied or declined; after a
+        decline the module installs with the accepted fields. A failure here keeps the module as
+        installed and raises an alert.
+        """
+        self.frozen_fields = set()
+        self.field_accepts = {}
+        config = {module.name for module in modules if not module.local}
+        self.config_modules = config
+        for entry in self.held.all():
+            if entry.get("module_fields") and entry.get("item_key") not in config:
+                self._clear_incoming_approval(entry["item_key"])  # The module left the config repo.
+        if head is None:
+            return
+        planners: List[Planner] = []
+
+        def get_planners() -> List[Planner]:
+            if not planners:
+                def tree_for(module: Module, item: Item) -> Tree:
+                    return trees.get(item.key) or Tree(module.root)
+                real = Planner(self.layout, self.machine, result, tree_for)
+                # As if every runtime were present and nothing disabled, so a change that only hides behind
+                # them now is judged when they change, instead of being accepted unseen.
+                hypothetical = Planner(self.layout, self.machine, result, tree_for)
+                hypothetical.runtimes = {name: True for name in hypothetical.runtimes}
+                hypothetical.overrides = {key: value for key, value in self.machine.overrides.items() if value.get("kind") != "disable"}
+                planners.extend([real, hypothetical])
+            return planners
+        for position, clone in enumerate(result):
+            if clone.name not in config:
+                continue
+            try:
+                replacement = self._module_fields_verdict(clone, get_planners, head)
+            except Exception as error:  # noqa: BLE001 -- any failure keeps the module as installed, with the reason shown.
+                self.frozen_fields.add(clone.name)
+                self.alerts.raise_(f"module-fields:{clone.name}", f"agent-kit-sync could not check whether the config repo changed where module {clone.name} installs, so this machine keeps the module as installed. {type(error).__name__}: {error}", "agent-kit-sync status")
+                continue
+            self.alerts.close(f"module-fields:{clone.name}")
+            if replacement is not None:
+                result[position] = replacement
+        if self.frozen_fields:
+            pending[:] = [entry for entry in pending if entry[0].name not in self.frozen_fields]
+
+    def _module_fields_verdict(self, clone: Module, get_planners, head: str) -> Optional[Module]:
+        """Decide one module; returns the module to install instead of `clone`, if any. See _judge_module_fields."""
+        name = clone.name
+        record = self.index.modules.get(name)
+        candidate = module_fields(clone)
+        digest = fields_digest(candidate)
+        if record is None or "apps" not in record:
+            if not any(key.startswith(name + "/") and "fp" in info for key, info in self.index.items.items()):
+                self.field_accepts[name] = candidate  # New here: each of its items takes the new-item path.
+                self._clear_incoming_approval(name)
+                return None
+            seed = self._seed_fields(clone)
+            if seed is not None:
+                record = dict(record or {}, **seed)
+                self.index.modules[name] = record
+        accepted = {"apps": record["apps"], "requires": record["requires"]} if record and "apps" in record else None
+        if record and record.get("declined") == digest:
+            self._clear_incoming_approval(name)
+            if accepted is None:
+                self.frozen_fields.add(name)  # Declined, with no accepted fields to install instead.
+                return None
+            return with_fields(clone, accepted)
+        if accepted == candidate:
+            self._clear_incoming_approval(name)
+            return None
+        real, hypothetical = get_planners()
+        gained, lost = self._field_changes(real, clone, accepted)
+        if not gained and not lost:
+            self._clear_incoming_approval(name)
+            if not any(self._field_changes(hypothetical, clone, accepted)):
+                self.field_accepts[name] = candidate
+            return None  # Nothing installs or goes here now; any other difference is judged when it would.
+        reason = self._field_reason(clone, gained, lost)
+        if reason is None or self.index.approvals.get("fields:" + name) == digest:
+            self._clear_incoming_approval(name)
+            self.field_accepts[name] = candidate
+            return None
+        self.frozen_fields.add(name)
+        self._hold_incoming_raw(name, "incoming", self._field_summary(real, clone, accepted), head, reason, module_fields=True, digest=digest)
+        return None
+
+    def _seed_fields(self, module: Module) -> Optional[dict]:
+        """The fields of the module version this machine last installed, for a module with no record yet.
+
+        That is the newest commit recorded on any of its items, because install records the commit only
+        for what it installed; the run's starting commit is the fallback. A pinned item's commit is left
+        out: earlier versions installed it with the module's fields at the head, not at the pin. None when
+        that version cannot be read, which then counts as a module that applied nowhere.
+        """
+        def pinned(key: str) -> bool:
+            pin = self.machine.overrides.get(key) or self.machine.overrides.get(module.name)
+            return bool(pin and pin.get("kind") == "pin" and pin.get("commit"))
+        newest = None
+        for commit in {info["commit"] for key, info in self.index.items.items() if key.startswith(module.name + "/") and info.get("commit") and not pinned(key)}:
+            if newest is None or gitops.is_ancestor(self.checkout, newest, commit):
+                newest = commit
+        commit = newest or self.start_head
+        found = self._module_at(module, commit) if commit else None
+        return module_fields(found[0]) if found else None
+
+    def _field_changes(self, planner: Planner, clone: Module, accepted: Optional[dict]) -> Tuple[Dict[tuple, Tuple[str, bool]], Dict[tuple, Tuple[str, bool]]]:
+        """What would install and what would go if the module took the config repo's fields: each output with its item and whether it is code."""
+        before = self._plan_outputs(planner.plan_one(with_fields(clone, accepted))) if accepted is not None else {}
+        after = self._plan_outputs(planner.plan_one(clone))
+        return ({key: after[key] for key in after.keys() - before.keys()}, {key: before[key] for key in before.keys() - after.keys()})
+
+    @staticmethod
+    def _plan_outputs(plan: Plan) -> Dict[tuple, Tuple[str, bool]]:
+        outputs: Dict[tuple, Tuple[str, bool]] = {}
+        for copy in plan.copies:
+            outputs[("copy", copy.key)] = (copy.item, copy.code)
+        for block in plan.sections:
+            outputs[("section", block.app, block.key)] = (block.item, False)
+        for app, blocks in (("cursor", plan.cursor_blocks), ("antigravity", plan.antigravity_blocks)):
+            for _module, item, _text in blocks:
+                outputs[(app, item)] = (item, False)
+        for write in plan.settings:
+            outputs[("setting", write.app, write.key, write.item_key)] = (write.item_key.split("/", 1)[1], write.code)
+        for hook in plan.hooks:
+            for app in hook.apps:
+                outputs[("hook", hook.name, app)] = (hook.name, True)
+        return outputs
+
+    def _field_reason(self, module: Module, gained, lost) -> Optional[str]:
+        """None when this machine's policy applies the change, else the sentence that says why it waits.
+
+        What would install follows the rows for incoming changes, with the `skills` row deciding skills
+        when it is set; what would go follows the rule for removals; see _removal_reason.
+        """
+        policy = self.machine.policy
+        kinds = {item.name: item.kind for item in module.items}
+        for item_name, code in sorted(gained.values(), key=lambda value: not value[1]):
+            skills = policy.get("skills") if kinds.get(item_name) == "skill" else None
+            if skills is not None:
+                if skills == "ask" or (skills == "ask-code" and code):
+                    return "This machine's policy asks before installing skills where they were not installed before."
+            elif policy["code_changes" if code else "other_changes"] != "apply":
+                return f"This machine's policy asks before installing {'code' if code else 'text'} where it was not installed before."
+        for _item_name, code in sorted(lost.values(), key=lambda value: not value[1]):
+            reason = self._removal_reason(code)
+            if reason is not None:
+                return reason
+        return None
+
+    def _field_summary(self, planner: Planner, module: Module, accepted: Optional[dict]) -> str:
+        def where(candidate: Optional[Module]) -> Optional[Set[str]]:
+            if candidate is None or planner.skip_reason(candidate) is not None:
+                return None
+            return set(planner.apps_for(candidate))
+        before, after = where(with_fields(module, accepted) if accepted is not None else None), where(module)
+        if before is None and after is not None:
+            change = "now applies to this machine"
+        elif before is not None and after is None:
+            change = f"no longer applies to this machine ({planner.skip_reason(module)})"
+        else:
+            parts = []
+            if after - before:
+                parts.append("now installs to " + " and ".join(self._app_label(app) for app in sorted(after - before)))
+            if before - after:
+                parts.append("no longer installs to " + " and ".join(self._app_label(app) for app in sorted(before - after)))
+            change = (" and ".join(parts) or "changes where its items install") + " on this machine"
+        return f"The config repo changed the apps or requirements of module {module.name}: it {change}. The module stays as installed until this is resolved."
+
+    def _mark_unregistered_hooks_untested(self, modules: List[Module]) -> None:
+        """For a module with no record yet, mark its installed hooks that are not registered as untested.
+
+        A module that does not apply here keeps its items in the index, and install marks their hooks
+        untested; an earlier version did not, so this does it once, and each such hook is tested before
+        it runs here again.
+        """
+        registered = {(hook.get("module"), hook.get("name")) for hook in self.index.hooks}
+        for module in modules:
+            if module.local or module.name in self.index.modules:
+                continue
+            for item in module.of("hook"):
+                info = self.index.items.get(item.key)
+                if info and "fp" in info and (module.name, item.name) not in registered:
+                    info["untested"] = True
+
+    def _installed_apps(self, module: Module) -> List[str]:
+        """The apps a module installs to here: the accepted ones while a change to them is held or declined."""
+        record = self.index.modules.get(module.name) or {}
+        if "apps" not in record:
+            return module.apps
+        held = self.held.by_key(f"incoming:{module.name}")
+        if (held is not None and held.get("module_fields")) or record.get("declined") == fields_digest(module_fields(module)):
+            return with_fields(module, record).apps
+        return module.apps
 
     def _item_at(self, module: Module, item_name: str, commit: str) -> Optional[Tuple[Item, Tree]]:
         found = self._item_module_at(module, item_name, commit)
@@ -1776,11 +2009,13 @@ class Engine:
             return "This machine's policy asks before applying text changes, including the removal of an item that contains no code."
         return None
 
-    def _hold_incoming_raw(self, item_key: str, kind: str, summary: str, head: str, reason: str) -> None:
-        entry = self.held.add(f"incoming:{item_key}", kind, summary + " " + reason, ["apply", "decline"], item_key=item_key, commit=head)
+    def _hold_incoming_raw(self, item_key: str, kind: str, summary: str, head: str, reason: str, **extra) -> None:
+        entry = self.held.add(f"incoming:{item_key}", kind, summary + " " + reason, ["apply", "decline"], item_key=item_key, commit=head, **extra)
         if entry["id"] not in self.report.held:
             self.report.held.append(entry["id"])
         action = {"new-item": f"installs {item_key}, a new item from your config repo", "removal": f"removes {item_key}, which was deleted from your config repo"}.get(kind, f"installs a change to {item_key} from your config repo")
+        if extra.get("module_fields"):
+            action = f"changes where module {item_key} installs, as your config repo now says"
         self.alerts.raise_(f"incoming:{item_key}", f"agent-kit-sync is waiting for your approval before it {action}. Ask your agent to resolve it, or run `agent-kit-sync held` to see it and the choices.", "agent-kit-sync held")
 
     # ------------------------------------------------------------ installing
@@ -1852,17 +2087,22 @@ class Engine:
 
         plan = Planner(self.layout, self.machine, effective, tree_for).build()
         self._preserve_migrated_references(plan, effective, trees)
-        for name in self.held_back:
+        for name in set(self.held_back) | self.frozen_fields:
             if name not in plan.failed:
                 # Keep everything this machine installed for the module, exactly as a module that cannot be planned keeps it.
                 plan.drop_module(name)
         self.failed_modules = set(plan.failed)
+        for name, fields in self.field_accepts.items():
+            if name not in plan.failed:
+                # Recorded together with dropping the approval, once the module is planned with these fields.
+                self.index.modules[name] = dict(fields)
+                self.index.drop_approval("fields:" + name)
         for error in plan.errors:
             if error not in self.report.errors:
                 self.report.errors.append(error)
         for name in plan.failed:
-            if name in self.held_back:
-                continue  # Its tests alert says why.
+            if name in self.held_back or name in self.frozen_fields:
+                continue  # Its tests alert, or its held change, says why.
             reason = next((e for e in plan.errors if e.startswith(f"module {name}:")), "")
             self.alerts.raise_(f"module:{name}", f"agent-kit-sync could not install module {name}, so this machine keeps its previous version. {reason}", "agent-kit-sync status")
         for name in {m.name for m in effective} - set(plan.failed):
@@ -1897,7 +2137,8 @@ class Engine:
                 info["commit"] = head
                 info["local"] = module.local
                 info.pop("approved", None)
-                if item.key in getattr(self, "untested", ()):
+                if item.key in getattr(self, "untested", ()) or (item.kind == "hook" and module.name in plan.skipped):
+                    # A hook of a module that does not apply here is tested before it runs here again.
                     info["untested"] = True
                 else:
                     info.pop("untested", None)
@@ -1913,6 +2154,9 @@ class Engine:
                 continue
             if item_key not in present and not self.index.items[item_key].get("frozen") and not (self.restoring and self.index.items[item_key].get("adopted")):
                 del self.index.items[item_key]
+        if self.config_modules is not None:
+            for name in [name for name in self.index.modules if name not in self.config_modules]:
+                del self.index.modules[name]  # No longer a module of the config repo.
         self.index.save()
 
     def _write_copies(self, plan: Plan, hooks: Optional[List[dict]] = None) -> None:

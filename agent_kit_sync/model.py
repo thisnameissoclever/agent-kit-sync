@@ -73,6 +73,7 @@ class Module:
     ignore: List[str] = field(default_factory=list)
     items: List[Item] = field(default_factory=list)
     source: Optional[str] = None
+    apps_default: bool = False   # module.toml has no `apps` key, so the module follows the tool's app list
 
     def of(self, kind: str) -> List[Item]:
         return [item for item in self.items if item.kind == kind]
@@ -115,6 +116,7 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
         requires=dict(data.get("requires", {})),
         ignore=list(data.get("ignore", [])),
         source=source,
+        apps_default="apps" not in data,
     )
     for app in module.apps:
         if app not in APPS:

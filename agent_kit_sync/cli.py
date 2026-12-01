@@ -229,6 +229,9 @@ def cmd_status(args, layout: Layout) -> int:
     say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine.index.blocks)}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
     for name, reason in sorted(skipped.items()):
         say(f"Skipped module {name}: {reason}")
+    for name, record in sorted(engine.index.modules.items()):
+        if record.get("declined"):
+            say(f"Module {name}: this machine declined the config repo's change to where it installs and keeps the earlier apps and requirements. Run agent-kit-sync override {name} remove to be asked again.")
     from .plan import INSTRUCTION_FILES
     for app, file_name in INSTRUCTION_FILES.items():
         if app in engine.machine.apps:
@@ -338,6 +341,12 @@ def cmd_override(args, layout: Layout) -> int:
     overrides = data.setdefault("overrides", {})
     if args.kind == "remove":
         overrides.pop(args.target, None)
+        from .state import Index, run_lock
+        with run_lock(layout, wait=30):
+            index = Index(layout)
+            record = index.modules.get(args.target)
+            if record is not None and record.pop("declined", None) is not None:
+                index.save()  # The next sync asks about the module's apps and requirements again.
     else:
         entry = {"kind": args.kind}
         if args.kind in ("replace", "prepend", "append"):

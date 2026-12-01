@@ -144,6 +144,15 @@ def _setting(layout, machine, index, entry, choice):
 
 def _incoming(layout, machine, index, entry, choice):
     item_key = entry["item_key"]
+    if entry.get("module_fields"):
+        # A change to where a whole module installs. Both choices use the change as it was held, never
+        # the working tree, which may hold a later one.
+        if choice == "apply":
+            index.approvals["fields:" + item_key] = entry["digest"]
+            return f"Approved the change to where module {item_key} installs."
+        index.modules.setdefault(item_key, {})["declined"] = entry["digest"]
+        return (f"Declined the change to where module {item_key} installs; this machine keeps installing it as before. "
+                f"Run agent-kit-sync override {item_key} remove to be asked again.")
     if choice == "apply":
         from .engine import Engine, item_fingerprint
         engine = Engine(layout)

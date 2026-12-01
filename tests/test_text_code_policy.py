@@ -505,7 +505,7 @@ class MixedItemTests(TextCodeTestCase):
         self.assertNotIn("approval_policy", self.remote_file("modules/work/agents/reader.md"))
 
 
-LINE_BREAKS = {"cr": "\r", "nel": "\u0085", "ls": " "}
+LINE_BREAKS = {"cr": "\r", "nel": "\u0085", "ls": "\u2028"}
 
 
 def broken_agent(name: str, br: str) -> bytes:
@@ -579,7 +579,7 @@ class LineBreakTests(TextCodeTestCase):
 
     def test_commands_after_another_line_break_are_code(self):
         bodies = {"fence-cr": "Intro\r```!\rnode --version\r```", "fence-nel": "Intro\u0085```!\u0085node --version\u0085```",
-                  "inline-ls": "Intro !`git status`"}
+                  "inline-ls": "Intro\u2028!`git status`"}
         self.seed_files({"kit.toml": KIT, "modules/work/module.toml": "".join(skill(name) for name in bodies)})
         self.seed_bytes({f"modules/work/skills/{name}/SKILL.md": plain_skill(name, body) for name, body in bodies.items()}, "commands")
         engine, report = self.machine("a", policy=dict(CODE_ASKS, new_items="ask-code")).sync()
@@ -588,7 +588,7 @@ class LineBreakTests(TextCodeTestCase):
 
     def test_signatures(self):
         from agent_kit_sync.plan import agent_code_signature, change_is_code, skill_code_signature
-        for label, br in dict(LINE_BREAKS, vt="\x0b", ff="\x0c", fs="\x1c", ps=" ").items():
+        for label, br in dict(LINE_BREAKS, vt="\x0b", ff="\x0c", fs="\x1c", ps="\u2029").items():
             with self.subTest(label):
                 self.assertIsNone(agent_code_signature(broken_agent("x", br)))
                 self.assertIsNone(skill_code_signature(broken_skill("x", br)))
@@ -601,7 +601,7 @@ class LineBreakTests(TextCodeTestCase):
         self.assertEqual(agent_code_signature(crlf), ((), (), ()))
         self.assertFalse(change_is_code("agent", {"a.md": (plain_agent("x"), False)}, {"a.md": (crlf, False)}))
         self.assertFalse(change_is_code("skill", {"s/SKILL.md": (plain_skill("x"), False)},
-                                        {"s/SKILL.md": (plain_skill("x", "A body with a separator."), False)}))
+                                        {"s/SKILL.md": (plain_skill("x", "A body\u2028with a separator."), False)}))
 
 
 class SkillsRowTests(TextCodeTestCase):
@@ -715,7 +715,7 @@ class ChangeIsCodeTests(unittest.TestCase):
     def test_unreadable_headers_are_code(self):
         from agent_kit_sync.plan import agent_code_signature, agent_is_code, skill_code_signature
         unreadable = {
-            "byte order mark": "﻿---\nname: x\n---\nBody.\n",
+            "byte order mark": "\ufeff---\nname: x\n---\nBody.\n",
             "blank line first": "\n---\nname: x\n---\nBody.\n",
             "opening line with more": "--- x\nname: x\n---\nBody.\n",
             "closing line with more": "---\nname: x\n----\nBody.\n",

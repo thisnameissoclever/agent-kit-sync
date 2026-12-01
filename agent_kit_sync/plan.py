@@ -134,7 +134,7 @@ FENCE_OPEN = re.compile(r"^ {0,3}(`{3,})!")
 EMPTY_SIGNATURE = ((), (), ())
 # Characters other than \n that str.splitlines(), and so the renderer, or a YAML reader treats as a
 # line break. A bare \r is one of them; the \r of a \r\n pair is removed before any check.
-OTHER_LINE_BREAKS = "\r\x0b\x0c\x1c\x1d\x1e\x85  "
+OTHER_LINE_BREAKS = "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 
 # One file of an item on one side of a change: its bytes, or None when the file is absent, and its executable bit.
 FileState = Tuple[Optional[bytes], bool]
@@ -152,7 +152,7 @@ def _header_fields(text: str, inert: Tuple[str, ...], app_prefixed: bool) -> Opt
     YAML readers split lines there and would see fields this reading does not.
     """
     if not text.startswith("---"):
-        return None if text.lstrip("﻿ \t\n" + OTHER_LINE_BREAKS).startswith("---") else ()
+        return None if text.lstrip("\ufeff \t\n" + OTHER_LINE_BREAKS).startswith("---") else ()
     lines = text.split("\n")
     if lines[0] != "---":
         return None
@@ -456,12 +456,27 @@ class Planner:
         from .paths import SUPPORTED_APPS
         return [app for app in module.apps if app in self.machine.apps and app in SUPPORTED_APPS]
 
+    def skip_reason(self, module: Module) -> Optional[str]:
+        """Why this machine does not install the module, or None when it does."""
+        reason = module_applies(module, self.machine, self.runtimes)
+        if reason is None and self.disabled(module.name):
+            reason = "disabled on this machine"
+        return reason
+
+    def plan_one(self, module: Module) -> Plan:
+        """Plan one module on its own, as build does, without catching its errors. Reads only."""
+        plan = Plan()
+        reason = self.skip_reason(module)
+        if reason is not None:
+            plan.skipped[module.name] = reason
+        else:
+            self._module(plan, module, 0)
+        return plan
+
     def build(self) -> Plan:
         plan = Plan()
         for order, module in enumerate(self.modules):
-            reason = module_applies(module, self.machine, self.runtimes)
-            if reason is None and self.disabled(module.name):
-                reason = "disabled on this machine"
+            reason = self.skip_reason(module)
             if reason is not None:
                 plan.skipped[module.name] = reason
                 continue
