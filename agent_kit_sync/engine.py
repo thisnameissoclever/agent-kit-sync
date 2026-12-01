@@ -12,10 +12,10 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import checks, gitops, render, sections, settings, toml, tomledit
-from .fsutil import ChangedUnderneath, atomic_write, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
+from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
 from .model import ConfigError, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
 from .paths import Layout, antigravity_plugin_dir, default_app_home
-from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, is_code_path, item_templates, values_for
+from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, values_for
 from .state import Alerts, Held, Index, Journal, RunRecord
 from .tree import CommitTree, Tree
 
@@ -102,6 +102,24 @@ def item_is_code(module: Module, item: Item, tree: Tree) -> bool:
     if item.kind in ("skill", "file"):
         return any(is_code_path(rel, item.kind, tree.read(rel), tree.executable(rel)) for rel in item_source_files(module, item, tree))
     return False
+
+
+def item_change_is_code(old_module: Module, old_item: Item, old_tree: Tree, new_module: Module, new_item: Item, new_tree: Tree) -> bool:
+    """Whether the change from one version of an item to another changes code, judged by the files it touches.
+
+    Each side lists its files with its own module's `ignore` patterns, so a script that a new
+    ignore pattern leaves out counts as removed. A change to the item's entry in module.toml,
+    or to a setting, is judged on the whole item instead: it is code when either version is. On
+    Windows a file on disk never reports an executable bit, so a file in both versions keeps
+    the bit of a version read from a commit.
+    """
+    if old_item.kind != new_item.kind or old_item.data != new_item.data or new_item.kind == "setting":
+        return item_is_code(new_module, new_item, new_tree) or item_is_code(old_module, old_item, old_tree)
+    old_files = {rel: (old_tree.read(rel), old_tree.executable(rel)) for rel in item_source_files(old_module, old_item, old_tree)}
+    new_files = {rel: (new_tree.read(rel), new_tree.executable(rel)) for rel in item_source_files(new_module, new_item, new_tree)}
+    if WINDOWS and getattr(new_tree, "commit", None) is None and getattr(old_tree, "commit", None) is not None:
+        new_files = {rel: (data, old_files[rel][1] if rel in old_files else executable) for rel, (data, executable) in new_files.items()}
+    return change_is_code(new_item.kind, old_files, new_files)
 
 
 class Engine:
@@ -571,8 +589,9 @@ class Engine:
             deletes = []  # Another copy's edit wins over a deleted block, which install writes back with the edit.
         whole = self._deletes_whole_item(item, deletes, edits)
         if whole:
-            if not module.local and self.machine.policy.get("outgoing") == "ask":
-                self._hold_edit(module, item, changes, "This machine's policy holds every edit, including deletions, before it leaves this machine.", {}, outgoing=True)
+            reason = None if module.local else self._outgoing_deletion_hold(module, item)
+            if reason:
+                self._hold_edit(module, item, changes, reason, {}, outgoing=True, deletes_item=True)
                 return
             self._delete_item(module, item)
             self.report.deletions.append(item.key)
@@ -602,7 +621,7 @@ class Engine:
         if problems:
             self._hold_edit(module, item, changes, "This edit failed agent-kit-sync's checks: " + "; ".join(str(p) for p in problems[:5]), new_files)
             return
-        if not module.local and self._outgoing_held(module, item, tree, new_files):
+        if not module.local and self._outgoing_held(module, item, tree, new_files, changes):
             self._hold_edit(module, item, changes, "This machine's policy holds edits like this one before they leave it.", new_files, outgoing=True)
             return
         for source_rel, data in new_files.items():
@@ -865,29 +884,48 @@ class Engine:
         """
         return item.kind == "hook" and not module.local and getattr(tree, "commit", None) is None
 
-    def _outgoing_held(self, module: Module, item: Item, tree: Tree, new_files: Dict[str, Optional[bytes]]) -> bool:
+    def _outgoing_held(self, module: Module, item: Item, tree: Tree, new_files: Dict[str, Optional[bytes]], changes: List[LocalChange]) -> bool:
+        """Whether this machine's policy holds an edit before it leaves this machine.
+
+        With `ask-code`, the edit is held when it changes code: the config checkout's files are
+        compared with the files the edit writes, with the executable bit the write gives each.
+        """
         policy = self.machine.policy.get("outgoing", "push")
         if policy == "ask":
             return True
         if policy == "ask-code":
-            if item.kind == "hook" or item_is_code(module, item, tree):
-                return True
-            if item.kind == "agent":
-                from .plan import agent_is_code
-                return any(data is not None and agent_is_code(data) for data in new_files.values())
-            return any(data is not None and is_code_path(rel, item.kind, data) for rel, data in new_files.items())
+            old_files = {rel: (tree.read(rel), tree.executable(rel)) for rel in new_files}
+            written = {}
+            for rel, data in new_files.items():
+                old_data, old_executable = old_files[rel]
+                # atomic_write keeps an existing file's bit unless the edited copy is executable.
+                executable = bool(self._executable_for(changes, rel)) or (old_data is not None and old_executable)
+                written[rel] = (data, executable if data is not None else False)
+            return change_is_code(item.kind, old_files, written)
         return False
 
-    def _hold_edit(self, module: Module, item: Item, changes: List[LocalChange], summary: str, new_files: Optional[Dict[str, Optional[bytes]]] = None, outgoing: bool = False) -> None:
+    def _outgoing_deletion_hold(self, module: Module, item: Item) -> Optional[str]:
+        """Why this machine's policy holds the deletion of a whole item before it leaves this machine, or None."""
+        policy = self.machine.policy.get("outgoing", "push")
+        if policy == "ask":
+            return "This machine's policy holds every edit, including deletions, before it leaves this machine."
+        if policy == "ask-code" and item_is_code(module, item, Tree(module.root)):
+            return "This machine's policy holds the deletion of an item that contains code, such as a hook or a script, before it leaves this machine."
+        return None
+
+    def _hold_edit(self, module: Module, item: Item, changes: List[LocalChange], summary: str, new_files: Optional[Dict[str, Optional[bytes]]] = None, outgoing: bool = False, deletes_item: bool = False) -> None:
         data = {}
         for number, (rel, blob) in enumerate(sorted((new_files or {}).items())):
             if blob is not None:
                 data[f"{number}"] = blob
         files = {f"{number}": rel for number, (rel, _b) in enumerate(sorted((new_files or {}).items()))}
-        entry = self.held.add(f"edit:{item.key}", "outgoing" if outgoing else "edit", summary, ["approve", "discard"] if outgoing else ["discard", "retry"], data, item_key=item.key, sources=files, deleted=[rel for rel, blob in (new_files or {}).items() if blob is None])
+        # An entry that deletes the whole item says so, because it has no source files for approve to write.
+        extra = {"deletes_item": True} if deletes_item else {}
+        entry = self.held.add(f"edit:{item.key}", "outgoing" if outgoing else "edit", summary, ["approve", "discard"] if outgoing else ["discard", "retry"], data, item_key=item.key, sources=files, deleted=[rel for rel, blob in (new_files or {}).items() if blob is None], **extra)
         self.index.items.setdefault(item.key, {})["frozen"] = entry["id"]
         self.report.held.append(entry["id"])
-        self.alerts.raise_(f"held:{item.key}", f"agent-kit-sync held an edit to {item.key}. {summary}", "agent-kit-sync held")
+        what = "the deletion of" if deletes_item else "an edit to"
+        self.alerts.raise_(f"held:{item.key}", f"agent-kit-sync held {what} {item.key}. {summary}", "agent-kit-sync held")
 
     def _hold_setting(self, module: Module, item: Item, change: LocalChange) -> None:
         entry = self.index.settings[change.copy_key]
@@ -1117,9 +1155,11 @@ class Engine:
         if tree.read("module.toml") is None:
             return None
         try:
-            return load_module(module.root, module.name, False, tree=tree), tree
+            old_module = load_module(module.root, module.name, False, tree=tree)
         except ConfigError:
             return False
+        tree.own_ignore = tuple(old_module.ignore)
+        return old_module, tree
 
     def _hook_test_failures(self, paths: List[str]) -> Tuple[List[Tuple[str, List[checks.Finding]]], Dict[str, Tuple[bytes, List[str], List[checks.Finding]]]]:
         """Changed checkout files of synced hooks with no tests or with failing tests.
@@ -1416,13 +1456,16 @@ class Engine:
                 approved = self.index.approvals.get(item.key) == fingerprint
                 skill_policy = self.machine.policy.get("skills") if item.kind == "skill" else None
                 if info is None or "fp" not in info:
-                    if (skill_policy or self.machine.policy["new_items"]) == "apply" or item.key in self.approve_new or approved:
+                    policy = skill_policy or self.machine.policy["new_items"]
+                    code = item_is_code(module, item, tree)
+                    if policy == "apply" or (policy == "ask-code" and not code) or item.key in self.approve_new or approved:
                         kept.append(item)
                         self._clear_incoming_approval(item.key)
                         if self._needs_incoming_tests(module, item, tree):
                             pending.append((module, item, None))
                         continue
-                    self._hold_incoming(item, "new-item", f"{item.key} is new from the config repo.", head, item_is_code(module, item, tree))
+                    self._hold_incoming(item, "new-item", f"{item.key} is new from the config repo.", head,
+                                        self._incoming_reason("new-item", code, policy, skill_policy is not None))
                     continue
                 if info["fp"] == fingerprint:
                     kept.append(item)
@@ -1431,16 +1474,34 @@ class Engine:
                         # Never tested here, so no earlier version has run here either: treat it as new.
                         pending.append((module, item, None))
                     continue
-                code = item_is_code(module, item, tree)
-                policy = skill_policy or self.machine.policy["code_changes" if code else "other_changes"]
+                old = None
+                rows_agree = skill_policy is None and self.machine.policy["code_changes"] == self.machine.policy["other_changes"]
+                if skill_policy in ("apply", "ask") or rows_agree:
+                    # The decision is the same for text and code; `code` only words the held entry.
+                    code = item_is_code(module, item, tree)
+                    policy = skill_policy or self.machine.policy["code_changes"]
+                else:
+                    # Judged against the version this machine installed, so a held code change stays code
+                    # after a later commit that changes only text.
+                    baseline = self._item_module_at(module, item.name, info["commit"]) if info.get("commit") else None
+                    old = baseline[:2] if baseline is not None else None
+                    code = (item_change_is_code(baseline[2], baseline[0], baseline[1], module, item, tree) if baseline is not None
+                            else item_is_code(module, item, tree))
+                    if skill_policy == "ask-code":
+                        policy = "ask" if code else "apply"
+                    else:
+                        policy = self.machine.policy["code_changes" if code else "other_changes"]
                 if policy == "apply" or approved:
                     kept.append(item)
                     self._clear_incoming_approval(item.key)
                     if self._needs_incoming_tests(module, item, tree):
                         pending.append((module, item, info["commit"]))
                     continue
-                old = self._item_at(module, item.name, info["commit"])
-                self._hold_incoming(item, "incoming", f"{item.key} changed in the config repo.", head, code)
+                if skill_policy in ("apply", "ask") or rows_agree:
+                    old = self._item_at(module, item.name, info["commit"])
+                reason = ("This machine's policy asks before installing any change to an item." if rows_agree
+                          else self._incoming_reason("incoming", code, skill_policy or policy, skill_policy is not None))
+                self._hold_incoming(item, "incoming", f"{item.key} changed in the config repo.", head, reason)
                 if old is not None:
                     kept.append(old[0])
                     trees[item.key] = old[1]
@@ -1637,15 +1698,22 @@ class Engine:
             module_name, item_name = item_key.split("/", 1)
             pin = self.machine.overrides.get(item_key) or self.machine.overrides.get(module_name)
             pinned = bool(pin and pin.get("kind") == "pin" and pin.get("commit"))
-            if self.machine.policy["other_changes"] == "apply" and not pinned:
+            # The version this machine has, pinned or installed, which decides whether the removal removes code.
+            source = Module(module_name, self.checkout / "modules" / module_name, False)
+            commit = pin["commit"] if pinned else info.get("commit")
+            found = self._item_module_at(source, item_name, commit) if commit else None
+            old = found[:2] if found is not None else None
+            # Judged with that version's module, whose ignore patterns decide which files it had.
+            code = found is not None and item_is_code(found[2], found[0], found[1])
+            if self.machine.policy["code_changes" if code else "other_changes"] == "apply" and not pinned:
                 self._clear_incoming_approval(item_key)  # A removal held under an earlier policy is applied now.
                 continue
             module = next((m for m in result if m.name == module_name), None)
-            old = self._item_at(Module(module_name, self.checkout / "modules" / module_name, False), item_name, pin["commit"] if pinned else info["commit"])
             if old is None:
                 continue
             if not pinned:
-                self._hold_incoming_raw(item_key, "removal", f"{item_key} was removed from the config repo.", head, False)
+                self._hold_incoming_raw(item_key, "removal", f"{item_key} was removed from the config repo.", head,
+                                        self._incoming_reason("removal", code, self.machine.policy["code_changes" if code else "other_changes"], False))
             if module is None:
                 module = Module(module_name, self.checkout / "modules" / module_name, False)
                 result.append(module)
@@ -1653,21 +1721,50 @@ class Engine:
             trees[item_key] = old[1]
 
     def _item_at(self, module: Module, item_name: str, commit: str) -> Optional[Tuple[Item, Tree]]:
+        found = self._item_module_at(module, item_name, commit)
+        return (found[0], found[1]) if found is not None else None
+
+    def _item_module_at(self, module: Module, item_name: str, commit: str) -> Optional[Tuple[Item, Tree, Module]]:
+        """An item as it was at `commit`, with its tree and its module as it was then.
+
+        The tree keeps that module's `ignore` list, so every caller that lists the item's files
+        from it, including the planner, hook-test staging, and fingerprints, gets the files that
+        version had, whichever module's list the caller passes."""
         prefix = module.root.relative_to(self.checkout).as_posix()
         tree = CommitTree(self.checkout, commit, prefix)
         try:
             old_module = load_module(module.root, module.name, False, tree=tree)
         except ConfigError:
             return None
+        tree.own_ignore = tuple(old_module.ignore)
         item = next((i for i in old_module.items if i.name == item_name), None)
-        return (item, tree) if item is not None else None
+        return (item, tree, old_module) if item is not None else None
 
-    def _hold_incoming(self, item: Item, kind: str, summary: str, head: str, code: bool) -> None:
-        self._hold_incoming_raw(item.key, kind, summary, head, code)
+    def _hold_incoming(self, item: Item, kind: str, summary: str, head: str, reason: str) -> None:
+        self._hold_incoming_raw(item.key, kind, summary, head, reason)
 
-    def _hold_incoming_raw(self, item_key: str, kind: str, summary: str, head: str, code: bool) -> None:
-        what = "code" if code else "text"
-        entry = self.held.add(f"incoming:{item_key}", kind, summary + f" This machine's policy asks before installing {'new items' if kind == 'new-item' else what + ' changes'}.", ["apply", "decline"], item_key=item_key, commit=head)
+    @staticmethod
+    def _incoming_reason(kind: str, code: bool, policy: str, skill: bool) -> str:
+        """The sentence a held incoming change gives for being held, from the policy value that held it.
+
+        `kind` is new-item, incoming, or removal; `policy` is the value of the row that decided,
+        and `skill` says whether that row is the `skills` row.
+        """
+        things = "skills" if skill else "items"
+        if kind == "new-item":
+            if policy == "ask-code":
+                return f"This machine's policy asks before installing new {things} that contain code."
+            return f"This machine's policy asks before installing new {things}."
+        if kind == "removal":
+            if code:
+                return "This machine's policy asks before removing an item that contains code."
+            return "This machine's policy asks before applying text changes, including the removal of an item that contains no code."
+        if skill and policy == "ask":
+            return "This machine's policy asks before installing any change to a skill."
+        return f"This machine's policy asks before installing {'changes to code' if code else 'text changes'}."
+
+    def _hold_incoming_raw(self, item_key: str, kind: str, summary: str, head: str, reason: str) -> None:
+        entry = self.held.add(f"incoming:{item_key}", kind, summary + " " + reason, ["apply", "decline"], item_key=item_key, commit=head)
         if entry["id"] not in self.report.held:
             self.report.held.append(entry["id"])
         action = {"new-item": f"installs {item_key}, a new item from your config repo", "removal": f"removes {item_key}, which was deleted from your config repo"}.get(kind, f"installs a change to {item_key} from your config repo")

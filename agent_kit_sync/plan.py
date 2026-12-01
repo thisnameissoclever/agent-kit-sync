@@ -111,30 +111,177 @@ def runtimes_available() -> Dict[str, bool]:
 
 
 TEXT_SUFFIXES = (".md", ".markdown")
-AGENT_CODE_KEYS = ("hooks", "mcpServers", "mcp_servers", "permissionMode", "permission_mode", "sandbox_mode", "tools", "disallowedTools")
+# Header fields known to change nothing an agent may do. Every other field, including one these
+# lists do not know, counts as code, as is_code_setting does for settings.
+# Skills: the Claude Code skills reference (https://code.claude.com/docs/en/skills) lists these as
+# naming, describing, or triggering a skill, as argument help, or as accepted and not acted on;
+# `model` and `effort` choose the model and effort for the turn. `allowed-tools`,
+# `disallowed-tools`, `hooks`, `shell`, `context`, `agent`, and `background` are code. No app
+# reads `version`.
+SKILL_INERT_KEYS = ("name", "description", "when_to_use", "argument-hint", "arguments", "disable-model-invocation",
+                    "user-invocable", "paths", "metadata", "license", "compatibility", "version", "model", "effort")
+# Subagents, with or without an app name in front such as `claude.` or `codex.`; see
+# https://code.claude.com/docs/en/sub-agents.
+AGENT_INERT_KEYS = ("name", "description", "model", "effort", "color")
+AGENT_HOOK_TOKEN = re.compile(r"\{\{kit\.hook [^}]*\}\}")
+APP_KEY_PREFIX = re.compile(r"^[a-z]+\.")
+# A header line that starts a field: a plain key, then a colon followed by a space or the line's end.
+HEADER_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:[ \t]|$)")
+# Claude Code runs !`command` in a skill when the ! starts a line or follows whitespace, and runs a
+# fenced block opened with ```!; see "Dynamic context injection" in the skills reference.
+INLINE_COMMAND = re.compile(r"(?:^|(?<=\s))!`[^`\n]*`", re.M)
+FENCE_OPEN = re.compile(r"^ {0,3}(`{3,})!")
+EMPTY_SIGNATURE = ((), (), ())
+
+# One file of an item on one side of a change: its bytes, or None when the file is absent, and its executable bit.
+FileState = Tuple[Optional[bytes], bool]
+
+
+def _header_fields(text: str, inert: Tuple[str, ...], app_prefixed: bool) -> Optional[tuple]:
+    """The header fields of a Markdown file that are not in `inert`, each with its lines, sorted.
+
+    Returns an empty tuple for a file with no header, and None for a header this cannot read
+    exactly, which then counts as code: anything before the opening --- line, including a byte
+    order mark or blank lines; an opening or closing line with more than ---; no closing line;
+    or a line at the left margin that is not a `key:` line, a `- ` list item, a # comment, or
+    blank, such as a quoted key, a key with a space before its colon, or a YAML merge key.
+    """
+    if not text.startswith("---"):
+        return None if text.lstrip("﻿ \t\n").startswith("---") else ()
+    lines = text.split("\n")
+    if lines[0] != "---":
+        return None
+    end = next((number for number in range(1, len(lines)) if lines[number].startswith("---")), None)
+    if end is None or lines[end] != "---":
+        return None
+    blocks: List[Tuple[str, List[str]]] = []
+    for line in lines[1:end]:
+        if not line.strip() or line.startswith("#"):
+            if blocks and line.strip():
+                blocks[-1][1].append(line.rstrip())
+            continue
+        if line[0] in " \t" or line == "-" or line.startswith("- "):
+            if not blocks:
+                return None  # Text before the first key.
+            blocks[-1][1].append(line.rstrip())
+            continue
+        match = HEADER_KEY.match(line)
+        if not match:
+            return None
+        blocks.append((match.group(1), [line.rstrip()]))
+    fields = []
+    for key, block in blocks:
+        bare = APP_KEY_PREFIX.sub("", key) if app_prefixed else key
+        if bare not in inert:
+            fields.append((key, tuple(block)))
+    return tuple(sorted(fields))
+
+
+def _injected_commands(text: str) -> tuple:
+    """Every !`command` placeholder and every fenced block opened with ```!, in order."""
+    found = list(INLINE_COMMAND.findall(text))
+    lines = text.split("\n")
+    number = 0
+    while number < len(lines):
+        opened = FENCE_OPEN.match(lines[number])
+        number += 1
+        if not opened:
+            continue
+        fence = opened.group(1)
+        block = [lines[number - 1]]
+        while number < len(lines):
+            line = lines[number]
+            block.append(line)
+            number += 1
+            if line.strip().startswith(fence) and not line.strip().strip("`"):
+                break
+        found.append("\n".join(block))
+    return tuple(found)
+
+
+def markdown_code_signature(source: Optional[bytes], inert: Tuple[str, ...], app_prefixed: bool) -> Optional[tuple]:
+    """The parts of a skill's SKILL.md or a subagent definition that make it code, or None when its header cannot be read.
+
+    These are the header fields not in `inert`, each with the lines below it, every
+    {{kit.hook MODULE/HOOK}} placeholder, and every command Claude Code runs when it reads the
+    file: !`command` at a line's start or after whitespace, and fenced blocks opened with ```!.
+    Two versions with the same signature differ only in text. A missing file has the empty
+    signature, so a new or removed file is code when its signature is not empty.
+    """
+    if source is None:
+        return EMPTY_SIGNATURE
+    text = source.decode("utf-8", "replace").replace("\r\n", "\n")
+    header = _header_fields(text, inert, app_prefixed)
+    if header is None:
+        return None
+    return (header, tuple(sorted(AGENT_HOOK_TOKEN.findall(text))), _injected_commands(text))
+
+
+def agent_code_signature(source: Optional[bytes]) -> Optional[tuple]:
+    return markdown_code_signature(source, AGENT_INERT_KEYS, True)
+
+
+def skill_code_signature(source: Optional[bytes]) -> Optional[tuple]:
+    return markdown_code_signature(source, SKILL_INERT_KEYS, False)
+
+
+def is_skill_main(rel: str) -> bool:
+    """Whether a file of a skill is its SKILL.md, whose header and commands the app reads."""
+    return PurePosixPath(rel).name.lower() == "skill.md"
+
+
+def agent_is_code(source: bytes) -> bool:
+    """A subagent definition is code when its signature is not empty or cannot be read; see agent_code_signature."""
+    return agent_code_signature(source) != EMPTY_SIGNATURE
 
 
 def is_code_path(rel: str, kind: str, data: Optional[bytes] = None, executable: bool = False) -> bool:
-    """Code is anything that can run or widen what an agent may do: everything except Markdown text."""
+    """Code is anything that can run or widen what an agent may do: everything except Markdown text.
+
+    A skill's SKILL.md is code when its header has a field outside SKILL_INERT_KEYS or cannot be
+    read, or when it holds a command Claude Code runs; see skill_code_signature.
+    """
     if kind == "hook" or executable:
         return True
     if data is not None and data.startswith(b"#!"):
         return True
     suffix = PurePosixPath(rel).suffix.lower()
+    if kind == "skill" and data is not None and is_skill_main(rel):
+        return skill_code_signature(data) != EMPTY_SIGNATURE
     if kind in ("skill", "file"):
         return suffix not in TEXT_SUFFIXES
     return suffix in CODE_SUFFIXES
 
 
-def agent_is_code(source: bytes) -> bool:
-    """A subagent definition is code when its header can run commands or change permissions."""
-    import re as _re
-    text = source.decode("utf-8", "replace")
-    if "{{kit.hook " in text:
+def change_is_code(kind: str, old_files: Dict[str, FileState], new_files: Dict[str, FileState]) -> bool:
+    """Whether a change to one item, given as its files before and after, changes code.
+
+    A file counts when it was added, removed, or changed, or its executable bit flipped, and it
+    is code on either side by `is_code_path`. A hook is always code and a section never is. A
+    subagent definition, and a skill's SKILL.md, count when the parts that make them code
+    differ; see markdown_code_signature. Settings are judged by `is_code_setting`, not here.
+    """
+    if kind == "hook":
         return True
-    header = text.split("\n---", 1)[0] if text.startswith("---") else ""
-    for key in AGENT_CODE_KEYS:
-        if _re.search(r"^(?:[a-z]+\.)?" + _re.escape(key) + r"\s*:", header, _re.M):
+    if kind == "section":
+        return False
+    for rel in sorted(set(old_files) | set(new_files)):
+        old_data, old_executable = old_files.get(rel, (None, False))
+        new_data, new_executable = new_files.get(rel, (None, False))
+        if old_data == new_data and (old_data is None or old_executable == new_executable):
+            continue
+        if kind == "agent" or (kind == "skill" and is_skill_main(rel)):
+            signature = agent_code_signature if kind == "agent" else skill_code_signature
+            if kind == "skill" and any(data is not None and (executable or data.startswith(b"#!"))
+                                       for data, executable in ((old_data, old_executable), (new_data, new_executable))):
+                return True
+            old_signature, new_signature = signature(old_data), signature(new_data)
+            if old_signature is None or new_signature is None or old_signature != new_signature:
+                return True
+            continue
+        if old_data is not None and is_code_path(rel, kind, old_data, old_executable):
+            return True
+        if new_data is not None and is_code_path(rel, kind, new_data, new_executable):
             return True
     return False
 

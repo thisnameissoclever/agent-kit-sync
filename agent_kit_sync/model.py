@@ -25,8 +25,8 @@ POLICY_DEFAULTS = {
     "approval": "agent",
 }
 POLICY_VALUES = {
-    "skills": ("apply", "ask"),
-    "new_items": ("apply", "ask"),
+    "skills": ("apply", "ask-code", "ask"),
+    "new_items": ("apply", "ask-code", "ask"),
     "code_changes": ("apply", "ask"),
     "other_changes": ("apply", "ask"),
     "outgoing": ("push", "ask-code", "ask"),
@@ -200,7 +200,7 @@ def load_inventory(root: Path) -> Inventory:
     if not isinstance(defaults, dict):
         raise ConfigError(f"{path}: defaults must be a table")
     if defaults.get("skills") is not None and defaults["skills"] not in POLICY_VALUES["skills"]:
-        raise ConfigError(f"{path}: defaults.skills must be apply or ask")
+        raise ConfigError(f"{path}: defaults.skills must be one of {', '.join(POLICY_VALUES['skills'])}")
     problems = repository_policy_problems(data.get("policy"))
     if problems:
         raise ConfigError(f"{path}: " + "; ".join(problems))
@@ -404,7 +404,7 @@ def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
         policy["skills"] = repository_skills
         sources["skills"] = "config repo kit.toml defaults.skills"
     elif repository_skills is not None:
-        problems.append(f"kit.toml sets defaults.skills to {repository_skills!r}, which is not apply or ask, so it is ignored.")
+        problems.append(f"kit.toml sets defaults.skills to {repository_skills!r}, which is not one of {', '.join(POLICY_VALUES['skills'])}, so it is ignored.")
     for key, value in rows.items():
         if key in POLICY_VALUES and value not in POLICY_VALUES[key]:
             raise ConfigError(f"{path}: policy {key} must be one of {', '.join(POLICY_VALUES[key])}")

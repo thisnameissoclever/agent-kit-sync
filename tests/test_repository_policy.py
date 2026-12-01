@@ -348,26 +348,28 @@ class RepositoryPolicySyncTests(TwoMachines):
         # ...and the next run, which starts from the fetched kit.toml, uses the repository's row.
         self.assertEqual(self.one_run_update_policy(a, offline=False), "apply")
 
-    def test_a_hook_removal_follows_other_changes_not_code_changes(self):
+    def test_a_hook_removal_follows_code_changes_and_a_section_removal_follows_other_changes(self):
         hook = ('[[hooks]]\nname = "guard"\nfile = "hooks/guard.py"\nevents = ["pre_tool_use"]\ntests = ["hooks/test_guard.py"]\n')
-        self.seed_files({"kit.toml": kit(), "modules/work/module.toml": sections("one") + hook,
-                         "modules/work/sections/one.md": "Rule one.\n", "modules/work/hooks/guard.py": "import sys\nsys.exit(0)\n",
-                         "modules/work/hooks/test_guard.py": "import sys\nsys.exit(0)\n"})
-        held_here = self.machine("held", policy=dict(ASK, new_items="apply", other_changes="ask", code_changes="apply"))
-        removed_here = self.machine("removed", policy=dict(ASK, new_items="apply", other_changes="apply", code_changes="ask"))
+        self.seed_files({"kit.toml": kit(), "modules/work/module.toml": sections("one", "two") + hook,
+                         "modules/work/sections/one.md": "Rule one.\n", "modules/work/sections/two.md": "Rule two.\n",
+                         "modules/work/hooks/guard.py": "import sys\nsys.exit(0)\n", "modules/work/hooks/test_guard.py": "import sys\nsys.exit(0)\n"})
+        held_here = self.machine("held", policy=dict(ASK, new_items="apply", other_changes="apply", code_changes="ask"))
+        removed_here = self.machine("removed", policy=dict(ASK, new_items="apply", other_changes="ask", code_changes="apply"))
         for machine in (held_here, removed_here):
             engine, report = machine.sync()
             self.assertEqual(report.errors, [])
             self.assertIn("guard", [h["name"] for h in engine.index.hooks])
-        self.seed_files({"modules/work/module.toml": sections("one")}, "remove the hook")
+        self.seed_files({"modules/work/module.toml": sections("one")}, "remove the hook and a section")
         engine, report = held_here.sync()
         self.assertEqual(report.errors, [])
         self.assertEqual([(h["kind"], h["item_key"]) for h in engine.held.all()], [("removal", "work/guard")])
         self.assertIn("guard", [h["name"] for h in engine.index.hooks])
+        self.assertNotIn("Rule two.", held_here.read(".claude", "CLAUDE.md"))
         engine, report = removed_here.sync()
         self.assertEqual(report.errors, [])
-        self.assertEqual(engine.held.all(), [])
+        self.assertEqual([(h["kind"], h["item_key"]) for h in engine.held.all()], [("removal", "work/two")])
         self.assertNotIn("guard", [h["name"] for h in engine.index.hooks])
+        self.assertIn("Rule two.", removed_here.read(".claude", "CLAUDE.md"))
 
     def test_one_run_uses_the_machine_row_when_the_machine_ignores_the_repository(self):
         self.seed_work(["one"], {"tool_updates": "apply"})

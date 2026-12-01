@@ -93,6 +93,9 @@ def _edit(layout, machine, index, entry, choice):
     item_key = entry["item_key"]
     module, _item = item_key.split("/", 1)
     root = _module_root(layout, module)
+    if choice == "approve" and entry.get("deletes_item"):
+        _delete_from_config(layout, index, item_key)
+        return f"Approved deleting {item_key}; it is deleted from the config repo, and the next sync commits and pushes the deletion."
     if choice in ("approve",):
         for number, rel in entry.get("sources", {}).items():
             blob = Held(layout).blob(entry, number)
@@ -179,6 +182,16 @@ def _deletion(layout, machine, index, entry, choice):
         data.setdefault("overrides", {})[item_key] = {"kind": "disable"}
         atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"))
         return f"{item_key} is disabled on this machine and stays everywhere else."
+    _delete_from_config(layout, index, item_key)
+    return f"{item_key} is deleted from the config repo; every machine removes it at its next sync."
+
+
+def _delete_from_config(layout, index, item_key: str) -> None:
+    """Delete an item from the config repo checkout, for the next sync to commit and push.
+
+    The item is also forgotten here, so the next sync removes its copies on this machine as a
+    deletion this machine made, instead of holding it as a removal that came from the config repo.
+    """
     from .engine import Engine
     engine = Engine(layout)
     _inv, modules = engine.load_modules()
@@ -187,7 +200,7 @@ def _deletion(layout, machine, index, entry, choice):
         raise Refused(f"{item_key} comes with agent-kit-sync, so it cannot be deleted everywhere; choose restore or disable-here.")
     if module is not None and item is not None:
         engine._delete_item(module, item)
-    return f"{item_key} is deleted from the config repo; every machine removes it at its next sync."
+    index.items.pop(item_key, None)
 
 
 def _merge(layout, machine, index, entry, choice):

@@ -5,7 +5,7 @@ from __future__ import annotations
 import fnmatch
 import os
 from pathlib import Path, PurePosixPath
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 from . import gitops
 from .fsutil import is_executable, read_or_none
@@ -27,11 +27,20 @@ def ignored(rel: str, patterns) -> bool:
 
 
 class Tree:
-    """Files under one root, read from disk."""
+    """Files under one root, read from disk.
+
+    `own_ignore` is the `ignore` list of the module version this tree's files come from. When it is
+    set, `files` uses it in place of the list a caller passes, so an older version of an item, such
+    as one held for approval or pinned, keeps the files its own module.toml listed for it.
+    """
 
     def __init__(self, root: Path):
         self.root = Path(root)
         self.commit: Optional[str] = None
+        self.own_ignore: Optional[Tuple[str, ...]] = None
+
+    def _ignore(self, ignore) -> Sequence[str]:
+        return self.own_ignore if self.own_ignore is not None else ignore
 
     def read(self, rel: str) -> Optional[bytes]:
         return read_or_none(self.root / rel)
@@ -41,6 +50,7 @@ class Tree:
 
     def files(self, rel_dir: str, ignore=()) -> List[Tuple[str, bool]]:
         """Return (path relative to rel_dir, executable) for each file, in sorted order."""
+        ignore = self._ignore(ignore)
         base = self.root / rel_dir
         found = []
         if not base.is_dir():
@@ -85,5 +95,6 @@ class CommitTree(Tree):
         return False
 
     def files(self, rel_dir: str, ignore=()) -> List[Tuple[str, bool]]:
+        ignore = self._ignore(ignore)
         entries = gitops.ls_tree(self.repo, self.commit, self._path(rel_dir))
         return sorted((rel, mode == "100755") for mode, rel in entries if mode != "120000" and not ignored(rel, ignore))
