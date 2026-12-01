@@ -46,6 +46,7 @@ ALERT_KEYS = {
     "edit": "held:{item_key}", "outgoing": "held:{item_key}", "setting": "setting:{setting_key}",
     "incoming": "incoming:{item_key}", "new-item": "incoming:{item_key}", "removal": "incoming:{item_key}",
     "collision": "collision:{app}|{item_key}", "deletion": "deletions", "checkout-edit": "checkout:{path}",
+    "memory-edit": "memory-edit", "memory-deletion": "memory-deletion",
 }
 
 
@@ -241,10 +242,18 @@ def _collision(layout, machine, index, entry, choice):
     return "Use agent-kit-sync add with the existing file to replace or merge the config repo's version, then resolve this again with config-replaces-local."
 
 
+def _memory(layout, machine, index, entry, choice):
+    """A shared memory edit that was not carried back, or a rule kept although one copy lost it. The entry
+    files are the section's source and already hold what is installed, so discarding changes nothing else."""
+    if entry["kind"] == "memory-deletion":
+        return "Closed the notice; the rule stays. agent-kit-sync forget ID removes a rule everywhere."
+    return "Discarded the saved edit to the shared memory section."
+
+
 HANDLERS = {
     "edit": _edit, "outgoing": _edit, "setting": _setting, "incoming": _incoming, "new-item": _incoming, "removal": _incoming,
     "deletion": _deletion, "merge-conflict": _merge, "edit-conflict": _edit_conflict, "collision": _collision,
-    "checkout-edit": _checkout_edit,
+    "checkout-edit": _checkout_edit, "memory-edit": _memory, "memory-deletion": _memory,
 }
 
 

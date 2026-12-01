@@ -312,7 +312,7 @@ A local module has the same layout as any module, lives in `~/.agent-kit-sync/lo
 
 `agent-kit-sync remember "RULE"` adds a rule to a shared memory section that every app on every machine reads. `agent-kit-sync forget ID` removes one. Each app's own project memory stays on its machine.
 
-Each rule is a file named by its ID in the config repo's `modules/shared-memory/entries` folder, and the section is built from those files. To change a rule, edit its file there, or edit its line in an installed copy of the section; the next sync writes the change into the entry file, builds the section again, and installs it everywhere. An edit to the installed section that is not a list of rules, each ending in its ID, is saved as a held change, and the section is built again from the entry files.
+Each rule is a file named by its ID in the config repo's `modules/shared-memory/entries` folder, and every installed copy of the section is built from those files. To change a rule, edit its file there, or edit its line in an installed copy of the section; the next sync writes the change into the entry file and installs it everywhere. A change to an entry file that arrives from the config repo follows the same policy as any other change from it. `forget` removes a rule: a rule deleted from one installed copy while another copy on the machine still has it is kept. An edit to an installed copy that is not a list of rules, each ending in its ID, is saved as a held change, and that copy is written again from the entry files. The section's own file, `sections/entries.md`, is built from the entry files for older versions of agent-kit-sync, so edit the entry files instead.
 
 ## Updates to agent-kit-sync itself
 

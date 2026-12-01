@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
-from . import render
+from . import memory, render
 from .model import Inventory, Item, Machine, Module, module_applies
 from .paths import Layout, antigravity_plugin_dir, os_name
 from .tree import Tree
@@ -370,7 +370,14 @@ class Planner:
             if app not in ("cursor", "antigravity") and app not in INSTRUCTION_FILES:
                 continue
             rel = dict(item.data.get("variants", {})).get(app, item.data["file"])
-            raw = replace if replace is not None else tree.read(rel)
+            if replace is None and memory.is_memory_item(module.name, item):
+                # Built from the entry files of the tree being installed, never from the section file.
+                try:
+                    raw = memory.render(memory.tree_entries(tree)).encode("utf-8")
+                except UnicodeDecodeError as error:
+                    raise render.RenderError(f"a shared memory entry file is not UTF-8 text: {error}") from None
+            else:
+                raw = replace if replace is not None else tree.read(rel)
             if raw is None:
                 raise render.RenderError(f"section {item.name} file {rel} is missing")
             text = render.render_text(raw.decode("utf-8"), self._values(module, app)).text

@@ -1,27 +1,26 @@
 """Shared memory: rules that apply on every machine, one per file in the shared-memory module.
 
-Each rule is a file in the module's `entries` folder, named by its id. The module's one section,
-`sections/entries.md`, lists every rule and is built from those files; it is the text each app
-installs. `remember` and `forget` change the entry files and build the section again, and so does
-a sync when an entry file changed in the config repo checkout. An edit made to the installed
-section is carried back to the section file like any section edit, and the sync then writes it
-into the entry files it changed, so the entry files always hold every rule.
+Each rule is a file in the module's `entries` folder, named by its id. The section every app
+installs is built from those files: the planner renders it from the entry files of the tree it
+installs, so the entry files are the section's source, and a change to one reaches every
+installed copy however it arrives, under the same policy as any change to an item. The module's
+`sections/entries.md` holds the same text for versions of agent-kit-sync that read it; a sync
+builds it again whenever it differs, and never treats it as a source. An edit made to an
+installed copy is carried back rule by rule into the entry files.
 """
 
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Dict, List, Optional
+from pathlib import Path, PurePosixPath
+from typing import Dict, Iterable, List, Optional
 
 MODULE = "shared-memory"
 SECTION = "entries"
 SECTION_FILE = "sections/entries.md"
 ENTRIES_DIR = "entries"
 HEADER = "## Shared memory\n\nRules learned on any machine that apply everywhere. Add one with `{{kit.cli}} remember \"TEXT\"`.\n"
-_RULE = re.compile(r"(?P<text>.+) \((?P<id>[A-Za-z0-9._-]+)\)", re.S)
-NEW_ID = re.compile(r"\d{8}-[0-9a-f]{6}")   # the ids `remember` gives; a list item may add an entry only with one
+NEW_ID = re.compile(r"\d{8}-[0-9a-f]{6}")   # the ids `remember` gives; a rule added in an installed copy needs one
 
 
 def module_rel() -> str:
@@ -34,6 +33,17 @@ def section_rel() -> str:
 
 def entries_rel() -> str:
     return f"{module_rel()}/{ENTRIES_DIR}"
+
+
+def entry_rel(entry_id: str) -> str:
+    """An entry's path inside the module."""
+    return f"{ENTRIES_DIR}/{entry_id}.md"
+
+
+def is_memory_item(module_name: str, item) -> bool:
+    """Whether `item` is the shared memory section, whose text is built from the entry files."""
+    return (module_name == MODULE and item.kind == "section" and item.data.get("file") == SECTION_FILE
+            and not item.data.get("variants"))
 
 
 def plain(text: str) -> str:
@@ -49,85 +59,58 @@ def render(entries: Dict[str, str]) -> str:
     return "".join(parts)
 
 
-def parse(text: str) -> Optional[Dict[str, str]]:
-    """The entries a section text lists, by id, or None when the text is not a list of rules.
+def parse(text: str, header: str, known: Iterable[str]) -> Optional[Dict[str, str]]:
+    """The rules a section text lists, by id, or None when the text is not `header` and a list of rules.
 
-    The text must be the header followed only by list items that each end in an entry id, in
-    the form `render` writes; any other text, a list item with no id, or one id listed twice
-    cannot be written back to entry files. The order of the list items does not matter.
+    Each rule is a list item ending in ` (ID)`, where ID is one of `known` or has the form `remember`
+    gives. A rule's text may hold blank lines and list items of its own: it ends at the first id that
+    is followed by the next rule or by the end of the text. The order of the rules does not matter.
+    For every entry whose text does not itself end a line with a known id before a list item,
+    `parse(render(entries), HEADER, entries)` gives back the entries.
     """
     text = text.replace("\r\n", "\n")
-    if not text.startswith(HEADER):
+    header = header.replace("\r\n", "\n")
+    if not text.startswith(header):
         return None
-    rest = text[len(HEADER):]
+    rest = text[len(header):]
     if not rest:
         return {}
-    if not rest.startswith("\n- ") or not rest.endswith("\n"):
-        return None
+    ids = sorted(set(known), key=len, reverse=True)
+    choices = "|".join([re.escape(entry_id) for entry_id in ids] + [NEW_ID.pattern])
+    marker = re.compile(r" \((" + choices + r")\)\n(?=\n- |\Z)")
     found: Dict[str, str] = {}
-    for part in rest[len("\n- "):-1].split("\n\n- "):
-        match = _RULE.fullmatch(part)
-        if match is None or match.group("id") in found or not match.group("text").strip():
+    position = 0
+    while position < len(rest):
+        if not rest.startswith("\n- ", position):
             return None
-        found[match.group("id")] = match.group("text")
-    if "".join(f"\n- {value} ({key})\n" for key, value in found.items()) != rest:
-        return None
-    return {key: plain(value) for key, value in found.items()}
+        match = marker.search(rest, position + len("\n- ") - 1)
+        if match is None:
+            return None
+        entry_id = match.group(1)
+        if entry_id in found:
+            return None
+        found[entry_id] = rest[position + len("\n- "):match.start()]
+        position = match.end()
+    return {entry_id: plain(value) for entry_id, value in found.items()}
+
+
+def entry_files(tree) -> List[str]:
+    """The entry files of a module tree, as paths inside the module, in id order."""
+    return [f"{ENTRIES_DIR}/{rel}" for rel, _executable in tree.files(ENTRIES_DIR) if "/" not in rel and rel.endswith(".md")]
+
+
+def tree_entries(tree) -> Dict[str, str]:
+    """The entries of a module tree, by id. Raises UnicodeDecodeError for an entry that is not UTF-8."""
+    found: Dict[str, str] = {}
+    for rel in entry_files(tree):
+        data = tree.read(rel)
+        if data is not None:
+            found[PurePosixPath(rel).stem] = plain(data.decode("utf-8"))
+    return found
 
 
 def read_entries(folder: Path) -> Dict[str, str]:
-    """The entry files in `folder`, by id, with their text as `render` lists it."""
+    """The entry files in `folder`, by id."""
     if not folder.is_dir():
         return {}
     return {path.stem: plain(path.read_text(encoding="utf-8")) for path in sorted(folder.glob("*.md")) if path.is_file()}
-
-
-@dataclass
-class Reconciled:
-    entries: Dict[str, str]                  # every entry after the sync, by id
-    section: str                             # the section text built from them
-    unmatched: bool = False                  # the edited section had changes that could not be written to entry files
-    written: List[str] = field(default_factory=list)   # ids whose entry file the section edit changed or added
-    removed: List[str] = field(default_factory=list)   # ids whose entry file the section edit removed
-
-
-def reconcile(work_entries: Dict[str, str], head_entries: Dict[str, str],
-              work_section: Optional[str], head_section: Optional[str]) -> Reconciled:
-    """Bring the entry files and the section together after local edits to either.
-
-    `work_*` are the checkout's files and `head_*` the last commit's. A list item edited, added, or
-    removed in the section changes its entry file, unless that entry file was also edited: then the
-    entry file is kept, and the section edit counts as unmatched unless both made the same change.
-    A section edit that is not a list of rules is unmatched as a whole. The section is then built
-    from the entries, so every entry file edit reaches it.
-    """
-    entries = dict(work_entries)
-    result = Reconciled(entries, "")
-    edited_section = work_section is not None and (head_section is None or work_section.replace("\r\n", "\n") != head_section.replace("\r\n", "\n"))
-    if edited_section:
-        edited = parse(work_section)
-        if edited is None:
-            result.unmatched = True
-        else:
-            base = parse(head_section) if head_section is not None else None
-            if base is None:
-                base = head_entries
-            for entry_id in sorted(set(edited) | set(base)):
-                wanted = edited.get(entry_id)
-                if wanted == base.get(entry_id):
-                    continue  # This list item was not edited.
-                if work_entries.get(entry_id) != head_entries.get(entry_id):
-                    if wanted != work_entries.get(entry_id):
-                        result.unmatched = True  # Its entry file was edited too, differently: the file wins.
-                    continue
-                if wanted is not None and entry_id not in base and entry_id not in work_entries and not NEW_ID.fullmatch(entry_id):
-                    result.unmatched = True  # A new list item whose parentheses hold no entry id.
-                    continue
-                if wanted is None:
-                    if entries.pop(entry_id, None) is not None:
-                        result.removed.append(entry_id)
-                elif wanted != work_entries.get(entry_id):
-                    entries[entry_id] = wanted
-                    result.written.append(entry_id)
-    result.section = render(entries)
-    return result

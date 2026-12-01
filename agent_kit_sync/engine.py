@@ -75,6 +75,8 @@ def item_fingerprint(module: Module, item: Item, tree: Tree) -> str:
 
 def item_source_files(module: Module, item: Item, tree: Tree) -> List[str]:
     data = item.data
+    if item.kind == "section" and memory.is_memory_item(module.name, item):
+        return memory.entry_files(tree)  # The section file is built output; see memory.
     if item.kind == "section":
         return [data["file"]] + sorted(dict(data.get("variants", {})).values())
     if item.kind == "skill":
@@ -89,6 +91,23 @@ def item_source_files(module: Module, item: Item, tree: Tree) -> List[str]:
         found = tree.files(base, module.ignore)
         return [f"{base}/{rel}" for rel, _x in found] if found else [base]
     return []
+
+
+def legacy_memory_fingerprint(module: Module, item: Item, tree: Tree) -> Optional[str]:
+    """The fingerprint versions before memory.py gave the shared memory section, from its section file,
+    or None when that file is not the text its entry files build, so it describes another version."""
+    section = tree.read(item.data["file"])
+    try:
+        built = memory.render(memory.tree_entries(tree)).encode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    if section is None or section.replace(b"\r\n", b"\n") != built:
+        return None
+    digest = hashlib.sha256(json.dumps(item.data, sort_keys=True, default=str).encode("utf-8"))
+    digest.update(item.data["file"].encode("utf-8") + b"\0")
+    digest.update(section)
+    digest.update(b"\1" if tree.executable(item.data["file"]) else b"\0")
+    return digest.hexdigest()
 
 
 def item_is_code(module: Module, item: Item, tree: Tree) -> bool:
@@ -178,11 +197,7 @@ class Engine:
         if changes:
             self.carry_modules = modules
             self.carry_back(modules, changes)
-        unmatched_memory = self.reconcile_memory()
         self.commit_local("Sync edits from " + self.machine.name)
-        if unmatched_memory:
-            # After the commit, which closes the alert of every checkout file it commits.
-            self.alerts.raise_(f"checkout:{memory.section_rel()}", unmatched_memory, "agent-kit-sync held")
         modules = self._load_or_alert()
         if modules is None:
             return self._finish()
@@ -547,7 +562,10 @@ class Engine:
             if module is None or item is None:
                 continue
             try:
-                self._carry_item(module, item, item_changes)
+                if memory.is_memory_item(module.name, item):
+                    self._carry_memory(module, item, item_changes)
+                else:
+                    self._carry_item(module, item, item_changes)
             except (render.RenderError, sections.MarkerError, settings.SettingsError, UnicodeDecodeError) as error:
                 self._hold_edit(module, item, item_changes, f"agent-kit-sync could not carry this edit back exactly: {error}")
 
@@ -914,7 +932,10 @@ class Engine:
         text = manifest.read_text(encoding="utf-8")
         atomic_write(manifest, tomledit.remove_entry(text, array, item.name).encode("utf-8"))
         tree = Tree(module.root)
-        for rel in item_source_files(module, item, tree):
+        # The shared memory section's entry files stay: `forget` removes a rule, and the next `remember`
+        # lists the section again with every rule.
+        sources = [item.data["file"]] if memory.is_memory_item(module.name, item) else item_source_files(module, item, tree)
+        for rel in sources:
             target = module.root / Path(*PurePosixPath(rel).parts)
             if target.exists():
                 target.unlink()
@@ -926,71 +947,265 @@ class Engine:
 
     # ------------------------------------------------------------ shared memory
 
-    def reconcile_memory(self) -> Optional[str]:
-        """Bring the shared memory entry files and their section together before the commit.
+    def _carry_memory(self, module: Module, item: Item, changes: List[LocalChange]) -> None:
+        """Carry edits of installed copies of the shared memory section back, rule by rule, into its entry files.
 
-        The section `sections/entries.md` is built from the entry files, which are not the source of
-        any item, so an entry file edited, added, or deleted in the checkout changes nothing installed
-        until the section is built again. An edit carried back from an installed copy of the section
-        is written into the entry files it changed. Only uncommitted changes in the checkout count:
-        they are this machine's own, as in `commit_local`, so a commit from another machine is left
-        to the policy for changes from the config repo.
-
-        Returns the alert to raise after the commit when part of an edit to the section could not be
-        written to entry files; that edit is saved as a held change, and the section is set back.
+        Each copy's edit is read as the rules its old text and its edited text list, so only the rules
+        changed in that copy reach the entry files, whatever happened to the checkout since the copy was
+        written. A rule whose entry file changed differently keeps the entry file's text. A rule missing
+        from one copy while another copy on this machine still has it stays, as a section's block does;
+        `forget` removes a rule everywhere. An edit that is not a list of rules is saved, and its copy
+        is written again from the entry files.
         """
-        if not (self.checkout / ".git").exists():
-            return None
+        edits = [change for change in changes if change.kind == "section-edit"]
+        if not edits:
+            self._carry_item(module, item, changes)  # Whole blocks deleted, as for any section.
+            return
+        for change in changes:
+            if change.kind != "setting":
+                self.carried[change.copy_key] = change.found if change.found is not None else (sha256(change.new) if change.new is not None else None)
+                if change.new is not None:
+                    self.carried_text[change.copy_key] = sha256(change.new)
+        tree = Tree(module.root)
+        work = memory.tree_entries(tree)
+        known = set(work)
+        head = gitops.head(self.checkout) if not module.local and (self.checkout / ".git").exists() else None
+        if head:
+            committed = CommitTree(self.checkout, head, module.root.relative_to(self.checkout).as_posix())
+            known |= {PurePosixPath(rel).stem for rel in memory.entry_files(committed)}
+        proposals: Dict[str, List[Tuple[LocalChange, Optional[str], str, str]]] = {}   # rule: (copy, text before, source, text after)
+        removals: Dict[str, List[Tuple[LocalChange, str]]] = {}                         # rule: (copy, text before)
+        unread: List[Tuple[LocalChange, str]] = []                                     # copies whose edit was not carried back, and why
+        values_by_app = {}
+        for change in sorted(edits, key=lambda c: (stat_signature(c.path) or [0, 0])[1] if c.path else 0):
+            values = values_by_app[change.app] = values_for(self.layout, self.machine, module.name, change.app, self._hook_commands(module))
+            prepend, new_base, append = sections.split_local(change.new.decode("utf-8"))
+            self._update_local_text(module.name, item.name, prepend, append)
+            _p, old_base, _a = sections.split_local(self.index.blocks[change.copy_key].get("content", ""))
+            header = render.render_text(memory.HEADER, values).text
+            before_rules = memory.parse(old_base, header, known)
+            after_rules = memory.parse(new_base, header, known | set(before_rules or {}))
+            if before_rules is None:
+                unread.append((change, "agent-kit-sync cannot read the copy it wrote there as a list of rules"))
+                continue
+            if after_rules is None:
+                unread.append((change, "the edited section is not the header followed by rules that each end in their entry id"))
+                continue
+            found_here: List[Tuple[str, Tuple[LocalChange, Optional[str], str, str]]] = []
+            problem = None
+            for entry_id in sorted(set(before_rules) | set(after_rules)):
+                before, after = before_rules.get(entry_id), after_rules.get(entry_id)
+                if before == after:
+                    continue
+                if after is None:
+                    removals.setdefault(entry_id, []).append((change, before))
+                    continue
+                if "\n\n- " in after and "\n\n- " not in (before or ""):
+                    problem = f"rule {entry_id} gained a list item that does not end in an entry id of its own"
+                    break
+                source = "".join(render.reverse_paths(line, values) for line in after.splitlines(keepends=True))
+                if render.render_text(source, values).text != after:
+                    problem = f"rule {entry_id} cannot be written so that it renders as edited"
+                    break
+                found_here.append((entry_id, (change, before, source, after)))
+            if problem:
+                for entry_id in list(removals):
+                    removals[entry_id] = [pair for pair in removals[entry_id] if pair[0] is not change]
+                    if not removals[entry_id]:
+                        del removals[entry_id]
+                unread.append((change, problem))
+                continue
+            for entry_id, proposal in found_here:
+                proposals.setdefault(entry_id, []).append(proposal)
+
+        def rendered(entry_id: str, app: str) -> Optional[str]:
+            text = work.get(entry_id)
+            return None if text is None else render.render_text(text, values_by_app[app]).text
+
+        new_files: Dict[str, Optional[bytes]] = {}
+        conflicts: List[Tuple[LocalChange, LocalChange]] = []            # (the copy's edit held, the copy's edit kept)
+        differing: Dict[str, List[Tuple[str, bool]]] = {}                # copy key: (rule, whether its entry file is gone)
+        by_key = {change.copy_key: change for change in edits}
+        for entry_id, group in sorted(proposals.items()):
+            change, before, source, after = group[-1]
+            conflicts.extend((other[0], change) for other in group[:-1] if other[2] != source)
+            current = rendered(entry_id, change.app)
+            if current == after:
+                continue  # The entry file already says this.
+            if current != before:
+                differing.setdefault(change.copy_key, []).append((entry_id, current is None))
+                continue
+            new_files[memory.entry_rel(entry_id)] = (source + "\n").encode("utf-8")
+        guarded: List[Tuple[str, List[str], List[str]]] = []             # (rule, apps whose copy lost it, apps whose copy has it)
+        for entry_id, group in sorted(removals.items()):
+            if entry_id in proposals or entry_id not in work:
+                continue  # Another copy's edit of the rule wins over its removal, or it is already gone.
+            change, before = group[-1]
+            if rendered(entry_id, change.app) != before:
+                differing.setdefault(change.copy_key, []).append((entry_id, False))
+                continue
+            lost = sorted({pair[0].app for pair in group})
+            kept = self._memory_copies_with(module, item, entry_id, set(lost))
+            if kept:
+                guarded.append((entry_id, lost, kept))
+                continue
+            new_files[memory.entry_rel(entry_id)] = None
+        for change, why in unread:
+            self._hold_memory_edit(change.app, change.new or b"",
+                                   f"The edit to the {self._app_label(change.app)} copy of the shared memory section in {change.path} was not carried back, because {why}. "
+                                   f"That copy was written again from the entry files in {memory.entries_rel()}, and the edit is saved here. "
+                                   "Add a rule with agent-kit-sync remember, change a rule in its entry file, or remove one with agent-kit-sync forget.")
+        for copy_key, rules in sorted(differing.items()):
+            change = by_key[copy_key]
+            listed = "; ".join(f"rule {entry_id}, whose entry file was {'removed' if gone else 'changed'}" for entry_id, gone in rules)
+            self._hold_memory_edit(change.app, change.new or b"",
+                                   f"The {self._app_label(change.app)} copy of the shared memory section in {change.path} and the entry files in {memory.entries_rel()} "
+                                   f"changed the same rules differently before one sync: {listed}. The entry files were kept for those rules, and the copy's edit is saved here; "
+                                   "copy what you need from it into the entry file.")
+        for change, kept in conflicts:
+            self.held.add(f"edit-conflict:{change.copy_key}", "edit-conflict", f"Two copies of {item.key} on this machine were edited differently before a sync. The {self._app_label(kept.app)} edit was kept; this one, from {self._app_label(change.app)}, is saved here.", ["discard", "use-this"], {"edited": change.new or b""}, item_key=item.key)
+        for entry_id, lost, kept in guarded:
+            self._hold_memory_deletion(entry_id,
+                                       f"Rule {entry_id} is missing from the {' and '.join(self._app_label(app) for app in lost)} copy of the shared memory section, "
+                                       f"but the {' and '.join(self._app_label(app) for app in kept)} copy on this machine still has it, so it was kept and written back. "
+                                       f"Something may have rewritten that file. To remove the rule everywhere, run agent-kit-sync forget {entry_id}.")
+        if not new_files:
+            return
+        problems = self._check_sources(module, item, new_files, tree)
+        if problems:
+            self._hold_edit(module, item, edits, "This edit failed agent-kit-sync's checks: " + "; ".join(str(p) for p in problems[:5]), new_files)
+            return
+        if not module.local and self._outgoing_held(module, item, tree, new_files):
+            self._hold_edit(module, item, edits, "This machine's policy holds edits like this one before they leave it.", new_files, outgoing=True)
+            return
+        for source_rel, data in new_files.items():
+            target = module.root / Path(*PurePosixPath(source_rel).parts)
+            if data is None:
+                remove_file(target)
+            else:
+                atomic_write(target, data)
+        self.report.edits.append(item.key)
+
+    def _memory_copies_with(self, module: Module, item: Item, entry_id: str, lost: Set[str]) -> List[str]:
+        """The apps, other than `lost`, whose copy of the shared memory section on this machine still has a rule,
+        or may: an instruction file whose markers do not pair up counts, as it does for a section's block."""
+        from . import antigravity_rules, cursor_rules
+        marker = f" ({entry_id})\n"
+        found: List[str] = []
+        for app, path in sorted(self._instruction_paths().items()):
+            if app in lost or app not in module.apps:
+                continue
+            raw = read_or_none(path)
+            if raw is None:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            try:
+                block = sections.extract(text).get(item.key)
+            except sections.MarkerError:
+                if item.key in sections.marker_keys(text):
+                    found.append(app)
+                continue
+            if block is not None and marker in block.replace("\r\n", "\n"):
+                found.append(app)
+        for app, folder in sorted(self._rule_folders().items()):
+            if app in lost or app not in module.apps or not folder.is_dir():
+                continue
+            prefix = (cursor_rules if app == "cursor" else antigravity_rules).PREFIX + f"{module.name}--{item.name}"
+            for path in sorted(folder.iterdir()):
+                data = read_or_none(path) if path.name.startswith(prefix) else None
+                if data is not None and marker.encode("utf-8") in data.replace(b"\r\n", b"\n"):
+                    found.append(app)
+                    break
+        return found
+
+    def _hold_memory_edit(self, where: str, edited: bytes, summary: str) -> None:
+        """Save an edit to the shared memory section that was not carried back. It offers only discard: the
+        entry files are the section's source, so the saved text is for copying from."""
+        entry = self.held.add(f"memory-edit:{where}", "memory-edit", summary, ["discard"], {"edited": edited},
+                              item_key=f"{memory.MODULE}/{memory.SECTION}", app=where)
+        if entry["id"] not in self.report.held:
+            self.report.held.append(entry["id"])
+        self.alerts.raise_("memory-edit", f"agent-kit-sync held an edit to the shared memory section. {summary}", "agent-kit-sync held")
+
+    def _hold_memory_deletion(self, entry_id: str, summary: str) -> None:
+        entry = self.held.add(f"memory-deletion:{entry_id}", "memory-deletion", summary, ["discard"],
+                              item_key=f"{memory.MODULE}/{memory.SECTION}", path=memory.entry_rel(entry_id))
+        if entry["id"] not in self.report.held:
+            self.report.held.append(entry["id"])
+        held = [e for e in self.held.all() if e["kind"] == "memory-deletion"]
+        message = summary if len(held) == 1 else (f"agent-kit-sync kept {len(held)} shared memory rules that are missing from one copy on this machine "
+                                                   "while another copy still has them. Run agent-kit-sync held to see them; agent-kit-sync forget ID removes a rule everywhere.")
+        self.alerts.raise_("memory-deletion", message, "agent-kit-sync held")
+
+    def _memory_module_root(self) -> Optional[Path]:
+        """The config repo's shared memory module folder, when its manifest lists the shared memory section."""
         root = self.checkout / "modules" / memory.MODULE
         try:
             listed = toml.load_file(root / "module.toml").get("sections", [])
         except (OSError, UnicodeDecodeError, toml.TOMLDecodeError):
-            return None  # No shared memory module here, or one the load step reports.
-        if not any(isinstance(entry, dict) and entry.get("file") == memory.SECTION_FILE for entry in listed):
+            return None  # No shared memory here, or a manifest that loading the config repo reports.
+        if not isinstance(listed, list) or not any(isinstance(entry, dict) and entry.get("file") == memory.SECTION_FILE and not entry.get("variants") for entry in listed):
             return None
-        prefix = memory.module_rel() + "/"
-        if not any(entry[3:].startswith(prefix) or entry.startswith(prefix) for entry in gitops.status_porcelain(self.checkout)):
-            return None
-        head = gitops.head(self.checkout)
-        folder = root / memory.ENTRIES_DIR
-        section_path = root / Path(*PurePosixPath(memory.SECTION_FILE).parts)
+        return root
+
+    def _built_memory_section(self, root: Path) -> Optional[bytes]:
         try:
-            work_entries = memory.read_entries(folder)
-            head_entries: Dict[str, str] = {}
-            for _mode, rel in (gitops.ls_tree(self.checkout, head, memory.entries_rel()) if head else []):
-                data = gitops.show(self.checkout, head, f"{memory.entries_rel()}/{rel}") if "/" not in rel and rel.endswith(".md") else None
-                if data is not None:
-                    head_entries[rel[:-len(".md")]] = memory.plain(data.decode("utf-8"))
-            raw = read_or_none(section_path)
-            head_raw = gitops.show(self.checkout, head, memory.section_rel()) if head else None
-            work_section = raw.decode("utf-8") if raw is not None else None
-            head_section = head_raw.decode("utf-8") if head_raw is not None else None
-        except (OSError, UnicodeDecodeError) as error:
-            self.alerts.raise_("shared-memory", f"agent-kit-sync could not read the shared memory entries in {folder}, so it did not build their section again: {error}", "agent-kit-sync status")
-            return None
-        self.alerts.close("shared-memory")
-        same_section = (work_section or "").replace("\r\n", "\n") == (head_section or "").replace("\r\n", "\n")
-        if work_entries == head_entries and same_section:
-            return None  # Only another file of the module changed, or a change that was set back.
-        result = memory.reconcile(work_entries, head_entries, work_section, head_section)
-        for entry_id in result.written:
-            atomic_write(folder / f"{entry_id}.md", (result.entries[entry_id] + "\n").encode("utf-8"))
-        for entry_id in result.removed:
-            remove_file(folder / f"{entry_id}.md")
-        built = result.section.encode("utf-8")
-        if raw is None or raw.replace(b"\r\n", b"\n") != built:
-            atomic_write(section_path, built)
-        if not result.unmatched:
-            return None
-        path = memory.section_rel()
-        self._hold_checkout_file(path, f"An edit to the installed shared memory section could not be written to its entry files in {memory.entries_rel()}, so the section was built again from them. The edited section is saved here.", raw, built)
-        held = next((entry for entry in self.held.all() if entry.get("key") == f"checkout:{path}"), None)
-        if held is not None and held["id"] not in self.report.held:
-            self.report.held.append(held["id"])
-        return ("agent-kit-sync could not keep an edit to the Shared memory section, because shared memory keeps each rule as one list item "
-                f"ending in its entry id, in its own file in {memory.entries_rel()}, and part of the edit did not fit one. "
-                "The section was built again from the entry files, and the edited section is saved. Add a rule with agent-kit-sync remember, "
-                "change one in its entry file, or remove one with agent-kit-sync forget, then discard the saved edit with agent-kit-sync held resolve.")
+            return memory.render(memory.tree_entries(Tree(root))).encode("utf-8")
+        except UnicodeDecodeError:
+            return None  # Planning the module reports the entry that is not UTF-8.
+
+    def _build_memory_section(self) -> bool:
+        """Write the shared memory section file from the entry files when it differs; True when it wrote.
+
+        The file is built output, kept for versions of agent-kit-sync that read it; nothing installs from it."""
+        root = self._memory_module_root()
+        built = self._built_memory_section(root) if root is not None else None
+        if built is None:
+            return False
+        path = root / Path(*PurePosixPath(memory.SECTION_FILE).parts)
+        current = read_or_none(path)
+        if current is not None and current.replace(b"\r\n", b"\n") == built:
+            return False
+        atomic_write(path, built)
+        return True
+
+    def _prepare_memory_for_commit(self) -> None:
+        """Before a commit: save an edit made to the section file itself, which is built output, then build it
+        again from the entry files, and close the held rule deletions whose rule is gone."""
+        root = self._memory_module_root()
+        if root is None:
+            return
+        path = root / Path(*PurePosixPath(memory.SECTION_FILE).parts)
+        current = read_or_none(path)
+        committed = gitops.show(self.checkout, "HEAD", memory.section_rel()) if gitops.head(self.checkout) else None
+        built = self._built_memory_section(root)
+        if current is not None and committed is not None and built is not None:
+            text = current.replace(b"\r\n", b"\n")
+            if text != committed.replace(b"\r\n", b"\n") and text != built:
+                self._hold_memory_edit("checkout", current,
+                                       f"{memory.section_rel()} was changed in the config repo checkout, but it is built from the entry files in {memory.entries_rel()}, "
+                                       "so it was built again from them, and the changed file is saved here. Add a rule with agent-kit-sync remember, change a rule in its entry file, "
+                                       "or remove one with agent-kit-sync forget.")
+        self._build_memory_section()
+        open_deletions = [entry for entry in self.held.all() if entry["kind"] == "memory-deletion"]
+        for entry in open_deletions:
+            if not (root / Path(*PurePosixPath(entry.get("path", "")).parts)).is_file():
+                self.held.remove(entry["id"])  # The rule was forgotten.
+        if open_deletions and not any(entry["kind"] == "memory-deletion" for entry in self.held.all()):
+            self.alerts.close("memory-deletion")
+
+    def _commit_memory_section(self) -> None:
+        """After a merge, build the shared memory section file from the merged entry files and commit it.
+
+        This changes no item's sources, so it approves nothing: what installs from the entry files the
+        merge brought stays under the policy for changes from the config repo."""
+        if not (self.checkout / ".git").exists() or gitops.head(self.checkout) is None or gitops.unmerged(self.checkout):
+            return
+        if not self._build_memory_section():
+            return
+        commit = gitops.commit_all(self.checkout, "Build the shared memory section from its entries", self.machine.git_identity, paths=[memory.section_rel()])
+        if commit:
+            self.record.data["commits"].append(commit)
 
     # ------------------------------------------------------------ git
 
@@ -1000,6 +1215,9 @@ class Engine:
             return
         from .tree import ignored
         head = gitops.head(self.checkout)
+        self._prepare_memory_for_commit()
+        section_rel, entries_prefix = memory.section_rel(), memory.entries_rel() + "/"
+        section_changed = False
         paths, failed = [], []
         templated_paths, header_paths = self._templated_paths()
         systems = self._systems_by_module()
@@ -1012,11 +1230,15 @@ class Engine:
                 if "?" in status:
                     (self.checkout / path).unlink()
                 continue
+            if path == section_rel:
+                section_changed = True  # Built from the entry files; decided after them, below.
+                continue
             target = self.checkout / path
             data = read_or_none(target)
             if data is not None:
                 old = gitops.show(self.checkout, "HEAD", path) if head else None
-                templated = path in templated_paths or (path.endswith(".md") and "/sections/" in path) or "/agents/" in path
+                # A shared memory entry is part of a section's text, so it is checked as one.
+                templated = path in templated_paths or (path.endswith(".md") and "/sections/" in path) or "/agents/" in path or path.startswith(entries_prefix)
                 header = path in header_paths or ("/agents/" in path and path.endswith(".md"))
                 parts = PurePosixPath(path).parts
                 module_systems = systems.get(parts[1], checks.SYSTEMS) if len(parts) > 2 and parts[0] == "modules" else checks.SYSTEMS
@@ -1037,12 +1259,12 @@ class Engine:
                 self._hold_checkout_file(path, f"The entries for {', '.join(names)} in {path} failed the checks, so they were set back: " + "; ".join(str(p) for p in problems[:3]), current, fixed)
             atomic_write(target, fixed)
             self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit the entries for {', '.join(names)} in {path}, because they failed the checks: " + "; ".join(str(p) for p in problems[:3]) + ". They were set back to the last synced version.", "agent-kit-sync status")
-        for path, problems in failed:
-            # Save the failing file as a held change, then put it back to its last commit so it never blocks a later merge.
+        def set_back(path: str, problems, why: str) -> None:
+            # Save the file as a held change, then put it back to its last commit so it never blocks a later merge.
             data = read_or_none(self.checkout / path)
             committed = gitops.show(self.checkout, "HEAD", path) if head else None
             if data is not None:
-                self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set back: " + "; ".join(str(p) for p in problems[:3]), data, committed)
+                self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but {why}, so it was set back: " + "; ".join(str(p) for p in problems[:3]), data, committed)
             if committed is not None:
                 gitops.run(self.checkout, "checkout", "HEAD", "--", path, check=False)
             else:
@@ -1050,7 +1272,27 @@ class Engine:
                 gitops.run(self.checkout, "rm", "-fq", "--cached", "--ignore-unmatch", "--", path, check=False)
                 remove_file(self.checkout / path)
                 prune_empty_dirs((self.checkout / path).parent, self.checkout)
-            self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit {path} in the config repo, because it failed the checks: " + "; ".join(str(p) for p in problems[:3]) + ". It was set back to the last synced version.", "agent-kit-sync status")
+            self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit {path} in the config repo, because it {why}: " + "; ".join(str(p) for p in problems[:3]) + ". It was set back to the last synced version.", "agent-kit-sync status")
+
+        for path, problems in failed:
+            set_back(path, problems, "failed the checks")
+        if section_changed or any(path.startswith(entries_prefix) for path, _problems in failed):
+            # The shared memory section is built from the entry files: commit it with exactly the entry
+            # files this commit keeps, or set those back with it when it fails the checks.
+            self._build_memory_section()
+            built = read_or_none(self.checkout / section_rel)
+            committed = gitops.show(self.checkout, "HEAD", section_rel) if head else None
+            if built is not None and built != committed:
+                problems = self.checker.file(section_rel, built, own=True, templated=True, added_lines=checks.added_line_numbers(committed, built),
+                                             systems=systems.get(memory.MODULE, checks.SYSTEMS))
+                if problems:
+                    for path in [p for p in paths if p.startswith(entries_prefix)]:
+                        paths.remove(path)
+                        set_back(path, problems, "the shared memory section built from it failed the checks")
+                    self._build_memory_section()
+                    built = read_or_none(self.checkout / section_rel)
+            if built is not None and built != committed:
+                paths.append(section_rel)
         for path in paths:
             if path not in manifest_fixes:
                 self.alerts.close(f"checkout:{path}")
@@ -1287,6 +1529,7 @@ class Engine:
 
     def merge_remote(self) -> None:
         self._merge_remote()
+        self._commit_memory_section()
         # The merge can bring a new kit.toml [policy] table, which applies in this same sync.
         fresh = load_machine(self.layout)
         for name in ("policy", "policy_sources", "policy_notes", "policy_problems"):
@@ -1344,7 +1587,10 @@ class Engine:
             target = self.checkout / path
             if code in ("UU", "AA"):
                 ours = gitops.run(self.checkout, "show", f":2:{path}", check=False).stdout
-                if path.endswith("module.toml"):
+                if path == memory.section_rel():
+                    # Built output: take either side, then build it from the merged entry files below.
+                    gitops.run(self.checkout, "checkout", "--theirs", "--", path)
+                elif path.endswith("module.toml"):
                     # A manifest: keep both sides' entries by taking theirs and re-adding ours that are missing.
                     theirs = gitops.run(self.checkout, "show", f":3:{path}", check=False).stdout
                     merged = self._union_manifest(ours, theirs)
@@ -1370,6 +1616,8 @@ class Engine:
                     gitops.run(self.checkout, "rm", "-q", "--cached", "--", path, check=False)
         for module in restored_items:
             self._restore_manifest_entries(module, local, remote)
+        if self._build_memory_section():
+            gitops.run(self.checkout, "add", "--", memory.section_rel())
 
     def _union_manifest(self, ours: bytes, theirs: bytes) -> bytes:
         """Take the other machine's module.toml and add back any entries only this machine has."""
@@ -1486,6 +1734,9 @@ class Engine:
                 if item.key in self.report.edits or (self.forced(item.key) and self.index.approvals.get("outgoing:" + item.key)):
                     kept.append(item)  # This machine's own edit, carried back or approved in this run.
                     continue
+                if (info and info.get("fp") and info["fp"] != fingerprint and memory.is_memory_item(module.name, item)
+                        and info["fp"] == legacy_memory_fingerprint(module, item, tree)):
+                    info["fp"] = fingerprint  # Installed by an earlier version from this same text: nothing changed.
                 approved = self.index.approvals.get(item.key) == fingerprint
                 skill_policy = self.machine.policy.get("skills") if item.kind == "skill" else None
                 if info is None or "fp" not in info:
