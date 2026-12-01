@@ -149,6 +149,8 @@ def _print_report(report) -> None:
         lines.append("Deleted everywhere: " + ", ".join(report.deletions))
     if report.installed:
         lines.append(f"Wrote {len(report.installed)} installed copies or settings")
+    if report.sections:
+        lines.append("Updated sections: " + ", ".join(sorted(set(report.sections))))
     if report.removed:
         lines.append(f"Removed {len(report.removed)} installed copies")
     if report.merged:

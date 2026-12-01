@@ -323,13 +323,9 @@ def _ensure_memory_module(layout: Layout) -> Path:
 
 
 def rebuild_memory(layout: Layout) -> None:
+    from . import memory
     root = _ensure_memory_module(layout)
-    entries = sorted((root / "entries").glob("*.md")) if (root / "entries").is_dir() else []
-    parts = ["## Shared memory\n\nRules learned on any machine that apply everywhere. Add one with `{{kit.cli}} remember \"TEXT\"`.\n"]
-    for path in entries:
-        text = path.read_text(encoding="utf-8").strip()
-        parts.append(f"\n- {text} ({path.stem})\n")
-    atomic_write(root / "sections" / "entries.md", "".join(parts).encode("utf-8"))
+    atomic_write(root / "sections" / "entries.md", memory.render(memory.read_entries(root / memory.ENTRIES_DIR)).encode("utf-8"))
 
 
 def cmd_remember(args, layout: Layout) -> int:

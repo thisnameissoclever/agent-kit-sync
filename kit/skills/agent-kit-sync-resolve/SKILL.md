@@ -23,6 +23,8 @@ description: Handle an agent-kit-sync alert or held change by explaining it to t
 | `edit-conflict` | Two apps' copies on this machine were edited differently | `discard`, unless the saved edit has something the kept one lacks |
 | `collision` | An app already has an item with the same name that agent-kit-sync did not install | Compare them as the setup skill compares duplicates |
 | `checkout-edit` | A file changed in the config repo checkout failed the checks, so it was set back | Fix what the summary reports in the saved file, then `use-this` and sync; `discard` when the change was a mistake |
+| `memory-edit` | An edit to the shared memory section was not carried back, for the reason the summary gives, and the copy was written again from the entry files | Copy what the user still wants into the rule's entry file, or add it with `{{kit.cli}} remember`, then `discard` |
+| `memory-deletion` | A rule is missing from one installed copy of the shared memory section while another copy on this machine still has it, so it was kept | `discard`; when the user meant to remove the rule, run `{{kit.cli}} forget ID` first |
 
 An `incoming`, `new-item`, or `removal` held change closes by itself when the config repo's `[policy]` table, or this machine's own policy, changes so that the change applies without asking. A machine whose own `tool_updates` row is `ask` or `pin` and that still runs a version older than that table shows an alert that a version is available, or nothing when it is pinned; recommend `{{kit.cli}} update --apply` once, after which the machine follows the config repo's `tool_updates` row.
 

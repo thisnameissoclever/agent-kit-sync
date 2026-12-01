@@ -97,6 +97,7 @@ def write_rules(folder: Path, rules: List[cursor_rules.Rule], keep: Set[Tuple[st
                 continue
             path.unlink()
             outcome.removed.append(str(path))
+            outcome.items.append(f"{mark.module}/{mark.item}")
         except OSError as error:
             outcome.errors.append(f"{path}: {error}")
     for name, rule in wanted.items():
@@ -119,6 +120,7 @@ def write_rules(folder: Path, rules: List[cursor_rules.Rule], keep: Set[Tuple[st
         try:
             atomic_write(path, rule.text.encode("utf-8"), expect=sha256(raw) if state == "file" else None)
             outcome.written.append(str(path))
+            outcome.items.append(f"{rule.module}/{rule.item}")
         except ChangedUnderneath:
             continue
         except OSError as error:
