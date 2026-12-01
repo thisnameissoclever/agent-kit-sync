@@ -73,7 +73,12 @@ class Tree:
 
 
 class CommitTree(Tree):
-    """Files under one root as they were at a commit of the checkout."""
+    """Files under one root as they were at a commit of the checkout.
+
+    A file the commit lacks reads as None and a folder it lacks as no files, as on disk. When Git
+    cannot read the commit, each read raises gitops.GitReadError instead, so a failed read never
+    looks like a missing file.
+    """
 
     def __init__(self, repo: Path, commit: str, prefix: str):
         super().__init__(repo / prefix)

@@ -19,6 +19,12 @@ class GitError(Exception):
         super().__init__(f"git {' '.join(args)} failed ({code}): {output.strip()[:500]}")
 
 
+class GitReadError(GitError):
+    """Git could not read a file or a folder listing from a commit: it could not start, stopped with an
+    error, or printed output that cannot be parsed. Unlike a path the commit lacks, this says nothing
+    about whether the file is there, so a caller must never treat it as a missing or deleted file."""
+
+
 def git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     env = dict(os.environ)
     env.update({
@@ -73,26 +79,67 @@ def rev(repo: Path, ref: str) -> Optional[str]:
     return result.stdout.decode().strip() if result.returncode == 0 else None
 
 
+def _read(repo: Path, *args: str, input_bytes: Optional[bytes] = None) -> subprocess.CompletedProcess:
+    """Run a Git command that reads from a commit, raising GitReadError when Git does not run."""
+    try:
+        return run(repo, *args, check=False, input_bytes=input_bytes)
+    except GitError as error:  # It timed out, or Git is not installed.
+        raise GitReadError(list(args), error.code, error.output) from None
+    except OSError as error:  # Git could not start, for example when Windows cannot commit memory for it.
+        raise GitReadError(list(args), -3, f"git could not start: {error}") from None
+
+
+def _absent(repo: Path, name: str) -> bool:
+    """True when Git, exiting normally, says that `name`, a commit and a path, names nothing.
+
+    `git show` exits 128 both for a path the commit lacks and for a failure, and only its message
+    tells them apart. cat-file's batch protocol, which is not translated, prints "<name> missing" for
+    a path the commit lacks or a commit the repository lacks, and prints the object name for a path
+    that is there, even one whose contents cannot be read. When Git cannot read the commit or a
+    folder on the way, it exits nonzero.
+    """
+    if "\n" in name:
+        return False  # The batch protocol reads one name per line, so it cannot ask about this one.
+    result = _read(repo, "cat-file", "--batch-check=%(objectname)", input_bytes=(name + "\n").encode("utf-8"))
+    return result.returncode == 0 and result.stdout == (name + " missing\n").encode("utf-8")
+
+
 def show(repo: Path, commit: str, path: str) -> Optional[bytes]:
-    result = run(repo, "show", f"{commit}:{path}", check=False)
-    return result.stdout if result.returncode == 0 else None
+    """The bytes of `path` at `commit`; None when the commit has no such path, or the repository has
+    no such commit. Raises GitReadError when Git cannot read it."""
+    name = f"{commit}:{path}"
+    result = _read(repo, "show", name)
+    if result.returncode == 0:
+        return result.stdout
+    if _absent(repo, name):
+        return None
+    raise GitReadError(["show", name], result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
 
 
 def ls_tree(repo: Path, commit: str, path: str) -> List[tuple]:
-    """Return (mode, relative path) for every file under `path` at `commit`."""
-    result = run(repo, "ls-tree", "-r", "-z", "--full-tree", commit, "--", path.rstrip("/") + "/", check=False)
+    """Return (mode, relative path) for every file under `path` at `commit`.
+
+    An empty list when the commit has no such folder. Raises GitReadError when Git cannot list it,
+    including for a commit the repository lacks, or prints a listing that cannot be parsed.
+    """
+    args = ["ls-tree", "-r", "-z", "--full-tree", commit, "--", path.rstrip("/") + "/"]
+    result = _read(repo, *args)
+    output = result.stdout or b""
     if result.returncode != 0:
-        return []
+        raise GitReadError(args, result.returncode, output.decode("utf-8", "replace"))
     entries = []
     prefix = path.rstrip("/") + "/"
-    for record in result.stdout.split(b"\0"):
-        if not record:
-            continue
-        meta, name = record.split(b"\t", 1)
-        mode = meta.split(b" ")[0].decode()
-        rel = name.decode("utf-8")
-        if rel.startswith(prefix):
-            entries.append((mode, rel[len(prefix):]))
+    try:
+        for record in output.split(b"\0"):
+            if not record:
+                continue
+            meta, name = record.split(b"\t", 1)
+            mode = meta.split(b" ")[0].decode("ascii")
+            rel = name.decode("utf-8")
+            if rel.startswith(prefix):
+                entries.append((mode, rel[len(prefix):]))
+    except ValueError as error:  # Also a UnicodeDecodeError.
+        raise GitReadError(args, 0, f"unreadable listing ({error}): {output[:200].decode('utf-8', 'replace')}") from None
     return entries
 
 

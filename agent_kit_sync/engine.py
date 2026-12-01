@@ -766,7 +766,9 @@ class Engine:
                 continue
             try:
                 self._carry_item(module, item, item_changes)
-            except (render.RenderError, sections.MarkerError, settings.SettingsError, UnicodeDecodeError) as error:
+            except (render.RenderError, sections.MarkerError, settings.SettingsError, UnicodeDecodeError, gitops.GitReadError) as error:
+                # A GitReadError: the version installed here could not be read, so the edit cannot be told
+                # apart from a change to it that is not installed here.
                 self._hold_edit(module, item, item_changes, f"agent-kit-sync could not carry this edit back exactly: {error}")
 
     def _carry_item(self, module: Module, item: Item, changes: List[LocalChange]) -> None:
@@ -1290,8 +1292,14 @@ class Engine:
                 parts = PurePosixPath(path).parts
                 if len(parts) < 3 or parts[0] != "modules" or parts[2:] == ("module.toml",):
                     continue  # Only an item's own files can arrive before the manifest lists them.
-                committed = self._own_file_mark(commit, path)
-                before = self._own_file_mark(head, path) if head else None
+                try:
+                    committed = self._own_file_mark(commit, path)
+                    before = self._own_file_mark(head, path) if head else None
+                except gitops.GitReadError as error:
+                    # Whether another machine wrote the file before is unknown, so it is not counted as this machine's own.
+                    self.index.drop_own_file(path)
+                    self.report.errors.append(f"agent-kit-sync could not tell whether {path} is this machine's own work, so a later change to it follows the policy: {error}")
+                    continue
                 if committed is None:
                     continue
                 if before is None or self.index.own_files.get(path) == before:
@@ -1348,21 +1356,25 @@ class Engine:
             # what the install check compares; Git may store the same text with other line breaks.
             committed = CommitTree(self.checkout, commit, prefix) if commit else None
             tree = Tree(module.root)
-            previous = self._module_at(module, parent) if parent else None
-            if previous is False:
-                continue  # The module did not load before this commit, so nothing here is known to be this machine's.
-            for item in module.items:
-                before = next((i for i in previous[0].items if i.name == item.name), None) if previous else None
-                if before is not None:
-                    info = self.index.items.get(item.key) or {}
-                    old = item_fingerprint(module, before, previous[1])
-                    if info.get("fp") != old and self.index.approvals.get(item.key) != old:
-                        continue  # Not what this machine had installed or approved; leave it to the policy.
-                elif parent and not self._own_before(parent, [f"{prefix}/{rel}" for rel in item_source_files(module, item, tree)]):
-                    continue  # New to the manifest, but its files were already in the config repo from elsewhere.
-                if committed is not None and not self._same_as_committed(module, item, tree, committed):
-                    continue  # Part of the item was left out of the commit, such as a hook whose tests failed.
-                self.index.approvals[item.key] = item_fingerprint(module, item, tree)
+            try:
+                previous = self._module_at(module, parent) if parent else None
+                if previous is False:
+                    continue  # The module did not load before this commit, so nothing here is known to be this machine's.
+                for item in module.items:
+                    before = next((i for i in previous[0].items if i.name == item.name), None) if previous else None
+                    if before is not None:
+                        info = self.index.items.get(item.key) or {}
+                        old = item_fingerprint(module, before, previous[1])
+                        if info.get("fp") != old and self.index.approvals.get(item.key) != old:
+                            continue  # Not what this machine had installed or approved; leave it to the policy.
+                    elif parent and not self._own_before(parent, [f"{prefix}/{rel}" for rel in item_source_files(module, item, tree)]):
+                        continue  # New to the manifest, but its files were already in the config repo from elsewhere.
+                    if committed is not None and not self._same_as_committed(module, item, tree, committed):
+                        continue  # Part of the item was left out of the commit, such as a hook whose tests failed.
+                    self.index.approvals[item.key] = item_fingerprint(module, item, tree)
+            except gitops.GitReadError as error:
+                # Git could not read a version, so no further item of the module is approved; each follows the policy.
+                self.report.errors.append(f"agent-kit-sync could not tell which items of module {module.name} this machine just committed as its own work, so they follow the policy: {error}")
         # A file that belongs to a listed item is tracked through that item from now on.
         for module in modules:
             if module.local:
@@ -1720,92 +1732,97 @@ class Engine:
             tree = Tree(module.root)
             for item in module.items:
                 present.add(item.key)
-                if self._disabled_incoming(item.key):
-                    kept.append(item)  # Retain hook names for rendering other enabled items.
-                    continue
-                info = self.index.items.get(item.key)
-                if module.local or head is None:
-                    kept.append(item)
-                    continue
-                pin = self.machine.overrides.get(item.key) or self.machine.overrides.get(module.name)
-                if pin and pin.get("kind") == "pin" and pin.get("commit"):
-                    old = self._item_at(module, item.name, pin["commit"])
-                    target = item.key if self.machine.overrides.get(item.key) else module.name
-                    if old is not None:
-                        kept.append(old[0])
-                        trees[item.key] = old[1]
-                        self.alerts.close(f"pin:{item.key}")
+                try:
+                    if self._disabled_incoming(item.key):
+                        kept.append(item)  # Retain hook names for rendering other enabled items.
+                        continue
+                    info = self.index.items.get(item.key)
+                    if module.local or head is None:
+                        kept.append(item)
+                        continue
+                    pin = self.machine.overrides.get(item.key) or self.machine.overrides.get(module.name)
+                    if pin and pin.get("kind") == "pin" and pin.get("commit"):
+                        old = self._item_at(module, item.name, pin["commit"])
+                        target = item.key if self.machine.overrides.get(item.key) else module.name
+                        if old is not None:
+                            kept.append(old[0])
+                            trees[item.key] = old[1]
+                            self.alerts.close(f"pin:{item.key}")
+                        else:
+                            # Nothing can be planned from it, so the module stays exactly as installed.
+                            self.frozen_fields.add(module.name)
+                            self.alerts.raise_(f"pin:{item.key}", f"agent-kit-sync cannot read {item.key} at the commit this machine pins it to ({pin['commit'][:12]}), "
+                                               f"so module {module.name} stays as installed. Run agent-kit-sync override {target} remove, or pin it to a commit "
+                                               "the config repo has.", "agent-kit-sync status")
+                        continue
+                    fingerprint = item_fingerprint(module, item, tree)
+                    own = self._item_module_at(module, item.name, info["commit"]) if info and info.get("own") and info.get("commit") else None
+                    if own is not None and self._same_content(module, item, tree, own):
+                        kept.append(item)  # Only this machine's own edit: nothing from another machine to judge.
+                        self._own_only.add(item.key)
+                        self._clear_incoming_approval(item.key)
+                        continue
+                    approved = self.index.approvals.get(item.key) == fingerprint
+                    skill_policy = self.machine.policy.get("skills") if item.kind == "skill" else None
+                    if info is None or "fp" not in info:
+                        policy = skill_policy or self.machine.policy["new_items"]
+                        code = item_is_code(module, item, tree)
+                        if policy == "apply" or (policy == "ask-code" and not code) or item.key in self.approve_new or approved:
+                            kept.append(item)
+                            self._clear_incoming_approval(item.key)
+                            if self._needs_incoming_tests(module, item, tree):
+                                pending.append((module, item, None))
+                            continue
+                        self._hold_incoming(item, "new-item", f"{item.key} is new from the config repo.", head,
+                                            self._incoming_reason("new-item", code, policy, skill_policy is not None))
+                        continue
+                    if info["fp"] == fingerprint and not info.get("own"):
+                        kept.append(item)
+                        self._clear_incoming_approval(item.key)
+                        if info.get("untested") and self._needs_incoming_tests(module, item, tree):
+                            # Never tested here, so no earlier version has run here either: treat it as new.
+                            pending.append((module, item, None))
+                        continue
+                    old = None
+                    rows_agree = skill_policy is None and self.machine.policy["code_changes"] == self.machine.policy["other_changes"]
+                    if skill_policy in ("apply", "ask") or rows_agree:
+                        # The decision is the same for text and code; `code` only words the held entry.
+                        code = item_is_code(module, item, tree)
+                        policy = skill_policy or self.machine.policy["code_changes"]
                     else:
-                        # Nothing can be planned from it, so the module stays exactly as installed.
-                        self.frozen_fields.add(module.name)
-                        self.alerts.raise_(f"pin:{item.key}", f"agent-kit-sync cannot read {item.key} at the commit this machine pins it to ({pin['commit'][:12]}), "
-                                           f"so module {module.name} stays as installed. Run agent-kit-sync override {target} remove, or pin it to a commit "
-                                           "the config repo has.", "agent-kit-sync status")
-                    continue
-                fingerprint = item_fingerprint(module, item, tree)
-                own = self._item_module_at(module, item.name, info["commit"]) if info and info.get("own") and info.get("commit") else None
-                if own is not None and self._same_content(module, item, tree, own):
-                    kept.append(item)  # Only this machine's own edit: nothing from another machine to judge.
-                    self._own_only.add(item.key)
-                    self._clear_incoming_approval(item.key)
-                    continue
-                approved = self.index.approvals.get(item.key) == fingerprint
-                skill_policy = self.machine.policy.get("skills") if item.kind == "skill" else None
-                if info is None or "fp" not in info:
-                    policy = skill_policy or self.machine.policy["new_items"]
-                    code = item_is_code(module, item, tree)
-                    if policy == "apply" or (policy == "ask-code" and not code) or item.key in self.approve_new or approved:
+                        # Judged against the version this machine installed, so a held code change stays code
+                        # after a later commit that changes only text. When that version cannot be read, the
+                        # change could have removed code from it unseen, so it counts as code.
+                        baseline = self._item_module_at(module, item.name, info["commit"]) if info.get("commit") else None
+                        old = baseline[:2] if baseline is not None else None
+                        code = (item_change_is_code(baseline[2], baseline[0], baseline[1], module, item, tree) if baseline is not None
+                                else True)
+                        if skill_policy == "ask-code":
+                            policy = "ask" if code else "apply"
+                        else:
+                            policy = self.machine.policy["code_changes" if code else "other_changes"]
+                    if policy == "apply" or approved:
                         kept.append(item)
                         self._clear_incoming_approval(item.key)
                         if self._needs_incoming_tests(module, item, tree):
-                            pending.append((module, item, None))
+                            pending.append((module, item, info["commit"]))
                         continue
-                    self._hold_incoming(item, "new-item", f"{item.key} is new from the config repo.", head,
-                                        self._incoming_reason("new-item", code, policy, skill_policy is not None))
-                    continue
-                if info["fp"] == fingerprint and not info.get("own"):
-                    kept.append(item)
-                    self._clear_incoming_approval(item.key)
-                    if info.get("untested") and self._needs_incoming_tests(module, item, tree):
-                        # Never tested here, so no earlier version has run here either: treat it as new.
-                        pending.append((module, item, None))
-                    continue
-                old = None
-                rows_agree = skill_policy is None and self.machine.policy["code_changes"] == self.machine.policy["other_changes"]
-                if skill_policy in ("apply", "ask") or rows_agree:
-                    # The decision is the same for text and code; `code` only words the held entry.
-                    code = item_is_code(module, item, tree)
-                    policy = skill_policy or self.machine.policy["code_changes"]
-                else:
-                    # Judged against the version this machine installed, so a held code change stays code
-                    # after a later commit that changes only text. When that version cannot be read, the
-                    # change could have removed code from it unseen, so it counts as code.
-                    baseline = self._item_module_at(module, item.name, info["commit"]) if info.get("commit") else None
-                    old = baseline[:2] if baseline is not None else None
-                    code = (item_change_is_code(baseline[2], baseline[0], baseline[1], module, item, tree) if baseline is not None
-                            else True)
-                    if skill_policy == "ask-code":
-                        policy = "ask" if code else "apply"
-                    else:
-                        policy = self.machine.policy["code_changes" if code else "other_changes"]
-                if policy == "apply" or approved:
-                    kept.append(item)
-                    self._clear_incoming_approval(item.key)
-                    if self._needs_incoming_tests(module, item, tree):
-                        pending.append((module, item, info["commit"]))
-                    continue
-                if skill_policy in ("apply", "ask") or rows_agree:
-                    old = self._item_at(module, item.name, info["commit"])
-                reason = ("This machine's policy asks before installing any change to an item." if rows_agree
-                          else self._incoming_reason("incoming", code, skill_policy or policy, skill_policy is not None))
-                if old is None:
-                    # Nothing can be planned from it, so the whole module stays exactly as installed.
-                    self.frozen_fields.add(module.name)
-                    reason += f" The version installed here cannot be read, so module {module.name} stays as installed until you decide."
-                self._hold_incoming(item, "incoming", f"{item.key} changed in the config repo.", head, reason)
-                if old is not None:
-                    kept.append(old[0])
-                    trees[item.key] = old[1]
+                    if skill_policy in ("apply", "ask") or rows_agree:
+                        old = self._item_at(module, item.name, info["commit"])
+                    reason = ("This machine's policy asks before installing any change to an item." if rows_agree
+                              else self._incoming_reason("incoming", code, skill_policy or policy, skill_policy is not None))
+                    if old is None:
+                        # Nothing can be planned from it, so the whole module stays exactly as installed.
+                        self.frozen_fields.add(module.name)
+                        reason += f" The version installed here cannot be read, so module {module.name} stays as installed until you decide."
+                    self._hold_incoming(item, "incoming", f"{item.key} changed in the config repo.", head, reason)
+                    if old is not None:
+                        kept.append(old[0])
+                        trees[item.key] = old[1]
+                except gitops.GitReadError as error:
+                    # Not "cannot be read" above, which is a version the config repo lacks: Git failed, so
+                    # nothing about the change is known, and the module stays as installed without a question.
+                    self._keep_unread(module.name, error)
             clone = Module(module.name, module.root, module.local, module.description, module.apps, module.requires, module.ignore, kept, module.source, module.apps_default)
             result.append(clone)
         self._incoming_removals(modules, present, head, result, trees)
@@ -1925,7 +1942,11 @@ class Engine:
                     continue
                 failures[item.key] = failure
                 position = effective.items.index(item)
-                old = self._item_at(module, item.name, old_commit) if old_commit else None
+                try:
+                    old = self._item_at(module, item.name, old_commit) if old_commit else None
+                except gitops.GitReadError as error:
+                    self._keep_unread(module.name, error)  # Not left out of the module: the whole module stays as installed.
+                    continue
                 if old is not None:
                     effective.items[position] = old[0]  # This machine keeps the version it has, in its place.
                     trees[item.key] = old[1]
@@ -2007,15 +2028,20 @@ class Engine:
             # The version this machine has, pinned or installed, which decides whether the removal removes code.
             source = Module(module_name, self.checkout / "modules" / module_name, False)
             commit = pin["commit"] if pinned else info.get("commit")
-            found = self._item_module_at(source, item_name, commit) if commit else None
-            old = found[:2] if found is not None else None
             # Judged with that version's module, whose ignore patterns decide which files it had. A recorded
             # version that cannot be read, or whose module does not load, may have held code, so it counts as
             # code. A readable version without the item, or no recorded version, keeps the earlier rule, under
             # which the removal goes ahead, unless what this machine installed for the item includes code.
-            unreadable = found is None and bool(commit) and (gitops.rev(self.checkout, commit) is None or self._module_at(source, commit) is False)
-            code_here = found is None and not unreadable and self._installed_code(item_key)
-            code = unreadable or code_here or (found is not None and item_is_code(found[2], found[0], found[1]))
+            # When Git fails while reading that version, the removal never goes ahead: the module stays as installed.
+            try:
+                found = self._item_module_at(source, item_name, commit) if commit else None
+                unreadable = found is None and bool(commit) and (gitops.rev(self.checkout, commit) is None or self._module_at(source, commit) is False)
+                code_here = found is None and not unreadable and self._installed_code(item_key)
+                code = unreadable or code_here or (found is not None and item_is_code(found[2], found[0], found[1]))
+            except gitops.GitReadError as error:
+                self._keep_unread(module_name, error)
+                continue
+            old = found[:2] if found is not None else None
             reason = self._removal_reason(code)
             if reason is None and not pinned:
                 self._clear_incoming_approval(item_key)  # A removal held under an earlier policy is applied now.
@@ -2058,6 +2084,18 @@ class Engine:
         if any(entry.get("item_key") == item_key and is_code_setting(entry["app"], entry["key"]) for entry in self.index.settings.values()):
             return True
         return any(entry["item_key"] == item_key and copy_is_code(entry) for entry in self.index.copies.values())
+
+    def _keep_unread(self, module_name: str, error: gitops.GitError) -> None:
+        """Keep a module exactly as installed because Git could not read a version of it, and show Git's error.
+
+        A failed read says nothing about the files, so nothing of the module is judged, held,
+        installed, or removed this sync; the next sync judges it again.
+        """
+        self.frozen_fields.add(module_name)
+        message = f"agent-kit-sync could not read module {module_name} from the config repo's history, so this machine keeps the module as installed. {error}"
+        self.alerts.raise_(f"module:{module_name}", message, "agent-kit-sync status")
+        if message not in self.report.errors:
+            self.report.errors.append(message)
 
     # ------------------------------------------------------------ where a module installs
 
@@ -2389,7 +2427,17 @@ class Engine:
             plan.errors.append(f"module {module}: {item} {problem} {action} Existing installed configuration is preserved.")
 
     def install(self, modules: List[Module], incoming: bool) -> None:
-        effective, trees = self._effective_modules(modules, incoming)
+        try:
+            effective, trees = self._effective_modules(modules, incoming)
+        except gitops.GitReadError as error:
+            # A read the steps above do not handle themselves, such as staging a hook's tests from a
+            # pinned version: nothing is known about what to install, so nothing changes this time.
+            message = f"agent-kit-sync could not read the config repo's history, so this machine keeps everything as installed for now. {error}"
+            self.alerts.raise_("history", message, "agent-kit-sync status")
+            if message not in self.report.errors:
+                self.report.errors.append(message)
+            return
+        self.alerts.close("history")
 
         def tree_for(module: Module, item: Item) -> Tree:
             return trees.get(item.key) or Tree(module.root)
@@ -2399,7 +2447,10 @@ class Engine:
         own_edits: Set[str] = set()  # Items of modules kept as installed whose copies now record this run's own edit.
         for name in set(self.held_back) | self.frozen_fields:
             if name not in plan.failed:
-                own_edits |= self._record_own_edits(self._installed_plan(plan, name, effective, tree_for), name)
+                try:
+                    own_edits |= self._record_own_edits(self._installed_plan(plan, name, effective, tree_for), name)
+                except gitops.GitReadError as error:
+                    self._keep_unread(name, error)  # Its copies stay on record as they were, as for a module that cannot be planned.
                 # Keep everything this machine installed for the module, exactly as a module that cannot be planned keeps it.
                 plan.drop_module(name)
         self.failed_modules = set(plan.failed)

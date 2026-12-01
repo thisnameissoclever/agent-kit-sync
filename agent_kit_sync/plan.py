@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
-from . import render
+from . import gitops, render
 from .model import Inventory, Item, Machine, Module, module_applies
 from .paths import Layout, antigravity_plugin_dir, os_name
 from .tree import Tree
@@ -495,8 +495,9 @@ class Planner:
             before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.cursor_blocks), len(plan.antigravity_blocks))
             try:
                 self._module(plan, module, order)
-            except (render.RenderError, OSError, ValueError, UnicodeDecodeError) as error:
-                # Drop whatever this module planned, so the engine keeps its previous copies.
+            except (render.RenderError, gitops.GitError, OSError, ValueError, UnicodeDecodeError) as error:
+                # Drop whatever this module planned, so the engine keeps its previous copies. A file of a
+                # pinned or held version that Git could not read fails the module with Git's own error.
                 del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.cursor_blocks[before[4]:], plan.antigravity_blocks[before[5]:]
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)

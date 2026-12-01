@@ -124,7 +124,14 @@ def _edit(layout, machine, index, entry, choice):
                 "files over that change. The edit stays held, and the copy you edited keeps it. To keep both, "
                 f"save your edit somewhere else, then run agent-kit-sync held resolve {entry['id']} discard: the next sync replaces the edited copies "
                 "with the version this machine installs, and you can make your edit again on that version.")
-        if base is not None and moved_sources(layout.config, owner, base, files, before):
+        try:
+            other_source = base is not None and moved_sources(layout.config, owner, base, files, before)
+        except gitops.GitReadError as error:
+            raise Refused(
+                f"agent-kit-sync could not read the version of {item_key} installed here, so it cannot tell whether approving this edit "
+                f"would write over a change that is not installed here: {error}. The edit stays held, and the copy you edited keeps it. "
+                "Try again once Git can read the config repo.") from None
+        if other_source:
             base = None  # The installed version is not the source the edit was held from, so it cannot be built on.
         for rel, blob in files.items():
             target = root / Path(*PurePosixPath(rel).parts)
