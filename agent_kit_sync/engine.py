@@ -1482,11 +1482,12 @@ class Engine:
                     policy = skill_policy or self.machine.policy["code_changes"]
                 else:
                     # Judged against the version this machine installed, so a held code change stays code
-                    # after a later commit that changes only text.
+                    # after a later commit that changes only text. When that version cannot be read, the
+                    # change could have removed code from it unseen, so it counts as code.
                     baseline = self._item_module_at(module, item.name, info["commit"]) if info.get("commit") else None
                     old = baseline[:2] if baseline is not None else None
                     code = (item_change_is_code(baseline[2], baseline[0], baseline[1], module, item, tree) if baseline is not None
-                            else item_is_code(module, item, tree))
+                            else True)
                     if skill_policy == "ask-code":
                         policy = "ask" if code else "apply"
                     else:
@@ -1705,15 +1706,15 @@ class Engine:
             old = found[:2] if found is not None else None
             # Judged with that version's module, whose ignore patterns decide which files it had.
             code = found is not None and item_is_code(found[2], found[0], found[1])
-            if self.machine.policy["code_changes" if code else "other_changes"] == "apply" and not pinned:
+            reason = self._removal_reason(code)
+            if reason is None and not pinned:
                 self._clear_incoming_approval(item_key)  # A removal held under an earlier policy is applied now.
                 continue
             module = next((m for m in result if m.name == module_name), None)
             if old is None:
                 continue
             if not pinned:
-                self._hold_incoming_raw(item_key, "removal", f"{item_key} was removed from the config repo.", head,
-                                        self._incoming_reason("removal", code, self.machine.policy["code_changes" if code else "other_changes"], False))
+                self._hold_incoming_raw(item_key, "removal", f"{item_key} was removed from the config repo.", head, reason)
             if module is None:
                 module = Module(module_name, self.checkout / "modules" / module_name, False)
                 result.append(module)
@@ -1747,21 +1748,33 @@ class Engine:
     def _incoming_reason(kind: str, code: bool, policy: str, skill: bool) -> str:
         """The sentence a held incoming change gives for being held, from the policy value that held it.
 
-        `kind` is new-item, incoming, or removal; `policy` is the value of the row that decided,
-        and `skill` says whether that row is the `skills` row.
+        `kind` is new-item or incoming; `policy` is the value of the row that decided, and `skill`
+        says whether that row is the `skills` row. Removals are worded by _removal_reason.
         """
         things = "skills" if skill else "items"
         if kind == "new-item":
             if policy == "ask-code":
                 return f"This machine's policy asks before installing new {things} that contain code."
             return f"This machine's policy asks before installing new {things}."
-        if kind == "removal":
-            if code:
-                return "This machine's policy asks before removing an item that contains code."
-            return "This machine's policy asks before applying text changes, including the removal of an item that contains no code."
         if skill and policy == "ask":
             return "This machine's policy asks before installing any change to a skill."
         return f"This machine's policy asks before installing {'changes to code' if code else 'text changes'}."
+
+    def _removal_reason(self, code: bool) -> Optional[str]:
+        """None when this machine's policy applies an incoming removal, else the sentence that says which row asked.
+
+        A removal of an item that holds no code follows `other_changes`. A removal of an item that
+        holds code removes its text too, so it applies only when both `code_changes` and
+        `other_changes` are `apply`.
+        """
+        policy = self.machine.policy
+        if code and policy["code_changes"] != "apply":
+            return "This machine's policy asks before removing an item that contains code."
+        if policy["other_changes"] != "apply":
+            if code:
+                return "This machine's policy asks before applying text changes, and removing an item that contains code removes its text too."
+            return "This machine's policy asks before applying text changes, including the removal of an item that contains no code."
+        return None
 
     def _hold_incoming_raw(self, item_key: str, kind: str, summary: str, head: str, reason: str) -> None:
         entry = self.held.add(f"incoming:{item_key}", kind, summary + " " + reason, ["apply", "decline"], item_key=item_key, commit=head)

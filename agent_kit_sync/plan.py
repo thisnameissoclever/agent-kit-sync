@@ -132,6 +132,9 @@ HEADER_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:[ \t]|$)")
 INLINE_COMMAND = re.compile(r"(?:^|(?<=\s))!`[^`\n]*`", re.M)
 FENCE_OPEN = re.compile(r"^ {0,3}(`{3,})!")
 EMPTY_SIGNATURE = ((), (), ())
+# Characters other than \n that str.splitlines(), and so the renderer, or a YAML reader treats as a
+# line break. A bare \r is one of them; the \r of a \r\n pair is removed before any check.
+OTHER_LINE_BREAKS = "\r\x0b\x0c\x1c\x1d\x1e\x85  "
 
 # One file of an item on one side of a change: its bytes, or None when the file is absent, and its executable bit.
 FileState = Tuple[Optional[bytes], bool]
@@ -144,15 +147,19 @@ def _header_fields(text: str, inert: Tuple[str, ...], app_prefixed: bool) -> Opt
     exactly, which then counts as code: anything before the opening --- line, including a byte
     order mark or blank lines; an opening or closing line with more than ---; no closing line;
     or a line at the left margin that is not a `key:` line, a `- ` list item, a # comment, or
-    blank, such as a quoted key, a key with a space before its colon, or a YAML merge key.
+    blank, such as a quoted key, a key with a space before its colon, or a YAML merge key. A
+    header that holds any line break other than \n is unreadable too, because the renderer and
+    YAML readers split lines there and would see fields this reading does not.
     """
     if not text.startswith("---"):
-        return None if text.lstrip("﻿ \t\n").startswith("---") else ()
+        return None if text.lstrip("﻿ \t\n" + OTHER_LINE_BREAKS).startswith("---") else ()
     lines = text.split("\n")
     if lines[0] != "---":
         return None
     end = next((number for number in range(1, len(lines)) if lines[number].startswith("---")), None)
     if end is None or lines[end] != "---":
+        return None
+    if any(char in OTHER_LINE_BREAKS for line in lines[1:end] for char in line):
         return None
     blocks: List[Tuple[str, List[str]]] = []
     for line in lines[1:end]:
@@ -178,9 +185,22 @@ def _header_fields(text: str, inert: Tuple[str, ...], app_prefixed: bool) -> Opt
 
 
 def _injected_commands(text: str) -> tuple:
-    """Every !`command` placeholder and every fenced block opened with ```!, in order."""
+    """Every !`command` placeholder and every fenced block opened with ```!.
+
+    Fences are read twice, once with only \n as a line break and once with every break
+    str.splitlines() knows, so a block that only one reading sees, or that ends at a different
+    line in each, is still part of the signature.
+    """
     found = list(INLINE_COMMAND.findall(text))
-    lines = text.split("\n")
+    found += _fenced_commands(text.split("\n"))
+    if any(char in OTHER_LINE_BREAKS for char in text):
+        found += _fenced_commands(text.splitlines())
+    return tuple(found)
+
+
+def _fenced_commands(lines: List[str]) -> List[str]:
+    """Every fenced block opened with ```!, from its opening line through its closing fence."""
+    found = []
     number = 0
     while number < len(lines):
         opened = FENCE_OPEN.match(lines[number])
@@ -196,7 +216,7 @@ def _injected_commands(text: str) -> tuple:
             if line.strip().startswith(fence) and not line.strip().strip("`"):
                 break
         found.append("\n".join(block))
-    return tuple(found)
+    return found
 
 
 def markdown_code_signature(source: Optional[bytes], inert: Tuple[str, ...], app_prefixed: bool) -> Optional[tuple]:
