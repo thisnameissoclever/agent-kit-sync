@@ -352,7 +352,18 @@ Two examples of held changes:
 
 When Git cannot read the config repo, for example on a machine out of memory, agent-kit-sync shows Git's error, leaves undone whatever depends on that read, and tries again at the next sync. A damaged branch in the config repo checkout, such as a branch file a crash left empty, stays an error until you repair the checkout.
 
-While a merge in the config repo checkout is unfinished, a sync does not commit, merge, install, or push. The commands that would write there refuse: `add` to a synced module, `remember`, `forget`, `undo` of a run that made commits, and the `held resolve` choices that change the checkout. `uninstall --yes` stops too, before it removes anything, because its last sync cannot save your edits in the checkout. In that folder, finish the merge with `git commit`, or cancel it with `git merge --abort`. If you did not start the merge, cancel it.
+While the config repo checkout has a conflicted file, or a merge, cherry-pick, revert, rebase, or `git am` that is neither finished nor canceled, even one that stopped without a conflict, a sync does not commit, merge, install, or push, so conflict markers never reach another machine. The commands that would write there refuse: `add` to a synced module, `remember`, `forget`, `undo` of a run that made commits, and the `held resolve` choices that change the checkout. `uninstall --yes` stops too, before it removes anything, because its last sync cannot save your edits in the checkout. The alert and `status` name the state. In the checkout folder, resolve each conflicted file, stage it with `git add`, and finish, or cancel:
+
+| State | Finish | Cancel |
+|---|---|---|
+| Merge | `git commit` | `git merge --abort` |
+| Cherry-pick | `git cherry-pick --continue`, or `--skip` | `git cherry-pick --abort` |
+| Revert | `git revert --continue`, or `--skip` | `git revert --abort` |
+| Rebase | `git rebase --continue`, or `--skip` | `git rebase --abort` |
+| `git am` | `git am --continue`, or `--skip` | `git am --abort` |
+| Conflicted files only, as after `git stash pop` | `git add` or `git rm` each file | No Git command cancels it |
+
+`--skip` leaves out the commit or patch the operation stopped on, as when Git says nothing is left to commit. Canceling discards work done in the operation, such as conflict resolutions, and can remove commits it already made. If you did not start it, cancel it only if nobody needs that work. For conflicted files with no operation, `git reset --merge` puts them and every staged change back to the last commit; run it only if nobody needs those changes or they are saved elsewhere, as a conflicted `git stash pop` keeps its stash in `git stash list`.
 
 ## Cloud sessions
 
@@ -381,7 +392,7 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 
 ## Uninstall
 
-`agent-kit-sync uninstall --yes` runs one last sync so your latest edits reach the config repo, and stops if that leaves held changes or the config repo checkout has an unfinished merge. Then it removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
+`agent-kit-sync uninstall --yes` runs one last sync so your latest edits reach the config repo, and stops if that leaves held changes, or the config repo checkout has a conflicted file or an unfinished merge, cherry-pick, revert, rebase, or `git am`. Then it removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
 
 ## Security
 

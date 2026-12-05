@@ -22,6 +22,7 @@ from .tree import CommitTree, Tree
 
 DELETION_GUARD = 3
 QUIET_SECONDS = 15
+STATE_UNREAD = "nothing was committed, merged, installed, or pushed this time"  # When the checkout's state cannot be read.
 
 
 @dataclass
@@ -371,9 +372,13 @@ class Engine:
         for alert in self.alerts.open():
             if alert.get("key", "").startswith("size:"):
                 self.alerts.close(alert["key"])
-        if self._merge_still_unfinished():
-            return self._finish()
-        self.alerts.close("unfinished-merge")
+        state_unread = None
+        try:
+            if self._report_unfinished(gitops.unfinished(self.checkout)):
+                return self._finish()
+            self.alerts.close("unfinished-merge")
+        except gitops.GitReadError as error:
+            state_unread = error  # Nothing in the checkout changes, but a broken config's correction is still fetched.
         # Taken before any merge: the fallback for what this machine last installed; see _seed_fields.
         self.start_head, remote, unread = None, False, None
         try:
@@ -387,7 +392,9 @@ class Engine:
         modules = self._load_or_alert(recover_from_remote=remote)
         if unread is not None:
             self._history_unread(unread)
-        if modules is None or unread is not None:
+        if state_unread is not None:
+            self._history_unread(state_unread, STATE_UNREAD)
+        if modules is None or unread is not None or state_unread is not None:
             return self._finish()
         changes = self.find_local_changes(modules)
         if changes:
@@ -404,7 +411,7 @@ class Engine:
             # A merge would set the uncommitted edits aside as files that failed the checks, so the run stops.
             self._history_unread(error, "nothing was committed, merged, installed, or pushed this time")
             return self._finish()
-        if self._merge_still_unfinished():
+        if self._checkout_unfinished():
             return self._finish()  # Started since this run began; commit_local committed nothing.
         modules = self._load_or_alert()
         if modules is None:
@@ -414,7 +421,7 @@ class Engine:
         if remote:
             if not self._fetched_for_recovery:
                 self.merge_remote()
-            if self._merge_still_unfinished():
+            if self._checkout_unfinished():
                 return self._finish()
             # A config repo another machine broke stops the run here; this machine keeps what it has installed.
             modules = self._load_or_alert()
@@ -440,15 +447,24 @@ class Engine:
         if message not in self.report.errors:
             self.report.errors.append(message)
 
-    def _merge_still_unfinished(self) -> bool:
-        """True, with the unfinished-merge alert raised, while the checkout holds an unfinished merge.
+    def _checkout_unfinished(self) -> bool:
+        """True while the run must leave the checkout alone: an operation in it is unfinished or a file is
+        unmerged, with the unfinished-merge alert raised, or Git cannot say, which is reported.
 
         A person may be resolving it, and its files may hold conflict markers, so the run leaves the
         checkout as it is and neither commits, merges, installs, nor pushes from it.
         """
-        if not gitops.merge_unfinished(self.checkout):
+        try:
+            return self._report_unfinished(gitops.unfinished(self.checkout))
+        except gitops.GitReadError as error:
+            self._history_unread(error, STATE_UNREAD)
+            return True
+
+    def _report_unfinished(self, state: Optional[str]) -> bool:
+        """Raise the unfinished-merge alert for a state gitops.unfinished found; False for none."""
+        if state is None:
             return False
-        message = gitops.unfinished_merge_advice(self.checkout) + " While it is unfinished, agent-kit-sync does not commit, merge, install, or push."
+        message = gitops.unfinished_advice(self.checkout, state) + " Until then, agent-kit-sync does not commit, merge, install, or push."
         self.alerts.raise_("unfinished-merge", message, "agent-kit-sync status")
         if message not in self.report.errors:
             self.report.errors.append(message)
@@ -460,7 +476,7 @@ class Engine:
             aborted = gitops.run(self.checkout, "merge", "--abort", check=False).returncode == 0
         except (gitops.GitError, OSError):
             aborted = False
-        self._merge_still_unfinished()
+        self._checkout_unfinished()
         return aborted
 
     def _close_deletions_of_removed_items(self, modules: List[Module]) -> None:
@@ -482,7 +498,7 @@ class Engine:
             if recover_from_remote:
                 self._fetched_for_recovery = True
                 self.merge_remote()
-                return None if self._merge_still_unfinished() else self._load_or_alert()
+                return None if self._checkout_unfinished() else self._load_or_alert()
             self.alerts.raise_("config", f"agent-kit-sync cannot read the config repo: {error}", "agent-kit-sync status")
             self.report.errors.append(str(error))
             return None
@@ -500,9 +516,11 @@ class Engine:
 
     def _prune_own_versions(self) -> None:
         """Delete the refs of own versions nothing names any more: no item, pin, or kept run record."""
-        if not (self.checkout / ".git").exists() or gitops.merge_unfinished(self.checkout):
+        if not (self.checkout / ".git").exists():
             return
         try:
+            if gitops.unfinished(self.checkout) is not None:
+                return
             keep = {value for info in self.index.items.values() for value in (info.get("commit"), info.get("own")) if value}
             overrides = toml.load_file(self.layout.machine_file).get("overrides", {}) if self.layout.machine_file.is_file() else {}
             keep |= {entry.get("commit") for entry in overrides.values() if isinstance(entry, dict) and entry.get("commit")}
@@ -1335,10 +1353,10 @@ class Engine:
     def commit_local(self, message: str) -> None:
         """Commit changed files in the checkout that pass the checks; leave the rest uncommitted.
 
-        Commits nothing while a merge is unfinished. Raises gitops.GitReadError, with nothing set back
-        or committed, when Git cannot read the commit or a version the checks need.
+        Commits nothing while an operation is unfinished or a file is unmerged. Raises gitops.GitReadError,
+        with nothing set back or committed, when Git cannot read that, the commit, or a version the checks need.
         """
-        if not (self.checkout / ".git").exists() or gitops.merge_unfinished(self.checkout):
+        if not (self.checkout / ".git").exists() or gitops.unfinished(self.checkout) is not None:
             return
         from .tree import ignored
         head = gitops.head(self.checkout)
@@ -1707,7 +1725,7 @@ class Engine:
     def _merge_fetched(self) -> bool:
         """Merge the fetched upstream into the checkout; False when it could not be merged. A merge this
         starts and cannot finish is aborted."""
-        if self._merge_still_unfinished():
+        if self._checkout_unfinished():
             return False  # Someone else's, started since this run began.
         upstream = gitops.upstream(self.checkout)
         remote = gitops.rev(self.checkout, upstream)
@@ -1877,6 +1895,8 @@ class Engine:
             self._history_unread(error, "nothing was pushed this time")
             return
         for attempt in range(2):
+            if self._checkout_unfinished():
+                return  # Started since the merge; during a rebase, HEAD is not the branch to push.
             try:
                 if gitops.push(self.checkout, gitops.branch(self.checkout)):
                     self.report.pushed = True

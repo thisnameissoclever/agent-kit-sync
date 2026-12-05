@@ -34,13 +34,19 @@ def dispatch(args, layout: Layout, launcher: Path) -> int:
     return handler(args, layout)
 
 
-def _refused_in_a_merge(layout: Layout, undone: str = "changed") -> bool:
-    """True, having said why, while the config repo checkout holds an unfinished merge, so a command that
-    needs to write or commit there leaves the checkout to whoever is finishing it. `undone` says what
-    the command therefore did not do."""
-    if not gitops.merge_unfinished(layout.config):
+def _refused_while_unfinished(layout: Layout, undone: str = "changed") -> bool:
+    """True, having said why, while the config repo checkout holds an unfinished merge, cherry-pick,
+    revert, rebase, or am, or an unmerged file, so a command that needs to write or commit there leaves
+    the checkout to whoever is finishing it; True too when Git cannot say. `undone` says what the
+    command therefore did not do."""
+    try:
+        state = gitops.unfinished(layout.config)
+    except gitops.GitReadError as error:
+        say(f"Git could not read the state of the config repo checkout, so nothing was {undone}: {error}")
+        return True
+    if state is None:
         return False
-    say(gitops.unfinished_merge_advice(layout.config) + f" Nothing was {undone}; run this command again once the merge is finished or canceled.")
+    say(gitops.unfinished_advice(layout.config, state) + f" Nothing was {undone}; run this command again after that.")
     return True
 
 
@@ -173,7 +179,7 @@ def cmd_add(args, layout: Layout) -> int:
     if not source.exists():
         say(f"{source} does not exist.")
         return 2
-    if not args.local and _refused_in_a_merge(layout):
+    if not args.local and _refused_while_unfinished(layout):
         return 1
     kind = args.kind or guess_kind(source)
     from .model import ConfigError
@@ -359,7 +365,7 @@ def cmd_remember(args, layout: Layout) -> int:
     if problems:
         say("Not saved: " + "; ".join(str(p) for p in problems))
         return 1
-    if _refused_in_a_merge(layout):
+    if _refused_while_unfinished(layout):
         return 1
     from .model import ConfigError
     try:
@@ -379,7 +385,7 @@ def cmd_forget(args, layout: Layout) -> int:
     if not path.exists():
         say(f"No shared memory entry {args.id}.")
         return 2
-    if _refused_in_a_merge(layout):
+    if _refused_while_unfinished(layout):
         return 1
     path.unlink()
     rebuild_memory(layout)
@@ -656,7 +662,7 @@ def cmd_undo(args, layout: Layout) -> int:
     with run_lock(layout, wait=30):
         own = [c for c in record["commits"] if c]
         if own and (layout.config / ".git").exists():
-            if _refused_in_a_merge(layout):
+            if _refused_while_unfinished(layout):
                 return 1
             env = gitops.identity_env(machine.git_identity)
             for commit in reversed(own):
@@ -745,7 +751,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
     from types import SimpleNamespace
     from .cli import cmd_sync
     cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False), layout)
-    if _refused_in_a_merge(layout, "removed"):
+    if _refused_while_unfinished(layout, "removed"):
         return 1  # The sync could not carry local edits into the checkout, so removing their copies could lose them.
     if Held(layout).all():
         say("Resolve the held changes first (agent-kit-sync held), so no edit is lost.")

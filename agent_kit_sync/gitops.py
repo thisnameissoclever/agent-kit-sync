@@ -365,16 +365,100 @@ def prune_local_refs(repo: Path, keep) -> None:
             run(repo, "update-ref", "-d", name, check=False)
 
 
-def merge_unfinished(repo: Path) -> bool:
-    """True while a merge in the checkout has been started and neither committed nor aborted, whatever
-    its MERGE_HEAD file holds."""
-    return (repo / ".git" / "MERGE_HEAD").exists()
+def unfinished(repo: Path) -> Optional[str]:
+    """What is unfinished in the checkout: "merge", "rebase", "am", "cherry-pick", or "revert" while that
+    operation has been started and neither finished nor canceled, whether or not it stopped on a conflict;
+    "conflicts" while a file is unmerged with no such operation in progress, as after a conflicted
+    `git stash pop`; None otherwise, including for a folder that is not a checkout. Raises GitReadError
+    when that cannot be read.
+    """
+    folder = _git_folder(repo)
+    if folder is None:
+        return None
+    if _present(folder / "MERGE_HEAD"):
+        return "merge"
+    # Before CHERRY_PICK_HEAD, which a rebase stopped on a commit left empty has too, and only the
+    # rebase's own commands end the rebase.
+    if _present(folder / "rebase-merge"):
+        return "rebase"
+    if _present(folder / "rebase-apply"):
+        return "am" if _present(folder / "rebase-apply" / "applying") else "rebase"
+    for name, kind in (("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")):
+        # A repository that keeps its references in tables has no file for these.
+        if _present(folder / name) or (_present(folder / "reftable") and _revision(repo, name) is not None):
+            return kind
+    # A series of picks or reverts whose stopped commit was committed by hand leaves only its list.
+    todo = folder / "sequencer" / "todo"
+    if _present(todo):
+        try:
+            words = todo.read_bytes().split(None, 1)
+        except OSError as error:
+            raise GitReadError(["status"], -3, f"{todo} cannot be read: {error}") from None
+        return "revert" if words[:1] == [b"revert"] else "cherry-pick"
+    args = ["ls-files", "--unmerged", "-z"]
+    result = _read(repo, *args)
+    if result.returncode != 0:
+        raise GitReadError(args, result.returncode, messages(result))
+    return "conflicts" if result.stdout else None
 
 
-def unfinished_merge_advice(repo: Path) -> str:
-    """What a person is told while a merge in the config repo checkout is unfinished."""
-    return (f"A merge in the config repo checkout, {repo}, is unfinished. In that folder, finish the merge "
-            "with git commit, or cancel it with git merge --abort. If you did not start it, cancel it.")
+def _git_folder(repo: Path) -> Optional[Path]:
+    """The checkout's Git folder; None when `repo` is not a checkout. Raises GitReadError."""
+    marker = repo / ".git"
+    if not _present(marker):
+        return None
+    if marker.is_dir():
+        return marker
+    args = ["rev-parse", "--absolute-git-dir"]  # A .git file points to the folder.
+    result = _read(repo, *args)
+    if result.returncode != 0:
+        raise GitReadError(args, result.returncode, messages(result))
+    return Path(result.stdout.decode("utf-8", "replace").strip())
+
+
+def _present(path: Path) -> bool:
+    """Whether anything is at `path`. Raises GitReadError when that cannot be told, where
+    Path.exists may answer False."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as error:
+        raise GitReadError(["status"], -3, f"{path} cannot be looked at: {error}") from None
+    return True
+
+
+# state: (what it is called, how to finish it, how to cancel it, what canceling does)
+_OPERATIONS = {
+    "merge": ("A merge", "git commit, once each conflicted file is resolved and staged with git add",
+              "git merge --abort", "canceling discards the conflict resolutions made so far"),
+    "cherry-pick": ("A cherry-pick", "git cherry-pick --continue, once each conflicted file is resolved and staged with git add, "
+                    "or with git cherry-pick --skip to leave out the commit it stopped on, as when Git says nothing is left to commit",
+                    "git cherry-pick --abort", "canceling discards conflict resolutions not yet committed and can remove commits it already made"),
+    "revert": ("A revert", "git revert --continue, once each conflicted file is resolved and staged with git add, "
+               "or with git revert --skip to leave out the commit it stopped on, as when Git says nothing is left to commit",
+               "git revert --abort", "canceling discards conflict resolutions not yet committed and can remove commits it already made"),
+    "rebase": ("A rebase", "git rebase --continue, once each conflicted file is resolved and staged with git add, "
+               "or with git rebase --skip to leave out the commit it stopped on",
+               "git rebase --abort", "canceling puts the branch back as it was before the rebase, without the resolutions and commits made during it"),
+    "am": ("A git am run", "git am --continue, once the patch it stopped on is applied and its files are staged with git add, "
+           "or with git am --skip to leave that patch out",
+           "git am --abort", "canceling discards the work on that patch and can remove commits it already made"),
+}
+
+
+def unfinished_advice(repo: Path, state: str) -> str:
+    """What a person is told while the config repo checkout is in a state `unfinished` names."""
+    if state == "conflicts":
+        return (f"The config repo checkout, {repo}, has conflicted files, which git status lists as unmerged, with no merge, "
+                "cherry-pick, revert, rebase, or am in progress, as git stash pop, git cherry-pick --no-commit, git merge --squash, "
+                "or git rebase --quit can leave it. In that folder, resolve each one and stage it with git add or git rm. No Git "
+                "command cancels this state. git reset --merge puts the conflicted files and every staged change back to the last "
+                "commit. Run it only if nobody needs those changes or they are saved elsewhere, whether or not you made them; a "
+                "conflicted git stash pop keeps its stash in git stash list.")
+    name, finish, cancel, cost = _OPERATIONS[state]
+    return (f"{name} in the config repo checkout, {repo}, is unfinished. In that folder, finish it with {finish}. Or cancel it "
+            f"with {cancel}. If you did not start it, cancel it only if nobody needs the work done in it: {cost}.")
 
 
 UNMERGED = ("UU", "AA", "DD", "AU", "UA", "DU", "UD")   # Git's two-letter status of a conflicted path

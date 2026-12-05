@@ -1018,7 +1018,7 @@ class MergeReadTests(OwnEditCase):
 
     def assert_asks_to_end_the_merge(self, machine, engine):
         message = next(alert["message"] for alert in engine.alerts.open() if alert["key"] == "unfinished-merge")
-        for part in (str(machine.layout.config), "git commit", "git merge --abort", "If you did not start it, cancel it."):
+        for part in (str(machine.layout.config), "git commit", "git merge --abort", "If you did not start it, cancel it only if"):
             self.assertIn(part, message)
 
     def assert_left_alone(self, a):

@@ -72,9 +72,15 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
     if handler is None:
         print(f"agent-kit-sync cannot resolve a held change of kind {kind}.")
         return 2
-    if choice in WRITES_CHECKOUT.get(kind, ()) and gitops.merge_unfinished(layout.config):
-        print(gitops.unfinished_merge_advice(layout.config) + " This held change stays as it is; resolve it again once the merge is finished or canceled.")
-        return 1
+    if choice in WRITES_CHECKOUT.get(kind, ()):
+        try:
+            state = gitops.unfinished(layout.config)
+        except gitops.GitReadError as error:
+            print(f"Git could not read the state of the config repo checkout, so this held change stays as it is: {error}")
+            return 1
+        if state is not None:
+            print(gitops.unfinished_advice(layout.config, state) + " This held change stays as it is; resolve it again after that.")
+            return 1
     try:
         message = handler(layout, machine, index, entry, choice)
     except Refused as refusal:
