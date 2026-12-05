@@ -152,6 +152,27 @@ class WindowsEntryTests(unittest.TestCase):
                 self.assertEqual(windows_hook_quote(text), expected)
 
 
+class DispatcherTimeoutTests(unittest.TestCase):
+    def test_only_codex_session_end_uses_the_three_second_budget(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from agent_kit_sync import register
+
+        machine = SimpleNamespace(python=sys.executable)
+        layout = SimpleNamespace(launcher=Path("launcher.py"))
+        hooks = [{"events": ["session_end", "stop"], "timeout": 90}]
+        for system in ("windows", "macos", "linux"):
+            with mock.patch.object(register, "os_name", return_value=system), mock.patch.object(register, "git_bash", return_value=None):
+                for app, event, expected in (
+                    ("codex", "SessionEnd", 3),
+                    ("codex", "Stop", 95),
+                    ("claude", "SessionEnd", 95),
+                ):
+                    with self.subTest(system=system, app=app, event=event):
+                        entries = register.desired_entries(layout, machine, app, hooks, False)
+                        self.assertEqual(entries[event]["handler"]["timeout"], expected)
+
+
 def powershell_programs():
     """Every PowerShell here. Claude Code and Cursor use PowerShell 7 when present, else Windows PowerShell 5.1."""
     found = []

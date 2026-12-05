@@ -360,7 +360,11 @@ def desired_entries(layout: Layout, machine: Machine, app: str, hooks: List[dict
             handler = {"type": "command", "command": shell_join(parts), "timeout": 60}
             if os_name() == "windows":
                 handler["commandWindows"] = subprocess.list2cmdline(parts)
-        handler["timeout"] = max(60, spec.get("seconds", 0) + 5)
+        if app == "codex" and event == "session_end":
+            # Codex clamps longer SessionEnd timeouts and reports a warning for each workspace.
+            handler["timeout"] = 3
+        else:
+            handler["timeout"] = max(60, spec.get("seconds", 0) + 5)
         matcher = spec["matcher"] if event in ("pre_tool_use", "post_tool_use") else ("" if app == "claude" else None)
         result[native] = {"matcher": matcher, "handler": handler}
     return result
