@@ -1522,6 +1522,19 @@ class ResolvedAsItGoesTests(OwnEditCase):
         self.assertEqual(report.errors, [])
         self.assertIn('name = "notes"', self.pushed("modules/work/module.toml"))
 
+    def test_a_failure_to_stage_a_restored_entry_leaves_nothing_that_stops_the_abort(self):
+        a = self.removed_skill_then_a_conflict()
+        stages_it = lambda args: args[:2] == ["add", "--"] and "modules/work/module.toml" in args
+        with failing_command(stages_it, times=1) as fake:
+            with self.assertRaises(gitops.GitError):
+                a.sync()
+        self.assertEqual(fake.failed, 1)
+        self.assertFalse(merge_left(a))
+        self.assertEqual(git(a.layout.config, "status", "--porcelain"), "")
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn('name = "notes"', self.pushed("modules/work/module.toml"))
+
     def test_a_kept_file_that_sorts_before_a_conflicted_manifest_never_commits_its_markers(self):
         helper = {"modules/work/agents/helper.md": "---\nname: helper\ndescription: Helps\n---\nHelp.\n"}
         ours = '[[sections]]\nname = "ours"\nfile = "sections/plain.md"\n'

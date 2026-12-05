@@ -1868,8 +1868,14 @@ class Engine:
                 take_back.append(self._record_kept(path, "Another machine" if code == "UD" else "This machine"))
                 gitops.run(self.checkout, "checkout", "--ours" if code == "UD" else "--theirs", "--", path, check=False)
                 parts = PurePosixPath(path).parts
-                restored = self._restore_manifest_entries(parts[1], local, remote) if len(parts) >= 2 and parts[0] == "modules" else []
-                gitops.run(self.checkout, "add", "--", path, *restored)  # One write of the index.
+                written: Dict[str, Optional[bytes]] = {}
+                try:
+                    if len(parts) >= 2 and parts[0] == "modules":
+                        self._restore_manifest_entries(parts[1], local, remote, written)
+                    gitops.run(self.checkout, "add", "--", path, *written)  # One write of the index.
+                except BaseException:
+                    self._write_back(written)  # `git merge --abort` refuses over a manifest changed and not staged.
+                    raise
             else:
                 if target.exists():
                     gitops.run(self.checkout, "rm", "-q", "--", path)
@@ -1927,9 +1933,17 @@ class Engine:
                         text = tomledit.append_entry_text(text, raw)
         return text.encode("utf-8")
 
-    def _restore_manifest_entries(self, module: str, local: str, remote: str) -> List[str]:
-        """Put back module.toml entries for items whose files the merge kept because of an edit. Returns
-        the checkout paths of the files written, for the caller to stage."""
+    def _write_back(self, written: Dict[str, Optional[bytes]]) -> None:
+        """Give each checkout file in `written` the content it had; None for a file that was not there."""
+        for rel, before in written.items():
+            if before is None:
+                (self.checkout / rel).unlink(missing_ok=True)
+            else:
+                atomic_write(self.checkout / rel, before)
+
+    def _restore_manifest_entries(self, module: str, local: str, remote: str, written: Dict[str, Optional[bytes]]) -> None:
+        """Put back module.toml entries for items whose files the merge kept because of an edit. The caller
+        stages the files written; `written` receives each one's earlier content before it is written."""
         manifest_rel = f"modules/{module}/module.toml"
         current = read_or_none(self.checkout / manifest_rel)
         sources = [gitops.show(self.checkout, commit, manifest_rel) for commit in (local, remote)]
@@ -1952,17 +1966,17 @@ class Engine:
                         if raw:
                             text = tomledit.append_entry_text(text, raw)
                             names.add((array, name))
+        written[manifest_rel] = current
         atomic_write(self.checkout / manifest_rel, text.encode("utf-8"))
         kit = self.checkout / "kit.toml"
         try:
             kit_text = kit.read_text(encoding="utf-8") if kit.exists() else "format = 1\n"
             listed = {m.get("name") for m in toml.loads(kit_text).get("modules", [])}
         except (OSError, UnicodeDecodeError, toml.TOMLDecodeError):
-            return [manifest_rel]  # Loading the config repo after the merge reports the unreadable kit.toml.
-        if module in listed:
-            return [manifest_rel]
-        atomic_write(kit, tomledit.append_entry(kit_text, "modules", {"name": module}).encode("utf-8"))
-        return [manifest_rel, "kit.toml"]
+            return  # Loading the config repo after the merge reports the unreadable kit.toml.
+        if module not in listed:
+            written["kit.toml"] = read_or_none(kit)
+            atomic_write(kit, tomledit.append_entry(kit_text, "modules", {"name": module}).encode("utf-8"))
 
     def push(self) -> None:
         try:
