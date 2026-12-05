@@ -9,7 +9,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from .fsutil import atomic_write, read_or_none
 from .paths import Layout
@@ -377,6 +377,26 @@ class Held:
         entries.append(entry)
         _save(self.path, entries)
         return entry
+
+    def snapshot(self, key: str) -> Optional[Tuple[dict, Dict[str, bytes]]]:
+        """The entry held for `key` with its saved files, for put_back; None when there is none."""
+        entry = self.by_key(key)
+        if entry is None:
+            return None
+        blobs = {name: self.blob(entry, name) for name in entry.get("files", {})}
+        return entry, {name: blob for name, blob in blobs.items() if blob is not None}
+
+    def put_back(self, key: str, before: Optional[Tuple[dict, Dict[str, bytes]]]) -> None:
+        """Take back an `add` of `key`: remove the entry it made, or restore the one it replaced."""
+        if before is None:
+            added = self.by_key(key)
+            if added is not None:
+                self.remove(added["id"])
+            return
+        entry, blobs = before
+        for name, blob in blobs.items():
+            atomic_write(Path(entry["files"][name]), blob)
+        _save(self.path, [other for other in self.all() if other.get("key") != key] + [entry])
 
     def blob(self, entry: dict, name: str) -> Optional[bytes]:
         path = entry.get("files", {}).get(name)

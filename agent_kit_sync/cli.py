@@ -105,7 +105,7 @@ def _one_run(args, layout: Layout) -> int:
             alerts.close("tool-update")
             _offline_count(layout, reset=True)
         if outcome == "offline" and network and _offline_count(layout) >= 20:
-            alerts.raise_("tool-update", f"agent-kit-sync has not reached its own repository in 20 runs, so it is not updating. {detail[-200:]}", "agent-kit-sync doctor")
+            alerts.raise_("tool-update", f"agent-kit-sync could not check its own repository in 20 runs, so it is not updating. {detail[-200:]}", "agent-kit-sync doctor")
     before = {alert["id"] for alert in alerts.open()}
     engine = Engine(layout)
     engine.throttle_fetch = bool(getattr(args, "quiet_wait", False))

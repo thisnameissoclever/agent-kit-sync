@@ -6,7 +6,7 @@ from . import processes
 import os
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence
+from typing import Dict, List, Optional, Sequence, Tuple
 
 NETWORK_TIMEOUT = 60
 LOCAL_TIMEOUT = 30
@@ -20,9 +20,10 @@ class GitError(Exception):
 
 
 class GitReadError(GitError):
-    """Git could not read a commit's name, a file, or a folder listing: it could not start, stopped with
-    an error, or printed output that cannot be parsed. Unlike a path or revision the repository lacks,
-    this says nothing about whether it is there, so a caller must never treat it as missing or deleted."""
+    """Git could not read from the repository, such as a commit's name, a file, or a folder listing: it
+    could not start, stopped with an error, printed output that cannot be parsed, or the repository is
+    damaged. Unlike a path or revision the repository lacks, this says nothing about whether it is there,
+    so a caller must never treat it as missing or deleted."""
 
 
 def git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
@@ -86,8 +87,36 @@ def _revision(repo: Path, name: str) -> Optional[str]:
 
 
 def head(repo: Path) -> Optional[str]:
-    """The checked-out commit; None before the first commit. Raises GitReadError when Git cannot say."""
-    return _revision(repo, "HEAD")
+    """The checked-out commit; None before the first commit. Raises GitReadError when Git cannot say,
+    including when HEAD names no commit although the repository has had one, as after a crash left
+    the branch file empty."""
+    found = _revision(repo, "HEAD")
+    if found is None:
+        damage = _lost_head(repo)
+        if damage:
+            raise GitReadError(["rev-parse", "--verify", "-q", "HEAD"], 1, damage)
+    return found
+
+
+def _lost_head(repo: Path) -> Optional[str]:
+    """What shows that a HEAD Git reads as absent is damaged; None for a repository before its first commit.
+
+    Git exits 1 without a message both before the first commit and for a branch file it cannot read as
+    a commit. Before the first commit, the branch HEAD names has neither a file nor a log. The HEAD file
+    is read directly, because `git symbolic-ref` fails on such a branch too.
+    """
+    folder = repo / ".git" if (repo / ".git").is_dir() else repo
+    try:
+        text = (folder / "HEAD").read_bytes().decode("utf-8", "replace").strip()
+    except OSError as error:
+        return f"HEAD names no commit, and {folder / 'HEAD'} cannot be read: {error}"
+    if not text.startswith("ref: "):
+        return f"HEAD names no commit, and {folder / 'HEAD'} names no branch"
+    name = text[len("ref: "):].strip()
+    for evidence in (folder / name, folder / "logs" / name):
+        if os.path.lexists(evidence):
+            return f"HEAD names no commit, although {evidence} exists, so the branch {name} is damaged"
+    return None
 
 
 def rev(repo: Path, ref: str) -> Optional[str]:
@@ -176,19 +205,44 @@ def ls_tree(repo: Path, commit: str, path: str) -> List[tuple]:
     return entries
 
 
-def status_porcelain(repo: Path) -> List[str]:
-    text = run(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all").stdout.decode("utf-8", "replace")
-    return [entry for entry in text.split("\0") if entry]
+def status_entries(repo: Path) -> List[Tuple[str, str, str]]:
+    """(two-letter code, path, path it was renamed from or "") for each entry of `git status`.
+
+    With -z, Git follows a renamed or copied path with a record that holds only the earlier path. A
+    rename also yields an entry for that earlier path, coded as deleted on the side that shows the
+    rename; a copy leaves the earlier file as it was. Raises GitReadError when Git cannot say.
+    """
+    args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
+    result = _read(repo, *args)
+    if result.returncode != 0:
+        raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+    records = iter(record for record in result.stdout.decode("utf-8", "replace").split("\0") if record)
+    entries = []
+    for record in records:
+        code, path, earlier = record[:2], record[3:], ""
+        if "R" in code or "C" in code:
+            earlier = next(records, "")
+        if "R" not in code:
+            entries.append((code, path, ""))
+            continue
+        entries.append((code, path, earlier))
+        entries.append(("D " if code[0] == "R" else " D", earlier, ""))
+    return entries
 
 
-def commit_all(repo: Path, message: str, identity: Dict[str, str], paths: Optional[List[str]] = None) -> Optional[str]:
-    """Stage `paths` (or everything) and commit. Returns the commit, or None when nothing changed."""
+def commit_all(repo: Path, message: str, identity: Dict[str, str], paths: Optional[List[str]] = None,
+               staged: bool = False) -> Optional[str]:
+    """Stage `paths` (or everything) and commit. Returns the commit, or None when nothing changed.
+
+    `staged` says the index already holds a change to commit, such as a `git rm` done by hand, whose
+    path `git add` would not find; without it, no `paths` means nothing to commit.
+    """
     if paths is None:
         run(repo, "add", "-A")
-    else:
-        if not paths:
-            return None
+    elif paths:
         run(repo, "add", "-A", "--", *paths)
+    elif not staged:
+        return None
     staged = run(repo, "diff", "--cached", "--quiet", check=False)
     if staged.returncode == 0:
         return None
@@ -206,7 +260,14 @@ def identity_env(identity: Dict[str, str]) -> Dict[str, str]:
 
 
 def has_remote(repo: Path, name: str = "origin") -> bool:
-    return run(repo, "remote", "get-url", name, check=False).returncode == 0
+    """Whether the checkout has the remote; False for a folder that is not a checkout. Raises
+    GitReadError when Git cannot list the remotes."""
+    if not (repo / ".git").exists():
+        return False
+    result = _read(repo, "remote")  # Exits 0 whether or not there is any remote.
+    if result.returncode != 0:
+        raise GitReadError(["remote"], result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+    return name in result.stdout.decode("utf-8", "replace").splitlines()
 
 
 def fetch(repo: Path, remote: str = "origin") -> None:
@@ -214,18 +275,30 @@ def fetch(repo: Path, remote: str = "origin") -> None:
 
 
 def branch(repo: Path) -> str:
-    """The checkout's current branch, or main when it has none yet."""
-    result = run(repo, "symbolic-ref", "--quiet", "--short", "HEAD", check=False)
-    name = result.stdout.decode().strip()
-    return name or "main"
+    """The checkout's current branch, or main when HEAD is detached. Raises GitReadError when Git cannot say."""
+    args = ["symbolic-ref", "--quiet", "--short", "HEAD"]
+    result = _read(repo, *args)
+    if result.returncode == 0:
+        return result.stdout.decode("utf-8", "replace").strip()
+    if result.returncode == 1:  # HEAD is not a symbolic ref.
+        return "main"
+    raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
 
 
 def upstream(repo: Path) -> str:
-    """The remote-tracking ref for the current branch, such as origin/main."""
+    """The remote-tracking ref for the current branch, such as origin/main. Raises GitReadError when Git cannot say."""
     name = branch(repo)
-    result = run(repo, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}", check=False)
-    found = result.stdout.decode().strip()
-    return found if result.returncode == 0 and found else f"origin/{name}"
+    # `git rev-parse @{upstream}` exits 128 both without an upstream and for a failure; for-each-ref exits 0
+    # without one.
+    args = ["for-each-ref", "--format=%(refname)%00%(upstream:short)", f"refs/heads/{name}"]
+    result = _read(repo, *args)
+    if result.returncode != 0:
+        raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+    for line in result.stdout.decode("utf-8", "replace").splitlines():
+        ref, _, found = line.partition("\0")
+        if ref == f"refs/heads/{name}" and found and rev(repo, found) is not None:
+            return found
+    return f"origin/{name}"
 
 
 def push(repo: Path, branch: str = "main", remote: str = "origin") -> bool:
@@ -239,7 +312,12 @@ def push(repo: Path, branch: str = "main", remote: str = "origin") -> bool:
 
 
 def is_ancestor(repo: Path, older: str, newer: str) -> bool:
-    return run(repo, "merge-base", "--is-ancestor", older, newer, check=False).returncode == 0
+    """Whether `older` is `newer` or one of its ancestors. Raises GitReadError when Git cannot say."""
+    args = ["merge-base", "--is-ancestor", older, newer]
+    result = _read(repo, *args)
+    if result.returncode in (0, 1):
+        return result.returncode == 0
+    raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
 
 
 LOCAL_REFS = "refs/agent-kit-sync/own/"
@@ -281,8 +359,15 @@ def prune_local_refs(repo: Path, keep) -> None:
 
 
 def merge_unfinished(repo: Path) -> bool:
-    """True while a merge in the checkout has been started and neither committed nor aborted."""
+    """True while a merge in the checkout has been started and neither committed nor aborted, whatever
+    its MERGE_HEAD file holds."""
     return (repo / ".git" / "MERGE_HEAD").exists()
+
+
+def unfinished_merge_advice(repo: Path) -> str:
+    """What a person is told while a merge in the config repo checkout is unfinished."""
+    return (f"A merge in the config repo checkout, {repo}, is unfinished. In that folder, finish the merge "
+            "with git commit, or cancel it with git merge --abort.")
 
 
 UNMERGED = ("UU", "AA", "DD", "AU", "UA", "DU", "UD")   # Git's two-letter status of a conflicted path
@@ -291,8 +376,7 @@ UNMERGED = ("UU", "AA", "DD", "AU", "UA", "DU", "UD")   # Git's two-letter statu
 def unmerged(repo: Path) -> Dict[str, str]:
     """Paths left conflicted by a merge, with Git's two-letter status such as UU, AA, DU, or UD."""
     entries = {}
-    for entry in status_porcelain(repo):
-        code, path = entry[:2], entry[3:]
+    for code, path, _earlier in status_entries(repo):
         if code in UNMERGED:
             entries[path] = code
     return entries

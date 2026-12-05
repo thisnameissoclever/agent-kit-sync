@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -372,15 +371,17 @@ class Engine:
         for alert in self.alerts.open():
             if alert.get("key", "").startswith("size:"):
                 self.alerts.close(alert["key"])
-        if not self._end_unfinished_merge():
+        if self._merge_still_unfinished():
             return self._finish()
+        self.alerts.close("unfinished-merge")
         # Taken before any merge: the fallback for what this machine last installed; see _seed_fields.
-        self.start_head, unread = None, None
+        self.start_head, remote, unread = None, False, None
         try:
             self.start_head = self._current_head()
+            remote = network and gitops.has_remote(self.checkout)
         except gitops.GitReadError as error:
             unread = error
-        modules = self._load_or_alert(recover_from_remote=network)
+        modules = self._load_or_alert(recover_from_remote=remote)
         if unread is not None:
             self._history_unread(unread)
         if modules is None or unread is not None:
@@ -389,6 +390,10 @@ class Engine:
         if changes:
             self.carry_modules = modules
             self.carry_back(modules, changes)
+            # Forgotten at once: should a later step of this run fail, the next run would otherwise take
+            # this machine's own deletion for a removal from the config repo, and could ask about it.
+            for item_key in self.report.deletions:
+                self.index.items.pop(item_key, None)
             self.index.save()  # The own versions recorded for the edits, which a later failure must not lose.
         try:
             self.commit_local("Sync edits from " + self.machine.name)
@@ -401,8 +406,9 @@ class Engine:
         modules = self._load_or_alert()
         if modules is None:
             return self._finish()
-        self.install(modules, incoming=False)
-        if network and gitops.has_remote(self.checkout):
+        if not self.install(modules, incoming=False):
+            return self._finish()  # Its report says everything stays as installed, so nothing later installs.
+        if remote:
             if not self._fetched_for_recovery:
                 self.merge_remote()
             if self._merge_still_unfinished():
@@ -413,7 +419,7 @@ class Engine:
                 return self._finish()
             self._close_deletions_of_removed_items(modules)
         self.install(modules, incoming=True)
-        if network and gitops.has_remote(self.checkout) and not self.machine.cloud:
+        if remote and not self.machine.cloud:
             self.push()
         if not self._history_failed:
             self.alerts.close("history")
@@ -426,70 +432,33 @@ class Engine:
     def _history_unread(self, error: gitops.GitError, outcome: str = "this machine keeps everything as installed for now") -> None:
         """Report that Git failed to read the config repo, and what this run leaves undone because of it."""
         self._history_failed = True
-        message = f"agent-kit-sync could not read the config repo's history, so {outcome}. {error}"
+        message = f"agent-kit-sync could not read the config repo, so {outcome}. {error}"
         self.alerts.raise_("history", message, "agent-kit-sync status")
         if message not in self.report.errors:
             self.report.errors.append(message)
 
     def _merge_still_unfinished(self) -> bool:
-        """True, with an error reported, while the checkout holds an unfinished merge, such as one that
-        could not be aborted. Its files may hold conflict markers, so nothing more is read from them."""
+        """True, with the unfinished-merge alert raised, while the checkout holds an unfinished merge.
+
+        A person may be resolving it, and its files may hold conflict markers, so the run leaves the
+        checkout as it is and neither commits, merges, installs, nor pushes from it.
+        """
         if not gitops.merge_unfinished(self.checkout):
             return False
-        message = "a merge in the config repo checkout is unfinished, so nothing more is committed, installed, or pushed"
+        message = gitops.unfinished_merge_advice(self.checkout) + " Until then agent-kit-sync does not commit, merge, install, or push."
+        self.alerts.raise_("unfinished-merge", message, "agent-kit-sync status")
         if message not in self.report.errors:
             self.report.errors.append(message)
         return True
 
-    def _end_unfinished_merge(self) -> bool:
-        """Abort a merge left unfinished in the checkout; False when it is still there afterwards.
-
-        Committing it could conclude a merge only partly resolved, which every machine would read as
-        deletions. Aborting it keeps both sides' commits, and the next merge starts again. A file
-        holding what neither side has, such as a resolution made by hand, is saved as a held change
-        first. One that still has conflict markers can only be discarded there, so `use-this` never
-        puts markers back for a commit.
-        """
-        if not gitops.merge_unfinished(self.checkout):
-            self.alerts.close("unfinished-merge")
-            return True
+    def _abort_own_merge(self) -> bool:
+        """Abort the merge this run started; True when Git did. A merge still there afterwards is reported."""
         try:
-            saved, changed_since = [], []
-            entries = iter(gitops.status_porcelain(self.checkout))
-            for entry in entries:
-                code, path = entry[:2], entry[3:]
-                if "R" in code or "C" in code:
-                    next(entries, None)  # A rename or copy lists the earlier path as a record of its own.
-                if code not in gitops.UNMERGED:
-                    if code[0] in (" ", "?"):
-                        continue  # The merge did not touch it, so aborting leaves it as it is.
-                    if code[1] != " ":
-                        changed_since.append(path)  # Git refuses to abort over some merged files changed since.
-                data = read_or_none(self.checkout / path)
-                if data is None:
-                    continue
-                ours = gitops.show(self.checkout, "HEAD", path)
-                if data != ours and data != gitops.show(self.checkout, "MERGE_HEAD", path):
-                    saved.append((path, data, ours))
-            for path, data, ours in saved:
-                # Keyed by content, so it never replaces another file saved for this path.
-                summary = f"{path} was part of an unfinished merge in the config repo checkout, which was aborted, so this copy of it was saved."
-                marked = all(re.search(mark, data, re.M) for mark in (rb"^<<<<<<< ", rb"^>>>>>>> "))
-                if marked:
-                    summary += " It still has conflict markers, so copy anything you need from the saved file before you discard it."
-                self._hold_checkout_file(path, summary, data, ours, key=f"unfinished-merge:{path}:{sha256(data)[:12]}",
-                                         choices=["discard"] if marked else None)
-                self.report.held.append(path)
-            for path in changed_since:
-                gitops.run(self.checkout, "checkout", "-q", "--", path)  # Back to the merge's result; saved above.
-            gitops.run(self.checkout, "merge", "--abort")
-        except (gitops.GitError, OSError) as error:
-            message = f"agent-kit-sync could not end the unfinished merge in the config repo checkout, so this machine keeps everything as installed for now. {error}"
-            self.alerts.raise_("unfinished-merge", message, "agent-kit-sync status")
-            self.report.errors.append(message)
-            return False
-        self.alerts.close("unfinished-merge")
-        return True
+            aborted = gitops.run(self.checkout, "merge", "--abort", check=False).returncode == 0
+        except (gitops.GitError, OSError):
+            aborted = False
+        self._merge_still_unfinished()
+        return aborted
 
     def _close_deletions_of_removed_items(self, modules: List[Module]) -> None:
         """Close each held deletion of an item the merged config repo no longer has. The item's index
@@ -507,7 +476,7 @@ class Engine:
         try:
             _inventory, modules = self.load_modules()
         except ConfigError as error:
-            if recover_from_remote and gitops.has_remote(self.checkout):
+            if recover_from_remote:
                 self._fetched_for_recovery = True
                 self.merge_remote()
                 return None if self._merge_still_unfinished() else self._load_or_alert()
@@ -528,7 +497,7 @@ class Engine:
 
     def _prune_own_versions(self) -> None:
         """Delete the refs of own versions nothing names any more: no item, pin, or kept run record."""
-        if not (self.checkout / ".git").exists():
+        if not (self.checkout / ".git").exists() or gitops.merge_unfinished(self.checkout):
             return
         try:
             keep = {value for info in self.index.items.values() for value in (info.get("commit"), info.get("own")) if value}
@@ -1071,8 +1040,10 @@ class Engine:
             self._update_local_text(module.name, item.name, prepend, append)
             _p, old_base, _a = sections.split_local(old_render)
             values = values_for(self.layout, self.machine, module.name, change.app, self._hook_commands(module))
-            return render.carry_back_text(source.decode("utf-8"), old_base, edited_base, values).encode("utf-8")
+            return self._carry_onto(module, item, change, source_rel, source,
+                                    lambda text: render.carry_back_text(text, old_base, edited_base, values))
         entry = self.index.copies[change.copy_key]
+        found = change   # With any local text of an override still around it, as _verify_render reads it.
         old_render = self.index.rendered(change.copy_key)
         if old_render is None or source is None:
             raise render.RenderError("the copy this edit started from is not on record")
@@ -1089,17 +1060,55 @@ class Engine:
             old_render = old_text.encode("utf-8")
         values = values_for(self.layout, self.machine, module.name, change.app, self._hook_commands(module))
         if kind == "copy":
-            if source != old_render:
+            if source != old_render and source != change.new:   # Equal to the edit: it is carried already.
                 raise render.RenderError("the source changed since this copy was written")
             return change.new
         edited = change.new.decode("utf-8")
         if kind == "text":
-            return render.carry_back_text(source.decode("utf-8"), old_render.decode("utf-8"), edited, values).encode("utf-8")
-        if kind == "agent-md":
-            return render.carry_back_agent_md(source.decode("utf-8"), change.app, old_render.decode("utf-8"), edited, values).encode("utf-8")
-        if kind == "agent-codex":
-            return render.carry_back_agent_codex(source.decode("utf-8"), old_render.decode("utf-8"), edited, values).encode("utf-8")
-        raise render.RenderError(f"unknown copy kind {kind}")
+            carry = lambda text: render.carry_back_text(text, old_render.decode("utf-8"), edited, values)
+        elif kind == "agent-md":
+            carry = lambda text: render.carry_back_agent_md(text, change.app, old_render.decode("utf-8"), edited, values)
+        elif kind == "agent-codex":
+            carry = lambda text: render.carry_back_agent_codex(text, old_render.decode("utf-8"), edited, values)
+        else:
+            raise render.RenderError(f"unknown copy kind {kind}")
+        return self._carry_onto(module, item, found, source_rel, source, carry)
+
+    def _carry_onto(self, module: Module, item: Item, change: LocalChange, source_rel: str, source: bytes,
+                    carry: Callable[[str], str]) -> bytes:
+        """The source with the edit carried onto it by `carry`, or as it is when it already holds the edit."""
+        try:
+            return carry(source.decode("utf-8")).encode("utf-8")
+        except render.RenderError:
+            if not self._already_carried(module, item, change, source_rel, source, carry):
+                raise
+            return source
+
+    def _already_carried(self, module: Module, item: Item, change: LocalChange, source_rel: str, source: bytes,
+                         carry: Callable[[str], str]) -> bool:
+        """True when the source holds the edit already, as after a sync that wrote it there and failed
+        before it wrote the copies.
+
+        The source must render to the edited copy. For a config repo module it must also be the version
+        this machine installs, which then records the edit, or what carrying the edit onto that version
+        gives, because a source that only renders to this copy may hold, in lines another app's copy
+        shows, a change this machine has not installed.
+        """
+        try:
+            self._verify_render(module, item, change, {source_rel: source})
+            if module.local:
+                return True
+            base = installed_base(self.checkout, self.machine, self.index, module, item.key)
+            if base is None:
+                return False
+            installed = CommitTree(self.checkout, base, module.root.relative_to(self.checkout).as_posix()).read(source_rel)
+            if installed is None:
+                return False
+            if _unix_breaks(installed) == _unix_breaks(source):
+                return True
+            return _unix_breaks(carry(installed.decode("utf-8")).encode("utf-8")) == _unix_breaks(source)
+        except render.RenderError:
+            return False
 
     def _write_override_file(self, module: str, item: str, kind: str, data: bytes) -> None:
         override = self.machine.overrides.get(f"{module}/{item}") or {}
@@ -1334,15 +1343,19 @@ class Engine:
         earlier: Dict[str, Optional[bytes]] = {}   # path: its bytes at the commit before this one
         templated_paths, header_paths = self._templated_paths()
         systems = self._systems_by_module()
-        for entry in gitops.status_porcelain(self.checkout):
-            status, path = entry[:2], entry[3:]
-            if " -> " in path:
-                path = path.split(" -> ", 1)[1]
+        unstaged: Dict[str, bool] = {}   # changed path: whether `git add` still has to stage it
+        renamed: Dict[str, str] = {}     # new path of a rename: the path it was renamed from
+        for status, path, renamed_from in gitops.status_entries(self.checkout):
             if ignored(path, ()):
                 # Never commit a cache or junk file; drop it from the checkout.
                 if "?" in status:
                     (self.checkout / path).unlink()
                 continue
+            # A change staged by hand, such as a `git rm`, can name a path that `git add` would not find.
+            unstaged[path] = unstaged.get(path, False) or status[1] != " "
+            if renamed_from:
+                renamed[path] = renamed_from
+        for path in unstaged:
             target = self.checkout / path
             data = read_or_none(target)
             if data is not None:
@@ -1376,8 +1389,10 @@ class Engine:
             # Save the failing file as a held change, then put it back to its last commit so it never blocks a later merge.
             data = read_or_none(self.checkout / path)
             committed = earlier[path]
+            renamed_from = renamed.get(path)
+            undone = f" Its rename from {renamed_from} was undone." if renamed_from else ""
             if data is not None:
-                self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set back: " + "; ".join(str(p) for p in problems[:3]), data, committed)
+                self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set back: " + "; ".join(str(p) for p in problems[:3]) + undone, data, committed)
             if committed is not None:
                 gitops.run(self.checkout, "checkout", "HEAD", "--", path, check=False)
             else:
@@ -1385,12 +1400,17 @@ class Engine:
                 gitops.run(self.checkout, "rm", "-fq", "--cached", "--ignore-unmatch", "--", path, check=False)
                 remove_file(self.checkout / path)
                 prune_empty_dirs((self.checkout / path).parent, self.checkout)
-            self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit {path} in the config repo, because it failed the checks: " + "; ".join(str(p) for p in problems[:3]) + ". It was set back to the last synced version.", "agent-kit-sync status")
+            if renamed_from in paths and not os.path.lexists(self.checkout / renamed_from):
+                # The whole rename goes back, so the removal of the earlier file is never committed alone.
+                gitops.run(self.checkout, "checkout", "-q", "HEAD", "--", renamed_from)
+                paths.remove(renamed_from)
+            self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit {path} in the config repo, because it failed the checks: " + "; ".join(str(p) for p in problems[:3]) + ". It was set back to the last synced version." + undone, "agent-kit-sync status")
         for path in paths:
             if path not in manifest_fixes:
                 self.alerts.close(f"checkout:{path}")
+        to_add = [path for path in paths if unstaged[path] or path in manifest_fixes]
         try:
-            commit = gitops.commit_all(self.checkout, message, self.machine.git_identity, paths=paths)
+            commit = gitops.commit_all(self.checkout, message, self.machine.git_identity, paths=to_add, staged=len(to_add) < len(paths))
         except gitops.GitReadError as error:
             # The commit is made and only its name could not be read, so nothing in it is recorded as own work.
             self._history_unread(error, "the changes this machine just committed are not recorded as its own work")
@@ -1418,13 +1438,12 @@ class Engine:
                     self.index.drop_own_file(path)
             self._approve_own_items(paths, head, commit)
 
-    def _hold_checkout_file(self, path: str, summary: str, ours: bytes, set_back: Optional[bytes], key: str = "",
-                            choices: Optional[List[str]] = None) -> None:
+    def _hold_checkout_file(self, path: str, summary: str, ours: bytes, set_back: Optional[bytes]) -> None:
         """Save a checkout file that was set back, with what it was set back to, so `use-this` can tell if it changed since."""
         data = {"ours": ours}
         if set_back is not None:
             data["set-back"] = set_back
-        self.held.add(key or f"checkout:{path}", "checkout-edit", summary, choices or ["discard", "use-this"], data, path=path, set_back_absent=set_back is None)
+        self.held.add(f"checkout:{path}", "checkout-edit", summary, ["discard", "use-this"], data, path=path, set_back_absent=set_back is None)
 
     def _approve_own_items(self, paths: List[str], parent: Optional[str], commit: Optional[str] = None) -> None:
         """Items this machine just committed, such as a `remember` entry or an `add`, are its own
@@ -1655,14 +1674,16 @@ class Engine:
                     headers |= {path for path in paths if path.endswith(".md")}
         return found, headers
 
-    def merge_remote(self) -> None:
-        self._merge_remote()
+    def merge_remote(self) -> bool:
+        """Fetch and merge the config repo; False when that failed, which an alert or error then reports."""
+        merged = self._merge_remote()
         # The merge can bring a new kit.toml [policy] table, which applies in this same sync.
         fresh = load_machine(self.layout)
         for name in ("policy", "policy_sources", "policy_notes", "policy_problems"):
             setattr(self.machine, name, getattr(fresh, name))
+        return merged
 
-    def _merge_remote(self) -> None:
+    def _merge_remote(self) -> bool:
         # A run started after a file write fetches at most once a minute; every other run fetches.
         if not self.throttle_fetch or time.time() - self.index.last_fetch >= 60 or self.report.edits or self.report.deletions:
             try:
@@ -1671,68 +1692,71 @@ class Engine:
             except gitops.GitError as error:
                 self.alerts.raise_("fetch", f"agent-kit-sync could not fetch the config repo: {error}", "agent-kit-sync status")
                 self.report.errors.append(str(error))
-                return
+                return False
             self.alerts.close("fetch")
         try:
-            self._merge_fetched()
+            return self._merge_fetched()
         except gitops.GitReadError as error:
             self._history_unread(error, "nothing from the config repo was merged this time")
+            return False
 
-    def _merge_fetched(self) -> None:
-        """Merge the fetched upstream into the checkout. A merge that fails part way is aborted."""
-        if gitops.merge_unfinished(self.checkout):
-            return  # The next run ends it before anything else.
+    def _merge_fetched(self) -> bool:
+        """Merge the fetched upstream into the checkout; False when it could not be merged. A merge this
+        starts and cannot finish is aborted."""
+        if self._merge_still_unfinished():
+            return False  # Someone else's, started since this run began.
         upstream = gitops.upstream(self.checkout)
         remote = gitops.rev(self.checkout, upstream)
         local = gitops.head(self.checkout)
         if remote is None or (local and gitops.is_ancestor(self.checkout, remote, local)):
-            return
+            return True
         if local is None:
             gitops.run(self.checkout, "reset", "-q", "--hard", remote)
             self.report.merged = True
-            return
+            return True
+        fast_forward = gitops.is_ancestor(self.checkout, local, remote)  # Asked before anything is set aside.
         self._set_aside_uncommitted()
         env = gitops.identity_env(self.machine.git_identity)
-        if gitops.is_ancestor(self.checkout, local, remote):
+        if fast_forward:
             gitops.run(self.checkout, "merge", "-q", "--ff-only", upstream, env=env)
             self.report.merged = True
-            return
-        result = gitops.run(self.checkout, "merge", "--no-edit", "-q", upstream, check=False, env=env)
-        if result.returncode != 0:
-            if not gitops.unmerged(self.checkout):
-                gitops.run(self.checkout, "merge", "--abort", check=False)
-                self.alerts.raise_("merge", f"agent-kit-sync could not merge the config repo: {result.stdout.decode('utf-8', 'replace').strip()[-300:]}", "agent-kit-sync status")
-                self.report.errors.append("merge failed")
-                return
-            try:
-                record = self._resolve_conflicts(local, remote)
+            return True
+        take_back: List[Callable[[], object]] = []
+        try:
+            result = gitops.run(self.checkout, "merge", "--no-edit", "-q", upstream, check=False, env=env)
+            if result.returncode != 0:
+                if not gitops.unmerged(self.checkout):
+                    self._abort_own_merge()
+                    self.alerts.raise_("merge", f"agent-kit-sync could not merge the config repo: {result.stdout.decode('utf-8', 'replace').strip()[-300:]}", "agent-kit-sync status")
+                    self.report.errors.append("merge failed")
+                    return False
+                # Recorded before the commit, so a run that is killed just after it does not lose them.
+                for record in self._resolve_conflicts(local, remote):
+                    take_back.append(record())
                 gitops.run(self.checkout, "commit", "-q", "--no-verify", "--no-edit", env=env)
-            except BaseException:
-                # A merge left unfinished could be committed with entries missing, so it never stays.
-                try:
-                    gitops.run(self.checkout, "merge", "--abort", check=False)
-                except (gitops.GitError, OSError):
-                    pass  # The next run ends it; the error that stopped the merge is the one raised.
-                raise
-            for action in record:
-                action()
+        except BaseException:
+            # This run's own merge never stays: committed later, it could hold entries missing.
+            if self._abort_own_merge():
+                for undo in reversed(take_back):
+                    undo()
+            raise
         self.report.merged = True
+        return True
 
     def _set_aside_uncommitted(self) -> None:
         """Save files left uncommitted in the checkout as held changes, so they never block a merge."""
         aside = []
-        for entry in gitops.status_porcelain(self.checkout):
-            path = entry[3:].split(" -> ", 1)[-1]
+        for _code, path, _renamed_from in gitops.status_entries(self.checkout):
             aside.append((path, read_or_none(self.checkout / path), gitops.show(self.checkout, "HEAD", path)))
         for path, data, committed in aside:
             self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set aside before merging.", data or b"", committed)
         gitops.run(self.checkout, "reset", "-q", "--hard", "HEAD", check=False)
         gitops.run(self.checkout, "clean", "-fdq", check=False)
 
-    def _resolve_conflicts(self, local: str, remote: str) -> List[Callable[[], object]]:
-        """Resolve each conflicted file in the checkout; returns what to record once the merge is
-        committed, so that an aborted merge leaves no held change or alert about it."""
-        record: List[Callable[[], object]] = []
+    def _resolve_conflicts(self, local: str, remote: str) -> List[Callable[[], Callable[[], object]]]:
+        """Resolve each conflicted file in the checkout. Returns a step for each held change and alert
+        the resolution calls for, which records it and returns what takes it back."""
+        record: List[Callable[[], Callable[[], object]]] = []
         restored_items = set()
         for path, code in sorted(gitops.unmerged(self.checkout).items()):
             target = self.checkout / path
@@ -1745,8 +1769,7 @@ class Engine:
                     atomic_write(target, merged)
                 else:
                     gitops.run(self.checkout, "checkout", "--theirs", "--", path)
-                    record.append(partial(self.held.add, f"merge:{path}", "merge-conflict", f"This machine and another changed {path} in the same place. The other machine's version was kept; this machine's version is saved here.", ["discard", "use-this"], {"ours": ours}, path=path))
-                    record.append(partial(self.report.held.append, path))
+                    record.append(partial(self._record_conflict, path, ours))
                 gitops.run(self.checkout, "add", "--", path)
             elif code in ("UD", "DU"):
                 # One side deleted, the other edited: the edit wins and the item stays.
@@ -1755,8 +1778,7 @@ class Engine:
                 parts = PurePosixPath(path).parts
                 if len(parts) >= 2 and parts[0] == "modules":
                     restored_items.add(parts[1])
-                who = "Another machine" if code == "UD" else "This machine"
-                record.append(partial(self.alerts.raise_, f"kept:{path}", f"{who} deleted {path}, which the other machine had edited. The edit was kept, and the item stays.", "agent-kit-sync status"))
+                record.append(partial(self._record_kept, path, "Another machine" if code == "UD" else "This machine"))
             else:
                 if target.exists():
                     gitops.run(self.checkout, "rm", "-q", "--", path)
@@ -1765,6 +1787,28 @@ class Engine:
         for module in restored_items:
             self._restore_manifest_entries(module, local, remote)
         return record
+
+    def _record_conflict(self, path: str, ours: bytes) -> Callable[[], None]:
+        """Hold this machine's version of a conflicted file; returns what takes that back."""
+        key = f"merge:{path}"
+        before = self.held.snapshot(key)
+        self.held.add(key, "merge-conflict", f"This machine and another changed {path} in the same place. The other machine's version was kept; this machine's version is saved here.", ["discard", "use-this"], {"ours": ours}, path=path)
+        self.report.held.append(path)
+
+        def take_back() -> None:
+            self.held.put_back(key, before)
+            self.report.held.remove(path)
+
+        return take_back
+
+    def _record_kept(self, path: str, who: str) -> Callable[[], object]:
+        """Alert that an edited file stayed although one side deleted it; returns what takes that back."""
+        key = f"kept:{path}"
+        before = next((alert for alert in self.alerts.open() if alert.get("key") == key), None)
+        self.alerts.raise_(key, f"{who} deleted {path}, which the other machine had edited. The edit was kept, and the item stays.", "agent-kit-sync status")
+        if before is None:
+            return partial(self.alerts.close, key)
+        return partial(self.alerts.raise_, key, before["message"], before.get("command", ""))
 
     def _union_manifest(self, ours: bytes, theirs: bytes) -> bytes:
         """Take the other machine's module.toml and add back any entries only this machine has."""
@@ -1824,10 +1868,10 @@ class Engine:
         try:
             local = gitops.head(self.checkout)
             remote = gitops.rev(self.checkout, gitops.upstream(self.checkout))
+            if local is None or local == remote or (remote and gitops.is_ancestor(self.checkout, local, remote)):
+                return
         except gitops.GitReadError as error:
             self._history_unread(error, "nothing was pushed this time")
-            return
-        if local is None or local == remote or (remote and gitops.is_ancestor(self.checkout, local, remote)):
             return
         for attempt in range(2):
             try:
@@ -1836,13 +1880,15 @@ class Engine:
                     self.record.data["pushed"] = True
                     self.alerts.close("push")
                     return
+            except gitops.GitReadError as error:
+                self._history_unread(error, "nothing was pushed this time")
+                return
             except gitops.GitError as error:
                 self.alerts.raise_("push", f"agent-kit-sync could not push to the config repo: {error}", "agent-kit-sync status")
                 return
             if attempt == 0:
-                self.merge_remote()
-                if self._merge_still_unfinished():
-                    return
+                if not self.merge_remote():
+                    return  # Its own alert or error says why; the push would only be refused again.
                 modules = self._load_or_alert()
                 if modules is None:
                     return  # A config repo the merge broke: keep what is installed; run() still finishes.
@@ -2583,7 +2629,8 @@ class Engine:
                 problem = f"references missing directory {unsafe.path}. Inspect {selected}. The active source must refer to {projects / 'status'}."
             plan.errors.append(f"module {module}: {item} {problem} {action} Existing installed configuration is preserved.")
 
-    def install(self, modules: List[Module], incoming: bool) -> None:
+    def install(self, modules: List[Module], incoming: bool) -> bool:
+        """Install the modules; False, with nothing installed, when Git cannot say what to install."""
         try:
             head = self._current_head()  # Read once, before anything is written.
             effective, trees = self._effective_modules(modules, incoming, head)
@@ -2591,7 +2638,7 @@ class Engine:
             # The commit's name, or a read no single module accounts for: nothing is known about
             # what to install, so nothing changes this time.
             self._history_unread(error)
-            return
+            return False
 
         def tree_for(module: Module, item: Item) -> Tree:
             return trees.get(item.key) or Tree(module.root)
@@ -2689,6 +2736,7 @@ class Engine:
             for name in [name for name in self.index.modules if name not in self.config_modules]:
                 del self.index.modules[name]  # No longer a module of the config repo.
         self.index.save()
+        return True
 
     def _write_copies(self, plan: Plan, hooks: Optional[List[dict]] = None) -> None:
         wanted: Dict[str, Copy] = {}

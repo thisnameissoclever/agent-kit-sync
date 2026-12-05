@@ -4,21 +4,26 @@ When Git cannot read a commit's name, a file, or a folder listing, because it co
 stopped with an error, the tool shows Git's own error and keeps what this machine installed. Only a
 path or revision the repository truly lacks reads as missing. Git is made to fail here by replacing
 the process it would start with a result that exits 128, as Git does when it runs out of memory.
+
+The config repo checkout in other states a run must read correctly is covered here too: a damaged
+branch, a merge left unfinished, and changes staged by hand.
 """
 
 import io
+import json
 import subprocess
 from contextlib import contextmanager, redirect_stdout
-from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
-from support import git
-from test_module_fields import ALL_APPLY, CODE_ASKS, HOOK, NOTES, PLAIN, TOOLING, FieldsCase
+from support import git, remove_tree
+from test_module_fields import ALL_APPLY, CODE_ASKS, HOOK, NOTES, PLAIN, TEXT_ASKS, TOOLING, FieldsCase
 from test_own_edits import APPS, ASK_OUT, CODE_EDIT, EDITED, FOLDERS, SCRIPT, SKILL, OwnEditCase
 
 from agent_kit_sync import gitops, processes, testing, toml
 from agent_kit_sync.engine import Engine
 from agent_kit_sync.plan import Planner
+from agent_kit_sync.state import Alerts, Held, RunRecord
 
 REAL_RUN = processes.run
 FAILURE = b"fatal: simulated failure: Out of memory, malloc failed\n"
@@ -392,6 +397,14 @@ class RevisionReadTests(FieldsCase):
         empty = self.tmp / "empty"
         git(None, "init", "-q", str(empty))
         self.assertIsNone(gitops.head(empty))
+        (empty / "staged.txt").write_text("Staged.\n", encoding="utf-8")
+        git(empty, "add", "staged.txt")
+        self.assertIsNone(gitops.head(empty))
+        bare, clone = self.tmp / "bare.git", self.tmp / "clone-of-bare"
+        git(None, "init", "-q", "--bare", str(bare))
+        git(None, "clone", "-q", str(bare), str(clone))
+        self.assertIsNone(gitops.head(bare))
+        self.assertIsNone(gitops.head(clone))
         self.assertIsNone(gitops.rev(self.seed, "0" * 40))
         self.assertIsNone(gitops.rev(self.seed, "origin/nothing"))
         self.assertEqual(gitops.head(self.seed), self.head)
@@ -404,6 +417,39 @@ class RevisionReadTests(FieldsCase):
                     with self.assertRaises(gitops.GitReadError) as caught:
                         read()
                     self.assertIn(said, str(caught.exception))
+
+    def test_a_head_whose_branch_is_damaged_raises(self):
+        """A branch file left empty or garbled, as after a crash, or lost while its log stays."""
+        ref = self.seed / ".git" / "refs" / "heads" / "main"
+        self.assertTrue(ref.is_file())
+        for damage in (b"", b"garbage\n", b"\0" * 41, None):
+            with self.subTest(damage=damage):
+                if damage is None:
+                    ref.unlink()
+                else:
+                    ref.write_bytes(damage)
+                with self.assertRaises(gitops.GitReadError) as caught:
+                    gitops.head(self.seed)
+                self.assertIn("damaged", str(caught.exception))
+
+    def test_remote_branch_and_ancestry_questions_raise_when_git_fails(self):
+        self.assertTrue(gitops.has_remote(self.seed))
+        self.assertFalse(gitops.has_remote(self.seed, "nothing"))
+        self.assertFalse(gitops.has_remote(self.tmp / "no-checkout"))
+        self.assertEqual(gitops.branch(self.seed), "main")
+        self.assertEqual(gitops.upstream(self.seed), "origin/main")
+        self.assertTrue(gitops.is_ancestor(self.seed, self.head, self.head))
+        for command, read in (("remote", lambda: gitops.has_remote(self.seed)),
+                              ("symbolic-ref", lambda: gitops.branch(self.seed)),
+                              ("symbolic-ref", lambda: gitops.upstream(self.seed)),
+                              ("for-each-ref", lambda: gitops.upstream(self.seed)),
+                              ("merge-base", lambda: gitops.is_ancestor(self.seed, self.head, self.head))):
+            for how in ("exit", "start"):
+                with self.subTest(command=command, how=how), failing_command(lambda args: args[:1] == [command], how=how):
+                    with self.assertRaises(gitops.GitReadError):
+                        read()
+        git(self.seed, "checkout", "-q", "--detach")
+        self.assertEqual(gitops.branch(self.seed), "main")
 
     def test_a_folder_named_with_a_trailing_slash_is_not_absent(self):
         self.assertFalse(gitops._absent(self.seed, self.head, "modules/work/skills/notes/"))
@@ -805,32 +851,62 @@ class MergeReadTests(OwnEditCase):
         self.assertIn('name = "notes"', self.pushed("modules/work/module.toml"))
         self.assertIn("Local notes.", self.pushed("modules/work/skills/notes/SKILL.md"))
 
-    def conflicting_sections(self, rename=False):
-        moved = "Moved by the other machine.\n"
-        self.start(APPS, PLAIN, extra=dict({"modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\n8\n"}, **({"modules/work/old-name.md": moved} if rename else {})))
+    def conflicting_sections(self):
+        """This machine and another changed one section; the other also changed, added, and removed files."""
+        self.start(APPS, PLAIN, extra={"modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\n8\n", "modules/work/gone.md": "Gone.\n"})
         a = self.machine("a", policy=ALL_APPLY)
         a.sync()
         theirs = {"modules/work/sections/plain.md": "Theirs.\n", "modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\nTheirs.\n", "modules/work/added.md": "Added.\n"}
-        if rename:
-            theirs["modules/work/new-name.md"] = moved
-        self.other(theirs, remove=("modules/work/old-name.md",) if rename else ())
+        self.other(theirs, remove=("modules/work/gone.md",))
         a.write(a.layout.config / "modules" / "work" / "sections" / "plain.md", "Ours.\n")
         return a
 
     def test_a_merge_that_cannot_be_committed_is_aborted_and_records_nothing(self):
         a = self.conflicting_sections()
+        key = "merge:modules/work/sections/plain.md"
+        earlier = Held(a.layout).add(key, "merge-conflict", "An earlier conflict.", ["discard", "use-this"], {"ours": b"Earlier.\n"},
+                                     path="modules/work/sections/plain.md")
         with failing_command(lambda args: args[:1] == ["commit"] and "--no-edit" in args, times=1):
             with self.assertRaises(gitops.GitError):
                 a.sync()
         self.assert_no_merge(a)
-        from agent_kit_sync.state import Held
-        self.assertEqual([e for e in Held(a.layout).all() if e["kind"] == "merge-conflict"], [])
+        self.assertEqual([e for e in Held(a.layout).all() if e["kind"] == "merge-conflict"], [earlier])
+        self.assertEqual(Held(a.layout).blob(earlier, "ours"), b"Earlier.\n")
         engine, _report = a.sync()
         self.assertEqual(len([e for e in engine.held.all() if e["kind"] == "merge-conflict"]), 1)
 
-    def unfinished_merge(self, rename=False):
+    def test_a_run_killed_just_after_the_merge_commit_keeps_what_the_merge_recorded(self):
+        a = self.conflicting_sections()
+        a.write(a.layout.config / "modules" / "work" / "gone.md", "Edited here.\n")  # Removed by the other machine.
+
+        class Killed(BaseException):
+            pass
+
+        def killed(cmd, *args, **kwargs):
+            result = REAL_RUN(cmd, *args, **kwargs)
+            if isinstance(cmd, list) and cmd[:1] == ["git"] and _subcommand(cmd)[:1] == ["commit"] and "--no-edit" in cmd:
+                raise Killed()
+            return result
+
+        with mock.patch("agent_kit_sync.processes.run", killed):
+            with self.assertRaises(Killed):
+                a.sync()
+        self.assert_no_merge(a)
+        entry = next(e for e in Held(a.layout).all() if e["kind"] == "merge-conflict")
+        self.assertEqual(Held(a.layout).blob(entry, "ours").strip(), b"Ours.")
+        self.assertIn("kept:modules/work/gone.md", [alert["key"] for alert in Alerts(a.layout).open()])
+
+    def test_a_merge_that_fails_again_in_the_push_retry_does_not_blame_another_machine(self):
+        a, _path = self.conflicting_manifests()
+        with failing_command(lambda args: args == ["show", ":3:modules/work/module.toml"]):
+            engine, report = a.sync()
+        self.assertIn("history", alert_keys(engine))
+        self.assertNotIn("push", alert_keys(engine))
+        self.assertNotIn("keeps pushing", " ".join(report.errors))
+
+    def unfinished_merge(self):
         """A merge left in the checkout with one file conflicted and others merged."""
-        a = self.conflicting_sections(rename)
+        a = self.conflicting_sections()
         config = a.layout.config
         git(config, "commit", "-q", "-a", "-m", "ours")
         git(config, "fetch", "-q", "origin")
@@ -838,16 +914,66 @@ class MergeReadTests(OwnEditCase):
         self.assertTrue(merge_left(a))
         return a, config / "modules" / "work"
 
-    def test_an_unfinished_merge_that_renamed_a_file_is_aborted(self):
-        """Git lists a rename as two records, the new path and then the earlier one on its own."""
-        a, module = self.unfinished_merge(rename=True)
-        self.assertTrue(any(entry.startswith("R") for entry in gitops.status_porcelain(a.layout.config)))
-        a.write(module / "new-name.md", "Changed after Git renamed it.\n")
+    def checkout_state(self, machine):
+        """What a run could change in the checkout, and the config repo it pushes to."""
+        config = machine.layout.config
+        files = {p.relative_to(config).as_posix(): p.read_bytes() for p in (config / "modules").rglob("*") if p.is_file()}
+        head = (config / ".git" / "MERGE_HEAD").read_bytes()
+        return (git(config, "rev-parse", "HEAD"), git(config, "ls-files", "-s"), git(config, "for-each-ref"), files, head,
+                git(self.remote, "rev-parse", "main"))
+
+    def assert_asks_to_end_the_merge(self, machine, engine):
+        message = next(alert["message"] for alert in engine.alerts.open() if alert["key"] == "unfinished-merge")
+        for part in (str(machine.layout.config), "git commit", "git merge --abort"):
+            self.assertIn(part, message)
+
+    def assert_left_alone(self, a):
+        before, installed = self.checkout_state(a), a.read(".claude", "CLAUDE.md")
+        for _sync in range(2):
+            engine, report = a.sync()
+            self.assert_asks_to_end_the_merge(a, engine)
+            self.assertEqual(self.checkout_state(a), before)
+            self.assertEqual(a.read(".claude", "CLAUDE.md"), installed)
+            self.assertFalse(report.pushed)
+
+    def test_a_sync_leaves_an_unfinished_merge_to_whoever_is_resolving_it(self):
+        a, module = self.unfinished_merge()
+        a.write(module / "sections" / "plain.md", "Resolved by hand.\n")
+        git(a.layout.config, "add", "modules/work/sections/plain.md")
+        git(a.layout.config, "rm", "-q", "-f", "modules/work/notes.md")
+        a.write(module / "added.md", "Changed by hand.\n")
+        git(a.layout.config, "add", "modules/work/added.md")
+        self.assert_left_alone(a)
+        git(a.layout.config, "merge", "--abort")
         engine, report = a.sync()
         self.assertEqual(report.errors, [])
-        self.assert_no_merge(a)
-        self.assertIn("Changed after Git renamed it.\n", self.saved_from_merge(engine))
-        self.assertEqual(self.pushed("modules/work/new-name.md"), "Moved by the other machine.\n")
+        self.assertNotIn("unfinished-merge", alert_keys(engine))
+
+    def test_a_merge_head_with_nothing_in_it_still_stops_the_sync(self):
+        a, _module = self.unfinished_merge()
+        (a.layout.config / ".git" / "MERGE_HEAD").write_bytes(b"")
+        self.assert_left_alone(a)
+
+    def test_commands_that_write_in_the_checkout_wait_for_an_unfinished_merge(self):
+        a, module = self.unfinished_merge()
+        a.write(a.layout.config / "modules" / "shared-memory" / "entries" / "old.md", "An old rule.\n")
+        source = self.tmp / "extra.txt"
+        source.write_text("Extra.\n", encoding="utf-8")
+        entry = Held(a.layout).add("merge:modules/work/notes.md", "merge-conflict", "A conflict.", ["discard", "use-this"],
+                                   {"ours": b"Mine.\n"}, path="modules/work/notes.md")
+        record = RunRecord(a.layout)
+        record.data["commits"].append(git(a.layout.config, "rev-parse", "HEAD").strip())
+        record.save()
+        before = self.checkout_state(a)
+        commands = (("remember", "A new rule."), ("forget", "old"), ("add", str(source), "--module", "work"),
+                    ("held", "resolve", entry["id"], "use-this"), ("undo", "--yes"))
+        for command in commands:
+            with self.subTest(command=command[0]):
+                code, out = self.cli(a, *command)
+                self.assertEqual(code, 1)
+                self.assertIn("git merge --abort", out)
+                self.assertEqual(self.checkout_state(a), before)
+        self.assertIsNotNone(Held(a.layout).find(entry["id"]))
 
     def test_committing_never_concludes_an_unfinished_merge(self):
         a, _module = self.unfinished_merge()
@@ -857,53 +983,291 @@ class MergeReadTests(OwnEditCase):
         self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), before)
         self.assertTrue(merge_left(a))
 
-    def test_a_sync_aborts_an_unfinished_merge_and_saves_what_neither_side_has(self):
-        a, module = self.unfinished_merge()
-        a.write(module / "sections" / "plain.md", "Resolved by hand.\n")
-        a.write(module / "notes.md", "Changed after Git merged it.\n")
-        a.write(module / "added.md", "Changed after Git added it.\n")
-        engine, report = a.sync()
-        self.assertEqual(report.errors, [])
-        self.assert_no_merge(a)
-        saved = self.saved_from_merge(engine)
-        for text in ("Resolved by hand.\n", "Changed after Git merged it.\n", "Changed after Git added it.\n"):
-            self.assertEqual(saved[text], ["discard", "use-this"])
-        # The tool's own merge then runs: both commits survive, and no conflict marker is ever committed.
-        self.assertEqual(self.pushed("modules/work/sections/plain.md"), "Theirs.\n")
-        self.assertTrue(any(e["kind"] == "merge-conflict" for e in engine.held.all()))
-
-    def test_a_sync_changes_nothing_while_an_unfinished_merge_cannot_be_aborted(self):
-        a, _module = self.unfinished_merge()
-        before = git(a.layout.config, "rev-parse", "HEAD")
-        installed = a.read(".claude", "CLAUDE.md")
-        with failing_command(lambda args: args == ["merge", "--abort"]):
-            engine, report = a.sync()
-        self.assertIn("could not end the unfinished merge", " ".join(report.errors))
-        self.assertIn("unfinished-merge", alert_keys(engine))
-        self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), before)
-        self.assertEqual(a.read(".claude", "CLAUDE.md"), installed)
-        engine, report = a.sync()
-        self.assertEqual(report.errors, [])
-        self.assertNotIn("unfinished-merge", alert_keys(engine))
-        marked = [choices for text, choices in self.saved_from_merge(engine).items() if "<<<<<<<" in text]
-        self.assertEqual(marked, [["discard"]])  # Saved, and never offered back to be committed.
-
-    @staticmethod
-    def saved_from_merge(engine) -> dict:
-        """Each file saved from an aborted merge, with the choices offered for it."""
-        return {Path(e["files"]["ours"]).read_text(encoding="utf-8"): e["choices"] for e in engine.held.all() if e.get("key", "").startswith("unfinished-merge:")}
-
-    def test_nothing_installs_from_a_merge_that_fails_and_cannot_be_aborted(self):
+    def test_nothing_installs_or_pushes_while_its_own_merge_cannot_be_aborted(self):
         a = self.conflicting_sections()
         stuck = (["show", ":2:modules/work/sections/plain.md"], ["merge", "--abort"])
         with failing_command(lambda args: args in stuck):
-            _engine, report = a.sync()
+            engine, report = a.sync()
         self.assertTrue(merge_left(a))
-        self.assertIn("is unfinished", " ".join(report.errors))
+        self.assert_asks_to_end_the_merge(a, engine)
+        self.assertFalse(report.pushed)
         installed = a.read(".claude", "CLAUDE.md")
         self.assertIn("Ours.", installed)
         self.assertNotIn("<<<<<<<", installed)
-        _engine, report = a.sync()
+        self.assert_left_alone(a)  # Git works again, and the merge is now for a person to end.
+        git(a.layout.config, "merge", "--abort")
+        engine, report = a.sync()
         self.assertEqual(report.errors, [])
         self.assert_no_merge(a)
+        self.assertNotIn("unfinished-merge", alert_keys(engine))
         self.assertIn("Theirs.", a.read(".claude", "CLAUDE.md"))
+
+    def test_its_own_merge_is_aborted_when_git_cannot_list_the_conflicts(self):
+        a = self.conflicting_sections()
+        with during(Engine, "_merge_fetched", after_a_merge(lambda args: args[:1] == ["status"]), times=1) as fake:
+            engine, report = a.sync()
+        self.assertEqual(fake.failed, 1)
+        self.assertIn("simulated failure", " ".join(report.errors))
+        self.assert_no_merge(a)
+        self.assertNotIn("unfinished-merge", alert_keys(engine))
+
+
+class CarriedEditReadTests(OwnEditCase):
+    """A sync that wrote an edit to its source and then failed before it wrote the copies."""
+
+    def fail_after_carrying(self, a):
+        with during(Engine, "commit_local", reads_head, times=1):
+            _engine, report = a.sync()
+        self.assertIn("simulated failure", " ".join(report.errors))
+
+    def assert_carried(self, a, source, text, *copies):
+        for _sync in range(2):
+            engine, report = a.sync()
+            self.assertEqual(report.errors, [])
+            self.assertEqual(self.held(engine), [])
+            for copy in copies:
+                self.assertIn(text, a.read(*copy))
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        self.assertIn(text, (self.seed / source).read_text(encoding="utf-8"))
+
+    def test_a_skill_edit_carried_before_a_failed_commit_is_not_held(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        self.edit_notes(a)
+        self.fail_after_carrying(a)
+        self.assert_carried(a, "modules/work/skills/notes/SKILL.md", "Local notes.",
+                            (".claude", "skills", "notes", "SKILL.md"), (".agents", "skills", "notes", "SKILL.md"))
+
+    def test_a_templated_skill_edit_carried_before_a_failed_commit_is_not_held(self):
+        templated = NOTES + 'templates = ["SKILL.md"]\n'
+        self.start(APPS, templated, extra={"modules/work/skills/notes/SKILL.md": SKILL + "Keep work in {{kit.projects}}.\n"})
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        path = a.path(".claude", "skills", "notes", "SKILL.md")
+        a.write(path, path.read_text(encoding="utf-8") + "Edited here.\n")
+        self.fail_after_carrying(a)
+        self.assert_carried(a, "modules/work/skills/notes/SKILL.md", "Edited here.",
+                            (".claude", "skills", "notes", "SKILL.md"), (".agents", "skills", "notes", "SKILL.md"))
+
+    def test_a_subagent_edit_carried_before_a_failed_commit_is_not_held(self):
+        self.start(APPS, AGENT, extra=AGENT_FILE)
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        path = a.path(".claude", "agents", "helper.md")
+        a.write(path, path.read_text(encoding="utf-8").replace("Help.", "Help a lot."))
+        self.fail_after_carrying(a)
+        self.assert_carried(a, "modules/work/agents/helper.md", "Help a lot.",
+                            (".claude", "agents", "helper.md"), (".codex", "agents", "helper.toml"))
+
+    def section(self):
+        self.start(APPS, PLAIN)
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        a.write(a.path(".claude", "CLAUDE.md"), a.read(".claude", "CLAUDE.md").replace("Write plainly.", "Write very plainly."))
+        return a
+
+    def test_a_section_edit_carried_before_a_failed_commit_is_not_held(self):
+        a = self.section()
+        self.fail_after_carrying(a)
+        self.assert_carried(a, "modules/work/sections/plain.md", "Write very plainly.", (".claude", "CLAUDE.md"), (".codex", "AGENTS.md"))
+
+    def test_an_edit_whose_own_version_was_not_recorded_either_is_not_held(self):
+        a = self.section()
+        with during(gitops, "commit_with_files", lambda args: args[:1] == ["write-tree"]):
+            self.fail_after_carrying(a)
+        for _sync in range(2):
+            engine, report = a.sync()
+            self.assertEqual(report.errors, [])
+            self.assertEqual(self.held(engine), [])
+            self.assertIn("Write very plainly.", a.read(".codex", "AGENTS.md"))
+
+    def test_only_a_source_holding_this_machines_edit_alone_counts_as_carried(self):
+        """First an edit that was carried. Then a change that waits here and renders to the same Claude Code
+        copy as a later edit, but also differs in lines only Codex shows, so that edit is held."""
+        source = "Shared line.\n\n{{kit.only codex}}\nCodex old.\n{{kit.end}}\n"
+        self.start(APPS, PLAIN, extra={"modules/work/sections/plain.md": source})
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        path = a.path(".claude", "CLAUDE.md")
+        a.write(path, a.read(".claude", "CLAUDE.md").replace("Shared line.", "Shared line, edited."))
+        self.fail_after_carrying(a)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.other({"modules/work/sections/plain.md": source.replace("Shared line.", "Shared line, again.").replace("Codex old.", "Codex new.")})
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("incoming", "work/plain")])
+        a.write(path, a.read(".claude", "CLAUDE.md").replace("Shared line, edited.", "Shared line, again."))
+        engine, _report = a.sync()
+        self.assertIn(("edit", "work/plain"), self.held(engine))
+        self.assertNotIn("Codex new.", a.read(".codex", "AGENTS.md"))
+
+    def test_a_deletion_followed_by_a_failed_commit_is_not_asked_about_as_incoming(self):
+        self.start(APPS, NOTES, PLAIN)
+        a = self.machine("a", policy=TEXT_ASKS)
+        a.sync()
+        remove_tree(a.path(".claude", "skills", "notes"))
+        self.fail_after_carrying(a)
+        for _sync in range(2):
+            engine, report = a.sync()
+            self.assertEqual(report.errors, [])
+            self.assertEqual(self.held(engine), [])
+            for folder in FOLDERS:
+                self.assertFalse(a.path(folder, "skills", "notes", "SKILL.md").exists())
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        self.assertFalse((self.seed / "modules" / "work" / "skills" / "notes" / "SKILL.md").exists())
+
+
+class StoppedRunTests(OwnEditCase):
+    def test_nothing_later_installs_when_head_cannot_be_read_in_the_first_install(self):
+        self.start(APPS, PLAIN)
+        a = self.machine("a", policy=ALL_APPLY)
+        a.sync()
+        self.other({"modules/work/sections/plain.md": "Newer text.\n"})
+        with during(Engine, "install", reads_head, times=1):
+            engine, report = a.sync()
+        self.assertIn("keeps everything as installed", " ".join(report.errors))
+        self.assertIn("history", alert_keys(engine))
+        self.assertNotIn("Newer text.", a.read(".claude", "CLAUDE.md"))
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn("Newer text.", a.read(".claude", "CLAUDE.md"))
+
+    def test_a_run_that_cannot_list_the_remotes_says_so(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a")
+        a.sync()
+        self.edit_notes(a)
+        before = git(self.remote, "rev-parse", "main")
+        with failing_command(lambda args: args[:1] == ["remote"]):
+            engine, report = a.sync()
+        self.assertIn("simulated failure", " ".join(report.errors))
+        self.assertIn("history", alert_keys(engine))
+        self.assertEqual(git(self.remote, "rev-parse", "main"), before)
+        _engine, report = a.sync()
+        self.assertTrue(report.pushed)
+
+    def test_nothing_is_pushed_when_git_cannot_compare_the_commits_or_name_the_branch(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a")
+        a.sync()
+        self.edit_notes(a)
+        before = git(self.remote, "rev-parse", "main")
+        for command in ("merge-base", "symbolic-ref"):
+            with self.subTest(command=command), during(Engine, "push", lambda args: args[:1] == [command]):
+                engine, report = a.sync()
+                self.assertIn("nothing was pushed", " ".join(report.errors))
+                self.assertNotIn("push", alert_keys(engine))
+                self.assertEqual(git(self.remote, "rev-parse", "main"), before)
+        _engine, report = a.sync()
+        self.assertTrue(report.pushed)
+
+    def test_a_damaged_branch_stops_the_sync_and_removes_nothing(self):
+        self.start(APPS, NOTES, extra={"modules/work/odd/old.md": "mentions zebrafruit\n"})
+        a = self.machine("a", policy=ALL_APPLY)
+        a.sync()
+        (a.layout.root / "blocklist.txt").write_text("zebrafruit\n", encoding="utf-8")  # A term added since.
+        ref = a.layout.config / ".git" / "refs" / "heads" / "main"
+        committed = ref.read_bytes()
+        ref.write_bytes(b"")
+        engine, report = a.sync()
+        self.assertIn("damaged", " ".join(report.errors))
+        self.assertIn("history", alert_keys(engine))
+        self.assertTrue((a.layout.config / "modules" / "work" / "odd" / "old.md").is_file())
+        self.assertEqual(ref.read_bytes(), b"")
+        ref.write_bytes(committed)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertNotIn("history", alert_keys(engine))
+
+
+class StagedByHandTests(OwnEditCase):
+    """Changes staged in the checkout with git, such as `git mv` and `git rm`."""
+    TEXT = "".join(f"line {number}\n" for number in range(20))
+    OLD, NEW = "modules/work/odd/old.md", "modules/work/odd/new.md"
+
+    def staged(self):
+        self.start(APPS, NOTES, extra={self.OLD: self.TEXT})
+        a = self.machine("a", policy=ALL_APPLY)
+        a.sync()
+        return a, a.layout.config
+
+    def pushed_files(self):
+        return git(self.remote, "ls-tree", "-r", "--name-only", "main").splitlines()
+
+    def assert_clean(self, a):
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(git(a.layout.config, "status", "--porcelain"), "")
+        return engine
+
+    def test_a_rename_staged_by_hand_is_committed_and_pushed(self):
+        a, config = self.staged()
+        git(config, "mv", self.OLD, self.NEW)
+        a.write(config / self.NEW, self.TEXT + "changed since\n")  # Staged as a rename, with a later change.
+        self.assert_clean(a)
+        self.assertIn(self.NEW, self.pushed_files())
+        self.assertNotIn(self.OLD, self.pushed_files())
+        self.assertIn("changed since", git(self.remote, "show", "main:" + self.NEW))
+
+    def test_a_deletion_staged_by_hand_is_committed_and_pushed(self):
+        a, config = self.staged()
+        git(config, "rm", "-q", self.OLD)
+        self.assert_clean(a)
+        self.assertNotIn(self.OLD, self.pushed_files())
+
+    def test_a_staged_rename_that_fails_the_checks_is_undone_whole(self):
+        a, config = self.staged()
+        git(config, "mv", self.OLD, self.NEW)
+        token = "ghp_" + "a1B2c3D4" * 5
+        a.write(config / self.NEW, self.TEXT + f"token {token}\n")
+        git(config, "add", self.NEW)
+        engine = self.assert_clean_after_holding(a)
+        self.assertEqual((config / self.OLD).read_text(encoding="utf-8"), self.TEXT)
+        self.assertFalse((config / self.NEW).exists())
+        self.assertIn(self.OLD, self.pushed_files())
+        self.assertNotIn(self.NEW, self.pushed_files())
+        entry = next(e for e in engine.held.all() if e.get("path") == self.NEW)
+        self.assertIn(token.encode("utf-8"), engine.held.blob(entry, "ours"))
+        self.assertIn(self.OLD, entry["summary"])
+
+    def assert_clean_after_holding(self, a):
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        return self.assert_clean(a)
+
+    def test_setting_aside_reads_both_paths_of_a_staged_rename(self):
+        a, config = self.staged()
+        git(config, "mv", self.OLD, self.NEW)
+        with a.env():
+            engine = Engine(a.layout)
+            engine._set_aside_uncommitted()
+        self.assertEqual(sorted(e["path"] for e in engine.held.all()), [self.NEW, self.OLD])
+
+
+class ToolReadTests(FieldsCase):
+    def setUp(self):
+        super().setUp()
+        self.start(APPS, NOTES)
+        self.a = self.machine("a", apps=("claude",))
+        git(None, "init", "-q", "--bare", "-b", "main", str(self.a.layout.tool_repo))
+
+    def test_install_and_setup_show_gits_error_when_the_tool_version_cannot_be_named(self):
+        for command in (("install",), ("setup", "init")):
+            with self.subTest(command=command), failing_command(names_commit):
+                code, out = self.cli(self.a, *command)
+                self.assertEqual(code, 1)
+                self.assertIn("simulated failure", out)
+
+    def test_the_long_offline_alert_does_not_claim_the_repository_was_not_reached(self):
+        from agent_kit_sync.cli import _one_run
+        state = self.a.layout.state
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "tool-offline").write_text("19")
+        args = SimpleNamespace(offline=False, quiet_wait=False, background=True)
+        with self.a.env(), mock.patch("agent_kit_sync.selfupdate.update", return_value=("offline", "simulated failure")), \
+                mock.patch("agent_kit_sync.register.register", return_value={}), mock.patch("agent_kit_sync.codex_trust.settle"), \
+                mock.patch("agent_kit_sync.notify.notify"):
+            _one_run(args, self.a.layout)
+        message = next(alert["message"] for alert in Alerts(self.a.layout).open() if alert["key"] == "tool-update")
+        self.assertIn("could not check its own repository", message)

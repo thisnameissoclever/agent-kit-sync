@@ -350,7 +350,9 @@ Two examples of held changes:
 - **Another program reset a setting.** `held` shows `setting`, with the new value. Choose `always-restore` if the same program keeps doing it.
 - **Two machines changed the same lines.** `held` shows `merge-conflict`. The other machine's version is installed, and this machine's is saved; choose `use-this` to keep this machine's instead.
 
-When Git cannot read the config repo, for example on a machine out of memory, agent-kit-sync keeps what is installed, shows Git's error, and tries again at the next sync. A sync that finds a merge unfinished in the config repo checkout aborts it, after saving under `held` any file there that holds something neither side of the merge has.
+When Git cannot read the config repo, for example on a machine out of memory, agent-kit-sync shows Git's error, leaves undone whatever depends on that read, and tries again at the next sync. A damaged branch in the config repo checkout, such as a branch file a crash left empty, stays an error until you repair the checkout.
+
+While a merge in the config repo checkout is unfinished, a sync does not commit, merge, install, or push. The commands that would write there refuse: `add` to a synced module, `remember`, `forget`, `undo` of a run that made commits, and the `held resolve` choices that change the checkout. In that folder, finish the merge with `git commit`, or cancel it with `git merge --abort`.
 
 ## Cloud sessions
 

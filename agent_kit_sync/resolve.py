@@ -56,6 +56,13 @@ def alert_key(entry: dict):
     return template.format(item_key=entry.get("item_key", ""), setting_key=entry.get("setting_key", ""), app=entry.get("app", ""), path=entry.get("path", ""))
 
 
+# The choices, by kind of held change, whose handler writes in the config repo checkout.
+WRITES_CHECKOUT = {
+    "edit": ("approve",), "outgoing": ("approve",), "setting": ("keep-and-sync",), "deletion": ("delete-everywhere",),
+    "merge-conflict": ("use-this",), "checkout-edit": ("use-this",),
+}
+
+
 def _resolve_locked(layout, machine, held, entry, choice) -> int:
     index = Index(layout)
     alerts = Alerts(layout)
@@ -65,6 +72,9 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
     if handler is None:
         print(f"agent-kit-sync cannot resolve a held change of kind {kind}.")
         return 2
+    if choice in WRITES_CHECKOUT.get(kind, ()) and gitops.merge_unfinished(layout.config):
+        print(gitops.unfinished_merge_advice(layout.config) + " This held change stays as it is; resolve it again after that.")
+        return 1
     try:
         message = handler(layout, machine, index, entry, choice)
     except Refused as refusal:

@@ -34,6 +34,15 @@ def dispatch(args, layout: Layout, launcher: Path) -> int:
     return handler(args, layout)
 
 
+def _refused_in_a_merge(layout: Layout) -> bool:
+    """True, having said why, while the config repo checkout holds an unfinished merge, so a command that
+    would write or commit there leaves the checkout to whoever is finishing it."""
+    if not gitops.merge_unfinished(layout.config):
+        return False
+    say(gitops.unfinished_merge_advice(layout.config) + " Nothing was changed; run this command again after that.")
+    return True
+
+
 # ---------------------------------------------------------------- kit folder
 
 
@@ -90,7 +99,11 @@ def cmd_install(args, layout: Layout) -> int:
     from .fsutil import private_dir
     layout.root.mkdir(parents=True, exist_ok=True)
     private_dir(layout.root)
-    ensure_tool(layout, None)
+    try:
+        ensure_tool(layout, None)
+    except gitops.GitReadError as error:
+        say(f"agent-kit-sync could not read the tool repo, so nothing was installed: {error}")
+        return 1
     write_launcher(layout)
     if not layout.config.exists():
         if not args.config_url:
@@ -159,6 +172,8 @@ def cmd_add(args, layout: Layout) -> int:
     if not source.exists():
         say(f"{source} does not exist.")
         return 2
+    if not args.local and _refused_in_a_merge(layout):
+        return 1
     kind = args.kind or guess_kind(source)
     from .model import ConfigError
     try:
@@ -343,6 +358,8 @@ def cmd_remember(args, layout: Layout) -> int:
     if problems:
         say("Not saved: " + "; ".join(str(p) for p in problems))
         return 1
+    if _refused_in_a_merge(layout):
+        return 1
     from .model import ConfigError
     try:
         root = _ensure_memory_module(layout)
@@ -361,6 +378,8 @@ def cmd_forget(args, layout: Layout) -> int:
     if not path.exists():
         say(f"No shared memory entry {args.id}.")
         return 2
+    if _refused_in_a_merge(layout):
+        return 1
     path.unlink()
     rebuild_memory(layout)
     say(f"Removed shared memory entry {args.id}.")
@@ -634,6 +653,8 @@ def cmd_undo(args, layout: Layout) -> int:
     with run_lock(layout, wait=30):
         own = [c for c in record["commits"] if c]
         if own and (layout.config / ".git").exists():
+            if _refused_in_a_merge(layout):
+                return 1
             env = gitops.identity_env(machine.git_identity)
             for commit in reversed(own):
                 result = gitops.run(layout.config, "revert", "--no-edit", commit, env=env, check=False)
