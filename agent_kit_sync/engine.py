@@ -448,7 +448,7 @@ class Engine:
         """
         if not gitops.merge_unfinished(self.checkout):
             return False
-        message = gitops.unfinished_merge_advice(self.checkout) + " Until then agent-kit-sync does not commit, merge, install, or push."
+        message = gitops.unfinished_merge_advice(self.checkout) + " While it is unfinished, agent-kit-sync does not commit, merge, install, or push."
         self.alerts.raise_("unfinished-merge", message, "agent-kit-sync status")
         if message not in self.report.errors:
             self.report.errors.append(message)
@@ -1395,7 +1395,8 @@ class Engine:
             renamed_from = renamed.get(path)
             undone = f" Its rename from {renamed_from} was undone." if renamed_from else ""
             if data is not None:
-                self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set back: " + "; ".join(str(p) for p in problems[:3]) + undone, data, committed)
+                ending = "." + undone if undone else ""  # The list of problems ends without a period.
+                self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set back: " + "; ".join(str(p) for p in problems[:3]) + ending, data, committed)
             if committed is not None:
                 gitops.run(self.checkout, "checkout", "HEAD", "--", path, check=False)
             else:
@@ -1730,12 +1731,10 @@ class Engine:
             if result.returncode != 0:
                 if not gitops.unmerged(self.checkout):
                     self._abort_own_merge()
-                    self.alerts.raise_("merge", f"agent-kit-sync could not merge the config repo: {result.stdout.decode('utf-8', 'replace').strip()[-300:]}", "agent-kit-sync status")
+                    self.alerts.raise_("merge", f"agent-kit-sync could not merge the config repo: {gitops.messages(result).strip()[-300:]}", "agent-kit-sync status")
                     self.report.errors.append("merge failed")
                     return False
-                # Recorded before the commit, so a run that is killed just after it does not lose them.
-                for record in self._resolve_conflicts(local, remote):
-                    take_back.append(record())
+                self._resolve_conflicts(local, remote, take_back)
                 gitops.run(self.checkout, "commit", "-q", "--no-verify", "--no-edit", env=env)
         except BaseException:
             # This run's own merge never stays: committed later, it could hold entries missing.
@@ -1756,10 +1755,12 @@ class Engine:
         gitops.run(self.checkout, "reset", "-q", "--hard", "HEAD", check=False)
         gitops.run(self.checkout, "clean", "-fdq", check=False)
 
-    def _resolve_conflicts(self, local: str, remote: str) -> List[Callable[[], Callable[[], object]]]:
-        """Resolve each conflicted file in the checkout. Returns a step for each held change and alert
-        the resolution calls for, which records it and returns what takes it back."""
-        record: List[Callable[[], Callable[[], object]]] = []
+    def _resolve_conflicts(self, local: str, remote: str, take_back: List[Callable[[], object]]) -> None:
+        """Resolve each conflicted file in the checkout.
+
+        Each held change and alert is recorded before its file is written, so a run killed at any point
+        loses neither. `take_back` receives what takes each one back, for a merge the run then aborts;
+        it is filled as the files are resolved, so a failure part way leaves it complete."""
         restored_items = set()
         for path, code in sorted(gitops.unmerged(self.checkout).items()):
             target = self.checkout / path
@@ -1771,17 +1772,17 @@ class Engine:
                     merged = self._union_manifest(ours, theirs)
                     atomic_write(target, merged)
                 else:
+                    take_back.append(self._record_conflict(path, ours))
                     gitops.run(self.checkout, "checkout", "--theirs", "--", path)
-                    record.append(partial(self._record_conflict, path, ours))
                 gitops.run(self.checkout, "add", "--", path)
             elif code in ("UD", "DU"):
                 # One side deleted, the other edited: the edit wins and the item stays.
+                take_back.append(self._record_kept(path, "Another machine" if code == "UD" else "This machine"))
                 gitops.run(self.checkout, "checkout", "--ours" if code == "UD" else "--theirs", "--", path, check=False)
                 gitops.run(self.checkout, "add", "--", path)
                 parts = PurePosixPath(path).parts
                 if len(parts) >= 2 and parts[0] == "modules":
                     restored_items.add(parts[1])
-                record.append(partial(self._record_kept, path, "Another machine" if code == "UD" else "This machine"))
             else:
                 if target.exists():
                     gitops.run(self.checkout, "rm", "-q", "--", path)
@@ -1789,7 +1790,6 @@ class Engine:
                     gitops.run(self.checkout, "rm", "-q", "--cached", "--", path, check=False)
         for module in restored_items:
             self._restore_manifest_entries(module, local, remote)
-        return record
 
     def _record_conflict(self, path: str, ours: bytes) -> Callable[[], None]:
         """Hold this machine's version of a conflicted file; returns what takes that back."""

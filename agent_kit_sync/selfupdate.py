@@ -79,11 +79,6 @@ def prune(layout: Layout) -> None:
             shutil.rmtree(old, ignore_errors=True)
 
 
-def origin(layout: Layout) -> Optional[str]:
-    result = gitops.run(layout.tool_repo, "remote", "get-url", "origin", check=False)
-    return result.stdout.decode().strip() if result.returncode == 0 else None
-
-
 def update(layout: Layout, policy: str, network: bool = True) -> Tuple[str, str]:
     """Return (outcome, detail). Outcomes: current, updated, held, failed, pinned, offline."""
     if policy == "pin":

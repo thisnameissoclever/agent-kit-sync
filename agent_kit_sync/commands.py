@@ -34,12 +34,13 @@ def dispatch(args, layout: Layout, launcher: Path) -> int:
     return handler(args, layout)
 
 
-def _refused_in_a_merge(layout: Layout) -> bool:
+def _refused_in_a_merge(layout: Layout, undone: str = "changed") -> bool:
     """True, having said why, while the config repo checkout holds an unfinished merge, so a command that
-    would write or commit there leaves the checkout to whoever is finishing it."""
+    needs to write or commit there leaves the checkout to whoever is finishing it. `undone` says what
+    the command therefore did not do."""
     if not gitops.merge_unfinished(layout.config):
         return False
-    say(gitops.unfinished_merge_advice(layout.config) + " Nothing was changed; run this command again after that.")
+    say(gitops.unfinished_merge_advice(layout.config) + f" Nothing was {undone}; run this command again once the merge is finished or canceled.")
     return True
 
 
@@ -605,10 +606,12 @@ def _dry_dispatch(layout: Layout, app: str, event: str):
             payload.update({"tool_name": "Read", "tool_input": {"file_path": str(Path.home() / "x")}})
     env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1")
     try:
-        result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, env=env)
+        result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired) as error:
         return 1, str(error)
-    return result.returncode, result.stdout.decode("utf-8", "replace")
+    # A dispatcher that succeeded is judged by its answer alone; a failed one is reported with all it printed.
+    said = result.stdout if result.returncode == 0 else result.stderr + result.stdout
+    return result.returncode, said.decode("utf-8", "replace")
 
 
 def cmd_repair(args, layout: Layout) -> int:
@@ -742,6 +745,8 @@ def cmd_uninstall(args, layout: Layout) -> int:
     from types import SimpleNamespace
     from .cli import cmd_sync
     cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False), layout)
+    if _refused_in_a_merge(layout, "removed"):
+        return 1  # The sync could not carry local edits into the checkout, so removing their copies could lose them.
     if Held(layout).all():
         say("Resolve the held changes first (agent-kit-sync held), so no edit is lost.")
         return 1

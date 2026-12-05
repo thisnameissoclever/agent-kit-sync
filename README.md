@@ -352,7 +352,7 @@ Two examples of held changes:
 
 When Git cannot read the config repo, for example on a machine out of memory, agent-kit-sync shows Git's error, leaves undone whatever depends on that read, and tries again at the next sync. A damaged branch in the config repo checkout, such as a branch file a crash left empty, stays an error until you repair the checkout.
 
-While a merge in the config repo checkout is unfinished, a sync does not commit, merge, install, or push. The commands that would write there refuse: `add` to a synced module, `remember`, `forget`, `undo` of a run that made commits, and the `held resolve` choices that change the checkout. In that folder, finish the merge with `git commit`, or cancel it with `git merge --abort`.
+While a merge in the config repo checkout is unfinished, a sync does not commit, merge, install, or push. The commands that would write there refuse: `add` to a synced module, `remember`, `forget`, `undo` of a run that made commits, and the `held resolve` choices that change the checkout. `uninstall --yes` stops too, before it removes anything, because its last sync cannot save your edits in the checkout. In that folder, finish the merge with `git commit`, or cancel it with `git merge --abort`. If you did not start the merge, cancel it.
 
 ## Cloud sessions
 
@@ -381,7 +381,7 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 
 ## Uninstall
 
-`agent-kit-sync uninstall --yes` runs one last sync so your latest edits reach the config repo, and stops if that leaves held changes. Then it removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
+`agent-kit-sync uninstall --yes` runs one last sync so your latest edits reach the config repo, and stops if that leaves held changes or the config repo checkout has an unfinished merge. Then it removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
 
 ## Security
 

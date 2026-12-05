@@ -6,21 +6,23 @@ path or revision the repository truly lacks reads as missing. Git is made to fai
 the process it would start with a result that exits 128, as Git does when it runs out of memory.
 
 The config repo checkout in other states a run must read correctly is covered here too: a damaged
-branch, a merge left unfinished, and changes staged by hand.
+branch, a merge left unfinished, and changes staged by hand. So is a Git that writes warnings or trace
+lines to stderr, which must never become part of an answer.
 """
 
 import io
 import json
+import os
 import subprocess
 from contextlib import contextmanager, redirect_stdout
 from types import SimpleNamespace
 from unittest import mock
 
-from support import git, remove_tree
+from support import IDENTITY, git, remove_tree
 from test_module_fields import ALL_APPLY, CODE_ASKS, HOOK, NOTES, PLAIN, TEXT_ASKS, TOOLING, FieldsCase
 from test_own_edits import APPS, ASK_OUT, CODE_EDIT, EDITED, FOLDERS, SCRIPT, SKILL, OwnEditCase
 
-from agent_kit_sync import gitops, processes, testing, toml
+from agent_kit_sync import commands, gitops, processes, selfupdate, testing, toml
 from agent_kit_sync.engine import Engine
 from agent_kit_sync.plan import Planner
 from agent_kit_sync.state import Alerts, Held, RunRecord
@@ -145,6 +147,15 @@ def after_a_merge(matches):
 
 def merge_left(machine) -> bool:
     return (machine.layout.config / ".git" / "MERGE_HEAD").exists()
+
+
+def tracing():
+    """Git writes trace lines to stderr for every command, as it does for its warnings."""
+    return mock.patch.dict(os.environ, {"GIT_TRACE": "1"})
+
+
+class Killed(BaseException):
+    """The sync's process ends at this point."""
 
 
 def alert_keys(engine) -> list:
@@ -879,9 +890,6 @@ class MergeReadTests(OwnEditCase):
         a = self.conflicting_sections()
         a.write(a.layout.config / "modules" / "work" / "gone.md", "Edited here.\n")  # Removed by the other machine.
 
-        class Killed(BaseException):
-            pass
-
         def killed(cmd, *args, **kwargs):
             result = REAL_RUN(cmd, *args, **kwargs)
             if isinstance(cmd, list) and cmd[:1] == ["git"] and _subcommand(cmd)[:1] == ["commit"] and "--no-edit" in cmd:
@@ -895,6 +903,92 @@ class MergeReadTests(OwnEditCase):
         entry = next(e for e in Held(a.layout).all() if e["kind"] == "merge-conflict")
         self.assertEqual(Held(a.layout).blob(entry, "ours").strip(), b"Ours.")
         self.assertIn("kept:modules/work/gone.md", [alert["key"] for alert in Alerts(a.layout).open()])
+
+    GONE, FIRST, SECOND = "modules/work/odd/gone.md", "modules/work/odd/x.md", "modules/work/odd/y.md"
+
+    def three_conflicts(self):
+        """This machine edited three files; another machine removed the first and changed the others."""
+        self.start(APPS, NOTES, extra={self.GONE: "Base.\n", self.FIRST: "Base.\n", self.SECOND: "Base.\n"})
+        a = self.machine("a", policy=ALL_APPLY)
+        a.sync()
+        self.other({self.FIRST: "Theirs x.\n", self.SECOND: "Theirs y.\n"}, remove=(self.GONE,))
+        for rel, text in ((self.GONE, "Edited here.\n"), (self.FIRST, "Ours x.\n"), (self.SECOND, "Ours y.\n")):
+            a.write(a.layout.config / rel, text)
+        return a
+
+    def held_sides(self, machine):
+        held = Held(machine.layout)
+        return sorted((e["path"], held.blob(e, "ours").strip()) for e in held.all() if e["kind"] == "merge-conflict")
+
+    def open_keys(self, machine):
+        return [alert["key"] for alert in Alerts(machine.layout).open()]
+
+    def killed_part_way(self):
+        """A sync killed after it resolved the first two conflicts, as it comes to the third, with no abort."""
+        a = self.three_conflicts()
+
+        def killed(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd[:1] == ["git"] and _subcommand(cmd) == ["checkout", "--theirs", "--", self.SECOND]:
+                raise Killed()
+            return REAL_RUN(cmd, *args, **kwargs)
+
+        with mock.patch("agent_kit_sync.processes.run", killed), mock.patch.object(Engine, "_abort_own_merge", lambda engine: False):
+            with self.assertRaises(Killed):
+                a.sync()
+        self.assertTrue(merge_left(a))
+        self.assertIn((self.FIRST, b"Ours x."), self.held_sides(a))
+        self.assertIn("kept:" + self.GONE, self.open_keys(a))
+        return a
+
+    def assert_both_sides_held_once(self, machine):
+        self.assertEqual(self.held_sides(machine), [(self.FIRST, b"Ours x."), (self.SECOND, b"Ours y.")])
+        self.assertEqual(self.open_keys(machine).count("kept:" + self.GONE), 1)
+
+    def test_a_merge_killed_part_way_and_then_committed_by_hand_keeps_this_machines_side(self):
+        a = self.killed_part_way()
+        config = a.layout.config
+        engine, _report = a.sync()
+        self.assert_asks_to_end_the_merge(a, engine)
+        git(config, "checkout", "--theirs", "--", self.SECOND)  # The person resolves what was still conflicted.
+        git(config, "add", "-A")
+        git(config, "commit", "-q", "--no-edit")
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.pushed(self.FIRST).strip(), "Theirs x.")
+        self.assert_both_sides_held_once(a)
+
+    def test_a_merge_killed_part_way_and_then_cancelled_holds_each_side_once(self):
+        a = self.killed_part_way()
+        git(a.layout.config, "merge", "--abort")
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.pushed(self.FIRST).strip(), "Theirs x.")
+        self.assert_both_sides_held_once(a)
+
+    def test_a_merge_that_fails_part_way_through_its_conflicts_takes_back_what_it_recorded(self):
+        a = self.three_conflicts()
+        earlier = Held(a.layout).add("merge:" + self.FIRST, "merge-conflict", "An earlier conflict.", ["discard", "use-this"],
+                                     {"ours": b"Earlier.\n"}, path=self.FIRST)
+        with failing_command(lambda args: args == ["checkout", "--theirs", "--", self.SECOND], times=1):
+            with self.assertRaises(gitops.GitError):
+                a.sync()
+        self.assert_no_merge(a)
+        self.assertEqual(Held(a.layout).all(), [earlier])
+        self.assertEqual(Held(a.layout).blob(earlier, "ours"), b"Earlier.\n")
+        self.assertNotIn("kept:" + self.GONE, self.open_keys(a))
+
+    def test_uninstall_waits_for_an_unfinished_merge(self):
+        """The sync before an uninstall cannot carry an edit into the checkout, so no copy is removed."""
+        a, _module = self.unfinished_merge()
+        copy = a.path(".claude", "CLAUDE.md")
+        a.write(copy, copy.read_text(encoding="utf-8").replace("Write plainly.", "Write plainly.\nA local line."))
+        edited = copy.read_bytes()
+        self.assertIn(b"A local line.", edited)
+        code, out = self.cli(a, "uninstall", "--yes")
+        self.assertEqual(code, 1)
+        self.assertIn("git merge --abort", out)
+        self.assertIn("Nothing was removed", out)
+        self.assertEqual(copy.read_bytes(), edited)
 
     def test_a_merge_that_fails_again_in_the_push_retry_does_not_blame_another_machine(self):
         a, _path = self.conflicting_manifests()
@@ -924,7 +1018,7 @@ class MergeReadTests(OwnEditCase):
 
     def assert_asks_to_end_the_merge(self, machine, engine):
         message = next(alert["message"] for alert in engine.alerts.open() if alert["key"] == "unfinished-merge")
-        for part in (str(machine.layout.config), "git commit", "git merge --abort"):
+        for part in (str(machine.layout.config), "git commit", "git merge --abort", "If you did not start it, cancel it."):
             self.assertIn(part, message)
 
     def assert_left_alone(self, a):
@@ -1229,7 +1323,7 @@ class StagedByHandTests(OwnEditCase):
         self.assertNotIn(self.NEW, self.pushed_files())
         entry = next(e for e in engine.held.all() if e.get("path") == self.NEW)
         self.assertIn(token.encode("utf-8"), engine.held.blob(entry, "ours"))
-        self.assertIn(self.OLD, entry["summary"])
+        self.assertRegex(entry["summary"], r"[^.]\. Its rename from " + self.OLD + r" was undone\.$")
 
     def assert_clean_after_holding(self, a):
         _engine, report = a.sync()
@@ -1243,6 +1337,92 @@ class StagedByHandTests(OwnEditCase):
             engine = Engine(a.layout)
             engine._set_aside_uncommitted()
         self.assertEqual(sorted(e["path"] for e in engine.held.all()), [self.NEW, self.OLD])
+
+
+class StderrTests(OwnEditCase):
+    """Git writes to stderr, here its trace, while the tool reads its answers."""
+    SECTION, ODD = "modules/work/sections/plain.md", "modules/work/odd/x.md"
+    SKILL_FILE = "modules/work/skills/notes/SKILL.md"
+
+    def answers(self, head):
+        return (gitops.head(self.seed), gitops.rev(self.seed, "HEAD"), gitops.rev(self.seed, "origin/nothing"),
+                gitops.branch(self.seed), gitops.upstream(self.seed), gitops.has_remote(self.seed),
+                gitops.is_ancestor(self.seed, head, head), gitops.show(self.seed, head, "kit.toml"),
+                gitops.show(self.seed, head, "modules/work/nothing.md"), gitops.ls_tree(self.seed, head, "modules/work/skills/notes"),
+                gitops.status_entries(self.seed), gitops.merge_file(b"a\nb\nc\n", b"a\nb\nc\n", b"a\nb\nC\n"))
+
+    def test_trace_lines_stay_out_of_every_answer(self):
+        self.start(APPS, NOTES)
+        head = git(self.seed, "rev-parse", "HEAD").strip()
+        (self.seed / "untracked.txt").write_bytes(b"New.\n")
+        quiet = self.answers(head)
+        self.assertEqual(quiet[0], head)
+        self.assertEqual(quiet[-1], b"a\nb\nC\n")
+        with tracing():
+            self.assertEqual(self.answers(head), quiet)
+            made = gitops.commit_with_files(self.seed, head, {"modules/work/new.md": (b"New.\n", "100644")}, "a version", IDENTITY)
+            self.assertRegex(made, r"^[0-9a-f]{40}$")
+            self.assertEqual(gitops.show(self.seed, made, "modules/work/new.md"), b"New.\n")
+
+    def test_a_tool_version_unpacks_while_git_traces(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a")
+        git(None, "clone", "-q", "--bare", str(self.remote), str(a.layout.tool_repo))
+        head = git(self.seed, "rev-parse", "HEAD").strip()
+        expected = gitops.show(self.seed, head, "kit.toml")
+        a.layout.tool.mkdir(parents=True, exist_ok=True)
+        with tracing():
+            version = selfupdate.install_version(a.layout, head)
+        self.assertEqual((version / "kit.toml").read_bytes(), expected)
+
+    def test_a_refused_push_and_a_failed_command_still_show_gits_messages(self):
+        self.start(APPS, NOTES)
+        late = self.tmp / "late"
+        git(None, "clone", "-q", str(self.remote), str(late))
+        self.other({self.ODD: "First.\n"})
+        (late / "late.txt").write_bytes(b"Late.\n")
+        git(late, "add", "-A")
+        git(late, "commit", "-q", "-m", "late")
+        with tracing():
+            self.assertFalse(gitops.push(late))  # Git says why it refused on stderr only.
+            with self.assertRaises(gitops.GitError) as caught:
+                gitops.run(late, "checkout", "-q", "no-such-branch")
+            self.assertIn("no-such-branch", caught.exception.output)
+            self.assertIn("did not match", caught.exception.output)
+            self.assertEqual(gitops.head(late), git(late, "rev-parse", "HEAD").splitlines()[-1].strip())
+
+    def test_a_sync_while_git_traces_installs_and_holds_exact_bytes(self):
+        """A pinned skill is installed from the config repo's history, and a conflict's held side is read from Git."""
+        self.start(APPS, NOTES, PLAIN, extra={self.ODD: "Base.\n"})
+        pinned = git(self.seed, "rev-parse", "HEAD").strip()
+        skill = gitops.show(self.seed, pinned, self.SKILL_FILE)
+        self.other({self.SKILL_FILE: EDITED, self.SECTION: "Write in a new way.\n"})
+        a = self.machine("a", policy=ALL_APPLY)
+        a.write_machine(dict(a.machine_data(), overrides={"work/notes": {"kind": "pin", "commit": pinned}}))
+        self.other({self.ODD: "Theirs.\n"})
+        (a.layout.config / self.ODD).write_bytes(b"Ours.\n")
+        with tracing():
+            engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        for folder in FOLDERS:
+            self.assertEqual(a.path(folder, "skills", "notes", "SKILL.md").read_bytes(), skill)
+        installed = a.read(".claude", "CLAUDE.md")
+        self.assertIn("Write in a new way.", installed)
+        self.assertNotIn("trace:", installed)
+        entry = next(e for e in engine.held.all() if e["kind"] == "merge-conflict")
+        self.assertEqual(engine.held.blob(entry, "ours"), b"Ours.\n")
+        self.assertEqual(git(self.remote, "show", "main:" + self.ODD), git(self.seed, "show", "HEAD:" + self.ODD))
+        self.assertTrue(report.pushed)
+
+    def test_doctor_judges_a_dispatcher_by_its_answer_alone(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a")
+        a.layout.launcher.write_text("import sys\nsys.stderr.write('a warning\\n')\nsys.stdout.write('{}')\nsys.exit(int(sys.argv[-1] == 'stop'))\n", encoding="utf-8")
+        with a.env():
+            self.assertEqual(commands._dry_dispatch(a.layout, "antigravity", "session_start"), (0, "{}"))
+            code, said = commands._dry_dispatch(a.layout, "antigravity", "stop")
+        self.assertEqual(code, 1)
+        self.assertIn("a warning", said)
 
 
 class ToolReadTests(FieldsCase):

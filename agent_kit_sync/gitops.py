@@ -43,7 +43,14 @@ def git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
     return env
 
 
+def messages(result: subprocess.CompletedProcess) -> str:
+    """Everything a Git command printed, for an error message: its stderr, then its stdout."""
+    return ((result.stderr or b"") + (result.stdout or b"")).decode("utf-8", "replace")
+
+
 def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+    """Run Git. The result's stdout holds only Git's answer; warnings, progress, and trace lines go to
+    its stderr, so they never become part of a name, a listing, or a file's contents."""
     cmd = ["git"]
     if repo is not None:
         cmd += ["-C", str(repo)]
@@ -56,13 +63,13 @@ def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: b
         env = dict(env or {})
         env["GIT_SSH_COMMAND"] = (configured or "ssh") + " -o BatchMode=yes"
     try:
-        result = processes.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.STDOUT if input_bytes is None else subprocess.PIPE, timeout=timeout, env=git_env(env), stdin=None if input_bytes is not None else subprocess.DEVNULL)
+        result = processes.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=git_env(env), stdin=None if input_bytes is not None else subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise GitError(args, -1, f"timed out after {timeout} seconds") from None
     except FileNotFoundError:
         raise GitError(args, -2, "git is not installed") from None
     if check and result.returncode != 0:
-        raise GitError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace") + (result.stderr or b"").decode("utf-8", "replace"))
+        raise GitError(args, result.returncode, messages(result))
     return result
 
 
@@ -83,7 +90,7 @@ def _revision(repo: Path, name: str) -> Optional[str]:
         return result.stdout.decode().strip()
     if result.returncode == 1:
         return None
-    raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+    raise GitReadError(args, result.returncode, messages(result))
 
 
 def head(repo: Path) -> Optional[str]:
@@ -165,7 +172,7 @@ def show(repo: Path, commit: str, path: str) -> Optional[bytes]:
         return result.stdout
     if _absent(repo, commit, path):
         return None
-    raise GitReadError(["show", name], result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+    raise GitReadError(["show", name], result.returncode, messages(result))
 
 
 def conflict_side(repo: Path, stage: int, path: str) -> bytes:
@@ -174,7 +181,7 @@ def conflict_side(repo: Path, stage: int, path: str) -> bytes:
     name = f":{stage}:{path}"
     result = _read(repo, "show", name)
     if result.returncode != 0:
-        raise GitReadError(["show", name], result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+        raise GitReadError(["show", name], result.returncode, messages(result))
     return result.stdout
 
 
@@ -188,7 +195,7 @@ def ls_tree(repo: Path, commit: str, path: str) -> List[tuple]:
     result = _read(repo, *args)
     output = result.stdout or b""
     if result.returncode != 0:
-        raise GitReadError(args, result.returncode, output.decode("utf-8", "replace"))
+        raise GitReadError(args, result.returncode, messages(result))
     entries = []
     prefix = path.rstrip("/") + "/"
     try:
@@ -215,7 +222,7 @@ def status_entries(repo: Path) -> List[Tuple[str, str, str]]:
     args = ["status", "--porcelain=v1", "-z", "--untracked-files=all"]
     result = _read(repo, *args)
     if result.returncode != 0:
-        raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+        raise GitReadError(args, result.returncode, messages(result))
     records = iter(record for record in result.stdout.decode("utf-8", "replace").split("\0") if record)
     entries = []
     for record in records:
@@ -266,7 +273,7 @@ def has_remote(repo: Path, name: str = "origin") -> bool:
         return False
     result = _read(repo, "remote")  # Exits 0 whether or not there is any remote.
     if result.returncode != 0:
-        raise GitReadError(["remote"], result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+        raise GitReadError(["remote"], result.returncode, messages(result))
     return name in result.stdout.decode("utf-8", "replace").splitlines()
 
 
@@ -282,7 +289,7 @@ def branch(repo: Path) -> str:
         return result.stdout.decode("utf-8", "replace").strip()
     if result.returncode == 1:  # HEAD is not a symbolic ref.
         return "main"
-    raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+    raise GitReadError(args, result.returncode, messages(result))
 
 
 def upstream(repo: Path) -> str:
@@ -293,7 +300,7 @@ def upstream(repo: Path) -> str:
     args = ["for-each-ref", "--format=%(refname)%00%(upstream:short)", f"refs/heads/{name}"]
     result = _read(repo, *args)
     if result.returncode != 0:
-        raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+        raise GitReadError(args, result.returncode, messages(result))
     for line in result.stdout.decode("utf-8", "replace").splitlines():
         ref, _, found = line.partition("\0")
         if ref == f"refs/heads/{name}" and found and rev(repo, found) is not None:
@@ -305,7 +312,7 @@ def push(repo: Path, branch: str = "main", remote: str = "origin") -> bool:
     result = run(repo, "push", "--quiet", remote, f"HEAD:refs/heads/{branch}", timeout=NETWORK_TIMEOUT, check=False)
     if result.returncode == 0:
         return True
-    text = (result.stdout or b"").decode("utf-8", "replace")
+    text = messages(result)  # Git writes why it refused a push to stderr.
     if "rejected" in text or "non-fast-forward" in text or "fetch first" in text:
         return False
     raise GitError(["push"], result.returncode, text)
@@ -317,7 +324,7 @@ def is_ancestor(repo: Path, older: str, newer: str) -> bool:
     result = _read(repo, *args)
     if result.returncode in (0, 1):
         return result.returncode == 0
-    raise GitReadError(args, result.returncode, (result.stdout or b"").decode("utf-8", "replace"))
+    raise GitReadError(args, result.returncode, messages(result))
 
 
 LOCAL_REFS = "refs/agent-kit-sync/own/"
@@ -367,7 +374,7 @@ def merge_unfinished(repo: Path) -> bool:
 def unfinished_merge_advice(repo: Path) -> str:
     """What a person is told while a merge in the config repo checkout is unfinished."""
     return (f"A merge in the config repo checkout, {repo}, is unfinished. In that folder, finish the merge "
-            "with git commit, or cancel it with git merge --abort.")
+            "with git commit, or cancel it with git merge --abort. If you did not start it, cancel it.")
 
 
 UNMERGED = ("UU", "AA", "DD", "AU", "UA", "DU", "UD")   # Git's two-letter status of a conflicted path
