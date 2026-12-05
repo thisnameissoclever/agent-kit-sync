@@ -308,6 +308,8 @@ def cmd_held(args, layout: Layout) -> int:
     if args.action == "resolve":
         from .resolve import resolve
         return resolve(layout, args.id, args.choice)
+    if args.action == "show":
+        return _show_held(held, args.id)
     entries = held.all()
     if args.json:
         say(json.dumps(entries, indent=1))
@@ -319,7 +321,43 @@ def cmd_held(args, layout: Layout) -> int:
         say(f"{entry['id']}  {entry['kind']}")
         say(f"  {entry['summary']}")
         say(f"  Choices: {', '.join(entry['choices'])}  (agent-kit-sync held resolve {entry['id']} CHOICE)")
+        if entry.get("files") or entry.get("copies"):
+            say(f"  What it saves: agent-kit-sync held show {entry['id']}")
     return 0
+
+
+def _show_held(held, held_id: Optional[str]) -> int:
+    """Print one held change with everything it saves: where each saved file is, and what is in it."""
+    entry = held.find(held_id or "")
+    if entry is None:
+        say(f"No held change with the identifier {held_id}. Run agent-kit-sync held to list them.")
+        return 2
+    _show_text(f"{entry['id']}  {entry['kind']}\n{entry['summary']}\nChoices: {', '.join(entry['choices'])}")
+    records = {record["name"]: record for record in entry.get("copies", []) if "name" in record}
+    for name, path in entry.get("files", {}).items():
+        if name in records:
+            what = f"The edited {'block in' if records[name]['block'] else 'copy'} {records[name]['path']}"
+        elif name in entry.get("sources", {}):
+            what = f"{entry['sources'][name]} as approve would write it in the config repo"
+        else:
+            what = name
+        _show_text(f"\n{what}, saved in {path}:")
+        data = held.blob(entry, name)
+        _show_text("(the saved file is missing)" if data is None else data.decode("utf-8", "replace"))
+    for record in entry.get("copies", []):
+        if "name" not in record:
+            _show_text(f"\n{record['path']} was deleted, so there is nothing of it to save.")
+    for rel in entry.get("deleted", []):
+        _show_text(f"\napprove deletes {rel} from the config repo.")
+    if not entry.get("files") and not entry.get("copies"):
+        _show_text("\nThis held change saves no files.")
+    return 0
+
+
+def _show_text(text: str) -> None:
+    """Print text that may hold characters the console cannot show."""
+    encoding = sys.stdout.encoding or "utf-8"
+    say(text.encode(encoding, "replace").decode(encoding, "replace"))
 
 
 # ---------------------------------------------------------------- machine changes
@@ -419,8 +457,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("hook")
     p.add_argument("rest", nargs=argparse.REMAINDER)
     sub.add_parser("status", help="Show the last run, alerts, held changes, and unsynced items")
-    p = sub.add_parser("held", help="List held changes, or resolve one")
-    p.add_argument("action", nargs="?", choices=["list", "resolve"], default="list")
+    p = sub.add_parser("held", help="List held changes, show what one saves, or resolve one")
+    p.add_argument("action", nargs="?", choices=["list", "show", "resolve"], default="list")
     p.add_argument("id", nargs="?")
     p.add_argument("choice", nargs="?")
     p.add_argument("--json", action="store_true")

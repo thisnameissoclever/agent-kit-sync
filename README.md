@@ -116,6 +116,8 @@ flowchart LR
 
 Local copies are rewritten before the push, so an edit reaches every app on this machine even without a network connection.
 
+When the copies of one file in two or more apps were edited differently before a sync, the edit saved last is carried back, and each other one is saved in a held change of kind `edit-conflict`. `discard` keeps the carried edit; `use-this` writes the saved one into the copy it came from, for the next sync to carry back instead. When a copy was deleted in one app and edited in another, the edit stays, and the held change reports the deletion. When the item's edit is held instead, for example because it fails a check or waits for outgoing approval, the held change saves every edited copy. `discard` and `approve` are refused once when a copy changed after the hold: the held change saves that edit too, and the same command then works. What a resolved edit change saved stays in `state/resolved/ID` in the kit folder.
+
 ## What deletion does
 
 Deleting an installed copy deletes that item from the config repo and from every machine. To remove something from one machine only, run `agent-kit-sync disable MODULE/ITEM`. A missing copy of an item disabled on this machine is never read as a deletion.
@@ -340,6 +342,7 @@ An alert appears in three places at once: a desktop notification, one line shown
 |---|---|
 | `agent-kit-sync status` | Each policy row and where it came from, open alerts, held changes, skipped modules, file sizes, and items not in your config repo |
 | `agent-kit-sync held` | Each held change and its choices |
+| `agent-kit-sync held show ID` | Each file a held change saved, where it is, and what it holds |
 | `agent-kit-sync held resolve ID CHOICE` | Apply a choice |
 | `agent-kit-sync doctor` | Check prerequisites, registrations, and Codex approvals |
 | `agent-kit-sync repair` | Register the dispatcher again, after Python moved |
@@ -375,7 +378,7 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 |---|---|
 | `sync` | Run a sync now |
 | `status` | Show alerts, held changes, and what is installed |
-| `held` | List and resolve held changes |
+| `held` | List, show, and resolve held changes |
 | `add PATH --module MODULE` | Add an item |
 | `disable`, `enable` | Turn a module or item off or on here |
 | `override` | Set or remove an override |

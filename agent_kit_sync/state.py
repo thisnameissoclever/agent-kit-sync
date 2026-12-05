@@ -378,6 +378,17 @@ class Held:
         _save(self.path, entries)
         return entry
 
+    def save_more(self, held_id: str, data: Dict[str, bytes], copies: List[dict]) -> None:
+        """Add saved edits to an entry; each record in `copies` is one of its `copies`."""
+        entries = self.all()
+        entry = next(entry for entry in entries if entry["id"] == held_id)
+        for name, blob in data.items():
+            path = self.dir / held_id / name
+            atomic_write(path, blob)
+            entry["files"][name] = str(path)
+        entry["copies"] = entry.get("copies", []) + copies
+        _save(self.path, entries)
+
     def snapshot(self, key: str) -> Optional[Tuple[dict, Dict[str, bytes]]]:
         """The entry held for `key` with its saved files, for put_back; None when there is none."""
         entry = self.by_key(key)

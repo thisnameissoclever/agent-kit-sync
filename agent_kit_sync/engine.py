@@ -51,6 +51,13 @@ class LocalChange:
     source: Optional[str] = None  # an added file's path in the module
 
 
+def saved_edit(record: dict, content: bytes, found: str) -> dict:
+    """The fields of a held change's record of an edited copy: the name its saved content goes under,
+    and the hash of the file or block as it was found."""
+    digest = sha256(record["key"].encode("utf-8") + b"\0" + content)[:16]
+    return {"name": f"edited-{record['app']}-{digest}-{Path(record['path']).name}", "found": found}
+
+
 def same_line_breaks(edited: bytes, written: Optional[bytes]) -> bytes:
     """An edited text copy with the line breaks of the copy agent-kit-sync wrote.
 
@@ -841,7 +848,7 @@ class Engine:
         return module, next((i for i in module.items if i.name == item_name and i.kind != "setting"), None) or next((i for i in module.items if i.name == item_name), None)
 
     def carry_back(self, modules: List[Module], changes: List[LocalChange]) -> None:
-        # The last edit written wins when two copies of one item were edited; the others are held.
+        # The last edit written wins when two copies of one item were edited; the others are saved in held changes.
         by_item: Dict[str, List[LocalChange]] = {}
         for change in changes:
             by_item.setdefault(change.item_key, []).append(change)
@@ -890,7 +897,8 @@ class Engine:
             return
         tree = Tree(module.root)
         new_files: Dict[str, Optional[bytes]] = {}
-        conflicts: List[Tuple[LocalChange, LocalChange]] = []   # (the edit held, the edit kept)
+        winners: List[LocalChange] = []
+        others: List[Tuple[LocalChange, LocalChange]] = []   # (a change to the same source, the change that wins)
         by_source: Dict[str, List[LocalChange]] = {}
         for change in edits + deletes:
             source_rel = self._source_rel(change)
@@ -898,15 +906,14 @@ class Engine:
         for source_rel, group in by_source.items():
             group.sort(key=lambda c: (stat_signature(c.path) or [0, 0])[1] if c.path else 0)
             winner = group[-1]
-            results = []
-            for change in group:
-                results.append(self._source_bytes(module, item, change, tree, source_rel))
-            if len({r for r in results}) > 1:
-                conflicts.extend((change, winner) for change in group[:-1])
-            new_files[source_rel] = results[-1]
-        for change in edits:
+            # Only the winner is carried back; each other change is compared with the result below.
+            new_files[source_rel] = self._source_bytes(module, item, winner, tree, source_rel)
+            winners.append(winner)
+            others.extend((change, winner) for change in group[:-1])
+        for change in winners:
             if change.kind in ("edit", "section-edit"):
                 self._verify_render(module, item, change, new_files)
+        conflicts = [(change, winner) for change, winner in others if not self._reproduced(module, item, change, winner, new_files)]
         base = installed_base(self.checkout, self.machine, self.index, module, item.key)
         if base is not None:
             moved = moved_sources(self.checkout, module, base, new_files, {rel: tree.read(rel) for rel in new_files})
@@ -916,12 +923,17 @@ class Engine:
         problems = self._check_sources(module, item, new_files, tree)
         if not problems and item.kind == "hook":
             problems = self._run_hook_tests(module, item, new_files)
+        # Which of two differing copies a held edit's source files hold, for its summary.
+        differing = "".join(f" The copies were edited differently; the source here holds the {self._app_label(winner.app)} edit of {rel}."
+                            for rel, winner in sorted({self._source_rel(winner): winner for _change, winner in conflicts}.items()))
         if problems:
-            self._hold_edit(module, item, changes, "This edit failed agent-kit-sync's checks: " + "; ".join(str(p) for p in problems[:5]), new_files)
+            self._hold_edit(module, item, changes, "This edit failed agent-kit-sync's checks: " + "; ".join(str(p) for p in problems[:5]) + differing, new_files)
             return
         if not module.local and self._outgoing_held(module, item, tree, new_files, changes):
-            self._hold_edit(module, item, changes, "This machine's policy holds edits like this one before they leave it.", new_files, outgoing=True)
+            self._hold_edit(module, item, changes, "This machine's policy holds edits like this one before they leave it." + differing, new_files, outgoing=True)
             return
+        for change, winner in conflicts:
+            self._hold_conflict(item, change, winner)  # Saved before anything is written over the copy.
         for source_rel, data in new_files.items():
             target = module.root / Path(*PurePosixPath(source_rel).parts)
             if data is None:
@@ -954,9 +966,63 @@ class Engine:
                                    f"edit to {item.key}: {error}. The edit is committed and pushed as usual. "
                                    + own_failure_text(item.key, error.key, recorded=True), "agent-kit-sync status")
                 self.index.items.setdefault(item.key, {})["own_alert"] = base
-        for change, kept in conflicts:
-            self.held.add(f"edit-conflict:{change.copy_key}", "edit-conflict", f"Two copies of {item.key} on this machine were edited differently before a sync. The {self._app_label(kept.app)} edit was kept; this one, from {self._app_label(change.app)}, is saved here.", ["discard", "use-this"], {"edited": change.new or b""}, item_key=item.key)
         self.report.edits.append(item.key)
+
+    def _reproduced(self, module: Module, item: Item, change: LocalChange, winner: LocalChange, new_files: Dict[str, Optional[bytes]]) -> bool:
+        """True when carrying back `winner` also gives the copy `change` found: nothing of that change is lost."""
+        if change.new is None or winner.new is None:
+            return change.new is None and winner.new is None
+        try:
+            if change.kind == "added":
+                return new_files.get(self._source_rel(change)) == change.new
+            if change.kind == "section-edit":
+                mine, theirs = sections.split_local(change.new.decode("utf-8")), sections.split_local(winner.new.decode("utf-8"))
+                if (mine[0], mine[2]) != (theirs[0], theirs[2]):
+                    return False  # This machine's own text around the section, which the source does not hold.
+            else:
+                kind = self.index.copies[change.copy_key]["render_kind"]
+                if kind.startswith("override-replace-"):
+                    return change.new == winner.new
+                if kind.startswith("override-local-"):
+                    if sections.unwrap_local(change.new.decode("utf-8"))[1:] != sections.unwrap_local(winner.new.decode("utf-8"))[1:]:
+                        return False
+            self._verify_render(module, item, change, new_files)
+        except (render.RenderError, sections.MarkerError, UnicodeDecodeError, toml.TOMLDecodeError):
+            return False
+        return True
+
+    def _saved_edits(self, changes: List[LocalChange]) -> Tuple[Dict[str, bytes], List[dict]]:
+        """What a held change saves of each edited copy or block, and where each came from."""
+        data: Dict[str, bytes] = {}
+        records: List[dict] = []
+        for change in sorted(changes, key=lambda c: c.copy_key):
+            if change.kind == "setting":
+                continue
+            record = {"key": change.copy_key, "app": change.app, "path": str(change.path), "block": change.kind.startswith("section-")}
+            if change.new is not None:
+                record.update(saved_edit(record, change.new, change.found or sha256(change.new)))
+                data[record["name"]] = change.new
+            records.append(record)
+        return data, records
+
+    def _hold_conflict(self, item: Item, change: LocalChange, kept: LocalChange) -> None:
+        """Hold what one copy held that carrying back another copy's edit does not."""
+        data, records = self._saved_edits([change])
+        mine, other = self._app_label(change.app), self._app_label(kept.app)
+        if change.new is None:
+            summary = (f"The {mine} copy {change.path} of {item.key} was deleted and the {other} copy was edited before a sync. "
+                       "The edit was kept, so the deleted copy is written again. To delete it everywhere, delete it in every app.")
+            choices = ["discard"]
+        else:
+            summary = (f"Two copies of {item.key} on this machine were edited differently before a sync. The {other} edit was kept; "
+                       f"the {mine} edit of {change.path} is saved here. discard keeps the {other} edit; use-this puts the saved edit "
+                       "back into that copy, for the next sync to carry back instead.")
+            choices = ["discard", "use-this"]
+        # Keyed by what is saved, so a later conflict in the same copy never replaces an edit saved before.
+        key = f"edit-conflict:{change.copy_key}:{records[0].get('name', 'deleted')}"
+        entry = self.held.add(key, "edit-conflict", summary, choices, data, item_key=item.key, copies=records)
+        self.report.held.append(entry["id"])
+        self.alerts.raise_(f"edit-conflict:{item.key}", f"agent-kit-sync kept one of two differing changes to copies of {item.key}. {summary}", "agent-kit-sync held")
 
     def _verify_render(self, module: Module, item: Item, change: LocalChange, new_files: Dict[str, Optional[bytes]]) -> None:
         """Raise RenderError unless rendering the carried-back source reproduces the edited copy exactly."""
@@ -1309,6 +1375,9 @@ class Engine:
         files = {f"{number}": rel for number, (rel, _b) in enumerate(sorted((new_files or {}).items()))}
         # An entry that deletes the whole item says so, because it has no source files for approve to write.
         extra = {"deletes_item": True} if deletes_item else {}
+        # Every edited copy is saved as it is, since resolving the entry may write over any of them.
+        edited, extra["copies"] = self._saved_edits(changes)
+        data.update(edited)
         if new_files:
             # Each source as it was when the edit was held, so approving it can refuse to write over a change since.
             extra["before"] = {rel: source_digest(Tree(module.root).read(rel)) for rel in new_files}
