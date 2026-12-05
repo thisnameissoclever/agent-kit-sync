@@ -1935,11 +1935,15 @@ class Engine:
 
     def _write_back(self, written: Dict[str, Optional[bytes]]) -> None:
         """Give each checkout file in `written` the content it had; None for a file that was not there."""
+        if not written:
+            return
         for rel, before in written.items():
             if before is None:
                 (self.checkout / rel).unlink(missing_ok=True)
             else:
                 atomic_write(self.checkout / rel, before)
+        # A file written back has a new timestamp, which `git merge --abort` refuses until the index records it.
+        gitops.run(self.checkout, "update-index", "-q", "--unmerged", "--refresh", check=False)
 
     def _restore_manifest_entries(self, module: str, local: str, remote: str, written: Dict[str, Optional[bytes]]) -> None:
         """Put back module.toml entries for items whose files the merge kept because of an edit. The caller

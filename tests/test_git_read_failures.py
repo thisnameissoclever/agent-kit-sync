@@ -14,6 +14,7 @@ import io
 import json
 import os
 import subprocess
+import time
 from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
@@ -1524,7 +1525,13 @@ class ResolvedAsItGoesTests(OwnEditCase):
 
     def test_a_failure_to_stage_a_restored_entry_leaves_nothing_that_stops_the_abort(self):
         a = self.removed_skill_then_a_conflict()
-        stages_it = lambda args: args[:2] == ["add", "--"] and "modules/work/module.toml" in args
+
+        def stages_it(args):
+            if args[:2] != ["add", "--"] or "modules/work/module.toml" not in args:
+                return False
+            time.sleep(1.1)  # So an earlier content written back has a later timestamp than the merge's.
+            return True
+
         with failing_command(stages_it, times=1) as fake:
             with self.assertRaises(gitops.GitError):
                 a.sync()
