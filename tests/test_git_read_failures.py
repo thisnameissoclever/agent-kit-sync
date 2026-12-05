@@ -805,12 +805,15 @@ class MergeReadTests(OwnEditCase):
         self.assertIn('name = "notes"', self.pushed("modules/work/module.toml"))
         self.assertIn("Local notes.", self.pushed("modules/work/skills/notes/SKILL.md"))
 
-    def conflicting_sections(self):
-        self.start(APPS, PLAIN, extra={"modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\n8\n"})
+    def conflicting_sections(self, rename=False):
+        moved = "Moved by the other machine.\n"
+        self.start(APPS, PLAIN, extra=dict({"modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\n8\n"}, **({"modules/work/old-name.md": moved} if rename else {})))
         a = self.machine("a", policy=ALL_APPLY)
         a.sync()
-        self.other({"modules/work/sections/plain.md": "Theirs.\n", "modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\nTheirs.\n",
-                    "modules/work/added.md": "Added.\n"})
+        theirs = {"modules/work/sections/plain.md": "Theirs.\n", "modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\nTheirs.\n", "modules/work/added.md": "Added.\n"}
+        if rename:
+            theirs["modules/work/new-name.md"] = moved
+        self.other(theirs, remove=("modules/work/old-name.md",) if rename else ())
         a.write(a.layout.config / "modules" / "work" / "sections" / "plain.md", "Ours.\n")
         return a
 
@@ -825,15 +828,26 @@ class MergeReadTests(OwnEditCase):
         engine, _report = a.sync()
         self.assertEqual(len([e for e in engine.held.all() if e["kind"] == "merge-conflict"]), 1)
 
-    def unfinished_merge(self):
-        """A merge left in the checkout with one file conflicted and another merged."""
-        a = self.conflicting_sections()
+    def unfinished_merge(self, rename=False):
+        """A merge left in the checkout with one file conflicted and others merged."""
+        a = self.conflicting_sections(rename)
         config = a.layout.config
         git(config, "commit", "-q", "-a", "-m", "ours")
         git(config, "fetch", "-q", "origin")
         gitops.run(config, "merge", "--no-edit", "-q", "origin/main", check=False, env=gitops.identity_env({}))
         self.assertTrue(merge_left(a))
         return a, config / "modules" / "work"
+
+    def test_an_unfinished_merge_that_renamed_a_file_is_aborted(self):
+        """Git lists a rename as two records, the new path and then the earlier one on its own."""
+        a, module = self.unfinished_merge(rename=True)
+        self.assertTrue(any(entry.startswith("R") for entry in gitops.status_porcelain(a.layout.config)))
+        a.write(module / "new-name.md", "Changed after Git renamed it.\n")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assert_no_merge(a)
+        self.assertIn("Changed after Git renamed it.\n", self.saved_from_merge(engine))
+        self.assertEqual(self.pushed("modules/work/new-name.md"), "Moved by the other machine.\n")
 
     def test_committing_never_concludes_an_unfinished_merge(self):
         a, _module = self.unfinished_merge()

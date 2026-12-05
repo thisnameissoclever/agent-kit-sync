@@ -455,8 +455,11 @@ class Engine:
             return True
         try:
             saved, changed_since = [], []
-            for entry in gitops.status_porcelain(self.checkout):
+            entries = iter(gitops.status_porcelain(self.checkout))
+            for entry in entries:
                 code, path = entry[:2], entry[3:]
+                if "R" in code or "C" in code:
+                    next(entries, None)  # A rename or copy lists the earlier path as a record of its own.
                 if code not in gitops.UNMERGED:
                     if code[0] in (" ", "?"):
                         continue  # The merge did not touch it, so aborting leaves it as it is.

@@ -102,5 +102,5 @@ class CommitTree(Tree):
     def files(self, rel_dir: str, ignore=()) -> List[Tuple[str, bool]]:
         ignore = self._ignore(ignore)
         entries = gitops.ls_tree(self.repo, self.commit, self._path(rel_dir))
-        # A link (120000) is not installed, and a submodule entry (160000) names a commit, not a file.
+        # Links (120000) are not installed. A submodule entry (160000) names a commit in another repository.
         return sorted((rel, mode == "100755") for mode, rel in entries if mode not in ("120000", "160000") and not ignored(rel, ignore))
