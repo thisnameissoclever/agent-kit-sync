@@ -378,7 +378,10 @@ class Engine:
         self.start_head, remote, unread = None, False, None
         try:
             self.start_head = self._current_head()
-            remote = network and gitops.has_remote(self.checkout)
+        except gitops.GitReadError as error:
+            unread = error
+        try:
+            remote = network and gitops.has_remote(self.checkout)  # Asked once for the whole run.
         except gitops.GitReadError as error:
             unread = error
         modules = self._load_or_alert(recover_from_remote=remote)
