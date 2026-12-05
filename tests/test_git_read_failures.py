@@ -18,6 +18,7 @@ from test_own_edits import APPS, ASK_OUT, CODE_EDIT, EDITED, FOLDERS, SCRIPT, SK
 
 from agent_kit_sync import gitops, processes, testing, toml
 from agent_kit_sync.engine import Engine
+from agent_kit_sync.plan import Planner
 
 REAL_RUN = processes.run
 FAILURE = b"fatal: simulated failure: Out of memory, malloc failed\n"
@@ -715,6 +716,24 @@ class UnreadModuleTests(OwnEditCase):
         self.assertNotIn("module:work", alert_keys(engine))
 
 
+class KeptModuleAlertTests(OwnEditCase):
+    def test_the_read_alert_stays_while_a_kept_modules_plan_still_fails_to_read(self):
+        from agent_kit_sync.state import Alerts
+        self.start('apps = ["claude"]\n', TOOLING, PLAIN)
+        a = self.machine("a", policy=CODE_ASKS)
+        engine, _report = a.sync()
+        data = a.machine_data()
+        data["overrides"] = {"work/plain": {"kind": "pin", "commit": engine.index.items["work/plain"]["commit"]}}
+        a.write_machine(data)
+        self.change(APPS, TOOLING, PLAIN)  # Held, so the module is kept for that reason.
+        Alerts(a.layout).raise_("module:work", "An earlier read failed.")
+        with during(Planner, "build", shows("modules/work/sections/plain.md")):
+            engine, _report = a.sync()
+        self.assertIn("module:work", alert_keys(engine))
+        engine, _report = a.sync()
+        self.assertNotIn("module:work", alert_keys(engine))
+
+
 class MergeReadTests(OwnEditCase):
     OURS = '[[sections]]\nname = "ours"\nfile = "sections/plain.md"\n'
     THEIRS = '[[sections]]\nname = "theirs"\nfile = "sections/plain.md"\n'
@@ -790,7 +809,8 @@ class MergeReadTests(OwnEditCase):
         self.start(APPS, PLAIN, extra={"modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\n8\n"})
         a = self.machine("a", policy=ALL_APPLY)
         a.sync()
-        self.other({"modules/work/sections/plain.md": "Theirs.\n", "modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\nTheirs.\n"})
+        self.other({"modules/work/sections/plain.md": "Theirs.\n", "modules/work/notes.md": "1\n2\n3\n4\n5\n6\n7\nTheirs.\n",
+                    "modules/work/added.md": "Added.\n"})
         a.write(a.layout.config / "modules" / "work" / "sections" / "plain.md", "Ours.\n")
         return a
 
@@ -827,12 +847,13 @@ class MergeReadTests(OwnEditCase):
         a, module = self.unfinished_merge()
         a.write(module / "sections" / "plain.md", "Resolved by hand.\n")
         a.write(module / "notes.md", "Changed after Git merged it.\n")
+        a.write(module / "added.md", "Changed after Git added it.\n")
         engine, report = a.sync()
         self.assertEqual(report.errors, [])
         self.assert_no_merge(a)
-        saved = [Path(e["files"]["ours"]).read_text(encoding="utf-8") for e in engine.held.all() if e.get("key", "").startswith("unfinished-merge:")]
-        self.assertIn("Resolved by hand.\n", saved)
-        self.assertIn("Changed after Git merged it.\n", saved)
+        saved = self.saved_from_merge(engine)
+        for text in ("Resolved by hand.\n", "Changed after Git merged it.\n", "Changed after Git added it.\n"):
+            self.assertEqual(saved[text], ["discard", "use-this"])
         # The tool's own merge then runs: both commits survive, and no conflict marker is ever committed.
         self.assertEqual(self.pushed("modules/work/sections/plain.md"), "Theirs.\n")
         self.assertTrue(any(e["kind"] == "merge-conflict" for e in engine.held.all()))
@@ -850,3 +871,25 @@ class MergeReadTests(OwnEditCase):
         engine, report = a.sync()
         self.assertEqual(report.errors, [])
         self.assertNotIn("unfinished-merge", alert_keys(engine))
+        marked = [choices for text, choices in self.saved_from_merge(engine).items() if "<<<<<<<" in text]
+        self.assertEqual(marked, [["discard"]])  # Saved, and never offered back to be committed.
+
+    @staticmethod
+    def saved_from_merge(engine) -> dict:
+        """Each file saved from an aborted merge, with the choices offered for it."""
+        return {Path(e["files"]["ours"]).read_text(encoding="utf-8"): e["choices"] for e in engine.held.all() if e.get("key", "").startswith("unfinished-merge:")}
+
+    def test_nothing_installs_from_a_merge_that_fails_and_cannot_be_aborted(self):
+        a = self.conflicting_sections()
+        stuck = (["show", ":2:modules/work/sections/plain.md"], ["merge", "--abort"])
+        with failing_command(lambda args: args in stuck):
+            _engine, report = a.sync()
+        self.assertTrue(merge_left(a))
+        self.assertIn("is unfinished", " ".join(report.errors))
+        installed = a.read(".claude", "CLAUDE.md")
+        self.assertIn("Ours.", installed)
+        self.assertNotIn("<<<<<<<", installed)
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assert_no_merge(a)
+        self.assertIn("Theirs.", a.read(".claude", "CLAUDE.md"))

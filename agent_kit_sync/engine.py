@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 from dataclasses import dataclass, field
@@ -395,10 +396,8 @@ class Engine:
             # A merge would set the uncommitted edits aside as files that failed the checks, so the run stops.
             self._history_unread(error, "nothing was committed, merged, installed, or pushed this time")
             return self._finish()
-        if gitops.merge_unfinished(self.checkout):
-            # Left by the recovery merge above, or started since: nothing was committed, so nothing else runs.
-            self.report.errors.append("a merge in the config repo checkout is unfinished, so nothing was committed, installed, or pushed")
-            return self._finish()
+        if self._merge_still_unfinished():
+            return self._finish()  # Started since this run began; commit_local committed nothing.
         modules = self._load_or_alert()
         if modules is None:
             return self._finish()
@@ -406,6 +405,8 @@ class Engine:
         if network and gitops.has_remote(self.checkout):
             if not self._fetched_for_recovery:
                 self.merge_remote()
+            if self._merge_still_unfinished():
+                return self._finish()
             # A config repo another machine broke stops the run here; this machine keeps what it has installed.
             modules = self._load_or_alert()
             if modules is None:
@@ -430,12 +431,24 @@ class Engine:
         if message not in self.report.errors:
             self.report.errors.append(message)
 
+    def _merge_still_unfinished(self) -> bool:
+        """True, with an error reported, while the checkout holds an unfinished merge, such as one that
+        could not be aborted. Its files may hold conflict markers, so nothing more is read from them."""
+        if not gitops.merge_unfinished(self.checkout):
+            return False
+        message = "a merge in the config repo checkout is unfinished, so nothing more is committed, installed, or pushed"
+        if message not in self.report.errors:
+            self.report.errors.append(message)
+        return True
+
     def _end_unfinished_merge(self) -> bool:
         """Abort a merge left unfinished in the checkout; False when it is still there afterwards.
 
         Committing it could conclude a merge only partly resolved, which every machine would read as
         deletions. Aborting it keeps both sides' commits, and the next merge starts again. A file
-        holding what neither side has, such as a resolution made by hand, is saved as a held change first.
+        holding what neither side has, such as a resolution made by hand, is saved as a held change
+        first. One that still has conflict markers can only be discarded there, so `use-this` never
+        puts markers back for a commit.
         """
         if not gitops.merge_unfinished(self.checkout):
             self.alerts.close("unfinished-merge")
@@ -444,10 +457,11 @@ class Engine:
             saved, changed_since = [], []
             for entry in gitops.status_porcelain(self.checkout):
                 code, path = entry[:2], entry[3:]
-                if code[0] in (" ", "?"):
-                    continue  # The merge did not touch it, so aborting leaves it as it is.
-                if code in ("MM", "RM", "CM"):
-                    changed_since.append(path)  # Git refuses to abort over a merged file changed since.
+                if code not in gitops.UNMERGED:
+                    if code[0] in (" ", "?"):
+                        continue  # The merge did not touch it, so aborting leaves it as it is.
+                    if code[1] != " ":
+                        changed_since.append(path)  # Git refuses to abort over some merged files changed since.
                 data = read_or_none(self.checkout / path)
                 if data is None:
                     continue
@@ -456,8 +470,12 @@ class Engine:
                     saved.append((path, data, ours))
             for path, data, ours in saved:
                 # Keyed by content, so it never replaces another file saved for this path.
-                self._hold_checkout_file(path, f"{path} was part of an unfinished merge in the config repo checkout, which was aborted, so this copy of it was saved.",
-                                         data, ours, key=f"unfinished-merge:{path}:{sha256(data)[:12]}")
+                summary = f"{path} was part of an unfinished merge in the config repo checkout, which was aborted, so this copy of it was saved."
+                marked = all(re.search(mark, data, re.M) for mark in (rb"^<<<<<<< ", rb"^>>>>>>> "))
+                if marked:
+                    summary += " It still has conflict markers, so copy anything you need from the saved file before you discard it."
+                self._hold_checkout_file(path, summary, data, ours, key=f"unfinished-merge:{path}:{sha256(data)[:12]}",
+                                         choices=["discard"] if marked else None)
                 self.report.held.append(path)
             for path in changed_since:
                 gitops.run(self.checkout, "checkout", "-q", "--", path)  # Back to the merge's result; saved above.
@@ -489,7 +507,7 @@ class Engine:
             if recover_from_remote and gitops.has_remote(self.checkout):
                 self._fetched_for_recovery = True
                 self.merge_remote()
-                return self._load_or_alert()
+                return None if self._merge_still_unfinished() else self._load_or_alert()
             self.alerts.raise_("config", f"agent-kit-sync cannot read the config repo: {error}", "agent-kit-sync status")
             self.report.errors.append(str(error))
             return None
@@ -1397,12 +1415,13 @@ class Engine:
                     self.index.drop_own_file(path)
             self._approve_own_items(paths, head, commit)
 
-    def _hold_checkout_file(self, path: str, summary: str, ours: bytes, set_back: Optional[bytes], key: str = "") -> None:
+    def _hold_checkout_file(self, path: str, summary: str, ours: bytes, set_back: Optional[bytes], key: str = "",
+                            choices: Optional[List[str]] = None) -> None:
         """Save a checkout file that was set back, with what it was set back to, so `use-this` can tell if it changed since."""
         data = {"ours": ours}
         if set_back is not None:
             data["set-back"] = set_back
-        self.held.add(key or f"checkout:{path}", "checkout-edit", summary, ["discard", "use-this"], data, path=path, set_back_absent=set_back is None)
+        self.held.add(key or f"checkout:{path}", "checkout-edit", summary, choices or ["discard", "use-this"], data, path=path, set_back_absent=set_back is None)
 
     def _approve_own_items(self, paths: List[str], parent: Optional[str], commit: Optional[str] = None) -> None:
         """Items this machine just committed, such as a `remember` entry or an `add`, are its own
@@ -1819,6 +1838,8 @@ class Engine:
                 return
             if attempt == 0:
                 self.merge_remote()
+                if self._merge_still_unfinished():
+                    return
                 modules = self._load_or_alert()
                 if modules is None:
                     return  # A config repo the merge broke: keep what is installed; run() still finishes.
@@ -2583,7 +2604,7 @@ class Engine:
                     self._keep_unread(name, error)  # Its copies stay on record as they were, as for a module that cannot be planned.
                 # Keep everything this machine installed for the module, exactly as a module that cannot be planned keeps it.
                 plan.drop_module(name)
-        for name in (set(self.held_back) | self.frozen_fields) - self.unread:
+        for name in (set(self.held_back) | self.frozen_fields) - self.unread - set(plan.unread):
             self.alerts.close(f"module:{name}")  # Kept for another reason now, so an earlier failure no longer applies.
         self.failed_modules = set(plan.failed)
         for name, fields in self.field_accepts.items():

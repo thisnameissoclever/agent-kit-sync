@@ -285,12 +285,15 @@ def merge_unfinished(repo: Path) -> bool:
     return (repo / ".git" / "MERGE_HEAD").exists()
 
 
+UNMERGED = ("UU", "AA", "DD", "AU", "UA", "DU", "UD")   # Git's two-letter status of a conflicted path
+
+
 def unmerged(repo: Path) -> Dict[str, str]:
     """Paths left conflicted by a merge, with Git's two-letter status such as UU, AA, DU, or UD."""
     entries = {}
     for entry in status_porcelain(repo):
         code, path = entry[:2], entry[3:]
-        if code in ("UU", "AA", "DD", "AU", "UA", "DU", "UD"):
+        if code in UNMERGED:
             entries[path] = code
     return entries
 
