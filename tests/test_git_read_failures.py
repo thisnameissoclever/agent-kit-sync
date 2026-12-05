@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 from contextlib import contextmanager, redirect_stdout
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
@@ -25,6 +26,7 @@ from test_own_edits import APPS, ASK_OUT, CODE_EDIT, EDITED, FOLDERS, SCRIPT, SK
 from agent_kit_sync import commands, gitops, processes, selfupdate, testing, toml
 from agent_kit_sync.engine import Engine
 from agent_kit_sync.plan import Planner
+from agent_kit_sync.resolve import resolve
 from agent_kit_sync.state import Alerts, Held, RunRecord
 
 REAL_RUN = processes.run
@@ -1451,3 +1453,144 @@ class ToolReadTests(FieldsCase):
             _one_run(args, self.a.layout)
         message = next(alert["message"] for alert in Alerts(self.a.layout).open() if alert["key"] == "tool-update")
         self.assertIn("could not check its own repository", message)
+
+
+class ResolvedAsItGoesTests(OwnEditCase):
+    """A sync killed while it resolves conflicts leaves a merge a person can finish by hand, either way."""
+
+    SKILL, LAST = "modules/work/skills/notes/SKILL.md", "modules/work/z.md"
+    GONE, FIRST, SECOND = MergeReadTests.GONE, MergeReadTests.FIRST, MergeReadTests.SECOND
+    three_conflicts, held_sides, open_keys, pushed = (MergeReadTests.three_conflicts, MergeReadTests.held_sides,
+                                                      MergeReadTests.open_keys, MergeReadTests.pushed)
+
+    def removed_skill_then_a_conflict(self):
+        """This machine edited a skill another machine removed, and a file that sorts after the skill."""
+        self.start(APPS, NOTES, PLAIN, extra={self.LAST: "Base.\n"})
+        a = self.machine("a", policy=ALL_APPLY)
+        a.sync()
+        git(self.seed, "rm", "-q", "-r", "modules/work/skills/notes")
+        self.change(APPS, PLAIN, extra={self.LAST: "Theirs.\n"}, message="another machine removes the skill")
+        a.write(a.layout.config / self.LAST, "Ours.\n")
+        self.edit_notes(a)
+        return a
+
+    @contextmanager
+    def killed_at(self, command):
+        def killed(cmd, *args, **kwargs):
+            if isinstance(cmd, list) and cmd[:1] == ["git"] and _subcommand(cmd) == command:
+                raise Killed()
+            return REAL_RUN(cmd, *args, **kwargs)
+
+        with mock.patch("agent_kit_sync.processes.run", killed), mock.patch.object(Engine, "_abort_own_merge", lambda engine: False):
+            with self.assertRaises(Killed):
+                yield
+
+    def entries_of(self, machine):
+        manifest = (machine.layout.config / "modules" / "work" / "module.toml").read_text(encoding="utf-8")
+        return {entry["name"] for array in ("sections", "skills", "agents") for entry in toml.loads(manifest).get(array, [])}
+
+    def finish_by_hand(self, machine, side="--theirs", path=None):
+        config = machine.layout.config
+        git(config, "checkout", side, "--", path or self.LAST)
+        git(config, "add", "-A")
+        git(config, "commit", "-q", "--no-edit")
+
+    def test_a_kept_files_entry_is_there_when_a_killed_merge_is_finished_by_hand(self):
+        a = self.removed_skill_then_a_conflict()
+        with self.killed_at(["checkout", "--theirs", "--", self.LAST]):
+            a.sync()
+        self.assertIn("kept:" + self.SKILL, self.open_keys(a))
+        self.finish_by_hand(a)
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn("notes", self.entries_of(a))
+        self.assertIn('name = "notes"', self.pushed("modules/work/module.toml"))
+        self.assert_edit_installed(a)
+
+    def test_canceling_such_a_merge_or_a_failed_one_undoes_the_entry_too(self):
+        a = self.removed_skill_then_a_conflict()
+        with self.killed_at(["checkout", "--theirs", "--", self.LAST]):
+            a.sync()
+        git(a.layout.config, "merge", "--abort")
+        self.assertEqual(git(a.layout.config, "status", "--porcelain"), "")
+        with failing_command(lambda args: args == ["checkout", "--theirs", "--", self.LAST], times=1):
+            with self.assertRaises(gitops.GitError):
+                a.sync()
+        self.assertFalse(merge_left(a))
+        self.assertEqual(git(a.layout.config, "status", "--porcelain"), "")
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn('name = "notes"', self.pushed("modules/work/module.toml"))
+
+    def test_a_kept_file_that_sorts_before_a_conflicted_manifest_never_commits_its_markers(self):
+        helper = {"modules/work/agents/helper.md": "---\nname: helper\ndescription: Helps\n---\nHelp.\n"}
+        ours = '[[sections]]\nname = "ours"\nfile = "sections/plain.md"\n'
+        theirs = '[[sections]]\nname = "theirs"\nfile = "sections/plain.md"\n'
+        self.start(APPS, NOTES, AGENT, extra=helper)
+        a = self.machine("a", policy=ALL_APPLY)
+        a.sync()
+        git(self.seed, "rm", "-q", "modules/work/agents/helper.md")
+        self.change(APPS, NOTES, theirs, message="another machine replaces the subagent")
+        config = a.layout.config
+        a.write(config / "modules" / "work" / "agents" / "helper.md", "---\nname: helper\ndescription: Helps\n---\nHelp more.\n")
+        manifest = config / "modules" / "work" / "module.toml"
+        a.write(manifest, manifest.read_text(encoding="utf-8") + ours)
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.entries_of(a), {"notes", "helper", "ours", "theirs"})
+        self.assertNotIn("<<<<<<<", self.pushed("modules/work/module.toml"))
+
+    def test_the_held_entry_of_the_file_being_resolved_is_true_whichever_side_is_kept(self):
+        for side, kept in (("--ours", "Ours y."), ("--theirs", "Theirs y.")):
+            with self.subTest(side=side):
+                if side == "--theirs":
+                    self.tearDown()
+                    self.setUp()
+                a = self.three_conflicts()
+                with self.killed_at(["checkout", "--theirs", "--", self.SECOND]):
+                    a.sync()
+                self.finish_by_hand(a, side, self.SECOND)
+                _engine, report = a.sync()
+                self.assertEqual(report.errors, [])
+                self.assertEqual(self.pushed(self.SECOND).strip(), kept)
+                entry = next(e for e in Held(a.layout).all() if e.get("path") == self.SECOND)
+                self.assertNotIn("version was kept", entry["summary"])
+                self.assertIn("is saved here", entry["summary"])
+                self.assertEqual(Held(a.layout).blob(entry, "ours").strip(), b"Ours y.")
+                out = io.StringIO()
+                with a.env(), redirect_stdout(out):
+                    self.assertEqual(resolve(a.layout, entry["id"], "discard"), 0)
+                self.assertNotIn("other machine's version", out.getvalue())
+                self.assertEqual((a.layout.config / self.SECOND).read_text(encoding="utf-8").strip(), kept)
+
+    def test_the_alert_for_a_kept_file_being_resolved_is_true_if_a_person_deletes_it(self):
+        a = self.three_conflicts()
+        with self.killed_at(["checkout", "--ours", "--", self.GONE]):
+            a.sync()
+        message = next(alert["message"] for alert in Alerts(a.layout).open() if alert["key"] == "kept:" + self.GONE)
+        self.assertNotIn("was kept", message)
+
+
+class ToolOriginReadTests(FieldsCase):
+    def install_tool(self):
+        a = self.machine("a", apps=("claude",))
+        with a.env():
+            return a, commands.ensure_tool(a.layout, None)
+
+    def test_a_failed_read_of_the_tools_origin_stops_with_gits_error(self):
+        for matches in (lambda args: args[:1] == ["remote"] and "get-url" in args, lambda args: args == ["remote"]):
+            with self.subTest():
+                a = self.machine("a%d" % len(list(self.tmp.iterdir())), apps=("claude",))
+                with a.env(), failing_command(matches) as fake:
+                    with self.assertRaises(gitops.GitReadError) as caught:
+                        commands.ensure_tool(a.layout, None)
+                self.assertEqual(fake.failed, 1)
+                self.assertIn("simulated failure", str(caught.exception))
+                self.assertFalse(a.layout.tool_repo.exists())  # Nothing is left to follow the wrong place.
+
+    def test_a_source_with_no_origin_is_followed_itself(self):
+        real = gitops.has_remote
+        source = Path(commands.__file__).resolve().parents[1]
+        with mock.patch("agent_kit_sync.gitops.has_remote", lambda repo, name="origin": False if repo == source else real(repo, name)):
+            a, name = self.install_tool()
+        self.assertEqual(git(a.layout.tool_repo, "remote", "get-url", "origin").strip().replace("\\", "/"), source.as_posix())

@@ -297,8 +297,8 @@ def _merge(layout, machine, index, entry, choice):
         blob = Held(layout).blob(entry, "ours")
         if blob is not None:
             atomic_write(layout.config / path, blob)
-            return f"This machine's version of {path} replaces the other machine's at the next sync."
-    return f"Kept the other machine's version of {path}."
+            return f"Wrote this machine's version of {path} to the config repo checkout, for the next sync to commit if it differs."
+    return f"Left {path} in the config repo checkout as it is."
 
 
 class Refused(Exception):

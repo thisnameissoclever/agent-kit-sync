@@ -351,7 +351,7 @@ An alert appears in three places at once: a desktop notification, one line shown
 Two examples of held changes:
 
 - **Another program reset a setting.** `held` shows `setting`, with the new value. Choose `always-restore` if the same program keeps doing it.
-- **Two machines changed the same lines.** `held` shows `merge-conflict`. The other machine's version is installed, and this machine's is saved; choose `use-this` to keep this machine's instead.
+- **Two machines changed the same lines.** `held` shows `merge-conflict`. The other machine's version is installed, and this machine's is saved; choose `use-this` to keep this machine's instead. If a sync was killed during the merge and you finished it by hand, the checkout holds the version you committed, and `use-this` still writes this machine's saved one.
 
 When Git cannot read the config repo, for example on a machine out of memory, agent-kit-sync shows Git's error, leaves undone whatever depends on that read, and tries again at the next sync. A damaged branch in the config repo checkout, such as a branch file a crash left empty, stays an error until you repair the checkout.
 

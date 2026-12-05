@@ -277,6 +277,15 @@ def has_remote(repo: Path, name: str = "origin") -> bool:
     return name in result.stdout.decode("utf-8", "replace").splitlines()
 
 
+def remote_url(repo: Path, name: str = "origin") -> str:
+    """The URL of a remote the repository has. Raises GitReadError when Git cannot say."""
+    args = ["remote", "get-url", name]
+    result = _read(repo, *args)
+    if result.returncode != 0:
+        raise GitReadError(args, result.returncode, messages(result))
+    return result.stdout.decode("utf-8", "replace").strip()
+
+
 def fetch(repo: Path, remote: str = "origin") -> None:
     run(repo, "fetch", "--quiet", "--prune", remote, timeout=NETWORK_TIMEOUT)
 

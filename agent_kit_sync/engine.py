@@ -1846,10 +1846,11 @@ class Engine:
         """Resolve each conflicted file in the checkout.
 
         Each held change and alert is recorded before its file is written, so a run killed at any point
-        loses neither. `take_back` receives what takes each one back, for a merge the run then aborts;
-        it is filled as the files are resolved, so a failure part way leaves it complete."""
-        restored_items = set()
-        for path, code in sorted(gitops.unmerged(self.checkout).items()):
+        loses neither. A person may finish such a merge by hand, so a file kept over a deletion is staged
+        together with its module.toml entry. `take_back` receives what takes each record back, for a
+        merge the run then aborts; it is filled as the files are resolved, so a failure part way leaves
+        it complete."""
+        for path, code in sorted(gitops.unmerged(self.checkout).items(), key=self._resolution_order):
             target = self.checkout / path
             if code in ("UU", "AA"):
                 ours = gitops.conflict_side(self.checkout, 2, path)
@@ -1866,23 +1867,31 @@ class Engine:
                 # One side deleted, the other edited: the edit wins and the item stays.
                 take_back.append(self._record_kept(path, "Another machine" if code == "UD" else "This machine"))
                 gitops.run(self.checkout, "checkout", "--ours" if code == "UD" else "--theirs", "--", path, check=False)
-                gitops.run(self.checkout, "add", "--", path)
                 parts = PurePosixPath(path).parts
-                if len(parts) >= 2 and parts[0] == "modules":
-                    restored_items.add(parts[1])
+                restored = self._restore_manifest_entries(parts[1], local, remote) if len(parts) >= 2 and parts[0] == "modules" else []
+                gitops.run(self.checkout, "add", "--", path, *restored)  # One write of the index.
             else:
                 if target.exists():
                     gitops.run(self.checkout, "rm", "-q", "--", path)
                 else:
                     gitops.run(self.checkout, "rm", "-q", "--cached", "--", path, check=False)
-        for module in restored_items:
-            self._restore_manifest_entries(module, local, remote)
+
+    @staticmethod
+    def _resolution_order(conflict: Tuple[str, str]) -> Tuple[int, str]:
+        """Manifests first, so no entry is added to a file that holds conflict markers; then removals, so
+        no entry is added back for a file the merge removes; then the rest."""
+        path, code = conflict
+        if PurePosixPath(path).name in ("module.toml", "kit.toml"):
+            return 0, path
+        return 1 if code not in ("UU", "AA", "UD", "DU") else 2, path
 
     def _record_conflict(self, path: str, ours: bytes) -> Callable[[], None]:
         """Hold this machine's version of a conflicted file; returns what takes that back."""
         key = f"merge:{path}"
         before = self.held.snapshot(key)
-        self.held.add(key, "merge-conflict", f"This machine and another changed {path} in the same place. The other machine's version was kept; this machine's version is saved here.", ["discard", "use-this"], {"ours": ours}, path=path)
+        summary = (f"This machine and another changed {path} in the same place. This machine's version is saved here, "
+                   "and a merge that agent-kit-sync finishes keeps the other machine's.")
+        self.held.add(key, "merge-conflict", summary, ["discard", "use-this"], {"ours": ours}, path=path)
         self.report.held.append(path)
 
         def take_back() -> None:
@@ -1895,7 +1904,7 @@ class Engine:
         """Alert that an edited file stayed although one side deleted it; returns what takes that back."""
         key = f"kept:{path}"
         before = next((alert for alert in self.alerts.open() if alert.get("key") == key), None)
-        self.alerts.raise_(key, f"{who} deleted {path}, which the other machine had edited. The edit was kept, and the item stays.", "agent-kit-sync status")
+        self.alerts.raise_(key, f"{who} deleted {path}, which the other machine had edited. A merge that agent-kit-sync finishes keeps the edit, and the item stays.", "agent-kit-sync status")
         if before is None:
             return partial(self.alerts.close, key)
         return partial(self.alerts.raise_, key, before["message"], before.get("command", ""))
@@ -1918,8 +1927,9 @@ class Engine:
                         text = tomledit.append_entry_text(text, raw)
         return text.encode("utf-8")
 
-    def _restore_manifest_entries(self, module: str, local: str, remote: str) -> None:
-        """Put back module.toml entries for items whose files the merge kept because of an edit."""
+    def _restore_manifest_entries(self, module: str, local: str, remote: str) -> List[str]:
+        """Put back module.toml entries for items whose files the merge kept because of an edit. Returns
+        the checkout paths of the files written, for the caller to stage."""
         manifest_rel = f"modules/{module}/module.toml"
         current = read_or_none(self.checkout / manifest_rel)
         sources = [gitops.show(self.checkout, commit, manifest_rel) for commit in (local, remote)]
@@ -1943,16 +1953,16 @@ class Engine:
                             text = tomledit.append_entry_text(text, raw)
                             names.add((array, name))
         atomic_write(self.checkout / manifest_rel, text.encode("utf-8"))
-        gitops.run(self.checkout, "add", "--", manifest_rel)
         kit = self.checkout / "kit.toml"
         try:
             kit_text = kit.read_text(encoding="utf-8") if kit.exists() else "format = 1\n"
             listed = {m.get("name") for m in toml.loads(kit_text).get("modules", [])}
         except (OSError, UnicodeDecodeError, toml.TOMLDecodeError):
-            return  # Loading the config repo after the merge reports the unreadable kit.toml.
-        if module not in listed:
-            atomic_write(kit, tomledit.append_entry(kit_text, "modules", {"name": module}).encode("utf-8"))
-            gitops.run(self.checkout, "add", "--", "kit.toml")
+            return [manifest_rel]  # Loading the config repo after the merge reports the unreadable kit.toml.
+        if module in listed:
+            return [manifest_rel]
+        atomic_write(kit, tomledit.append_entry(kit_text, "modules", {"name": module}).encode("utf-8"))
+        return [manifest_rel, "kit.toml"]
 
     def push(self) -> None:
         try:

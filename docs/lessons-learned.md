@@ -66,3 +66,10 @@ Sync installs managed configuration. Existing project directory names are user c
 2. **Root cause:** The caller discarded the sync's exit code, and the sync reports some failures only as alerts: a refused or failed push, and another run holding the lock, both ended in success.
 3. **Prevention:** A step that deletes after another step must check the result it depends on, not only the exit code: here that the sync ran, succeeded, left nothing held, and the commits are on the remote. Give a person who cannot satisfy that a separate, named option, and have its output say what was not carried.
 4. **How to verify:** Run `tests/test_uninstall.py`, which fails the sync by taking the remote away, by failing the push, by crashing, and by holding the lock.
+
+## 2026-12-05: Record what stays true however a person finishes the sync's merge
+
+1. **What happened:** A sync killed while it resolved conflicts leaves a merge a person can finish by hand. A file kept over another machine's deletion could then lack its `module.toml` entry, although the alert said the item stayed, and the held change for the file being resolved said which version was kept before either was. Separately, a failed read of the tool's origin during setup counted as having none.
+2. **Root cause:** Entries were restored in a second pass after every conflict was resolved. Records written ahead of a file stated the outcome as done. The origin read ran with `check=False` after the clone.
+3. **Prevention:** Stage each file together with everything that belongs to its resolution, resolving manifests before anything adds entries to them. A record written before an action states what is saved and what a finished run will do. Read what a step needs before creating anything that depends on it, and let a failed read raise.
+4. **How to verify:** Run `ResolvedAsItGoesTests` and `ToolOriginReadTests` in `tests/test_git_read_failures.py`. For a new write during conflict resolution, kill the run on each side of it and finish the merge by hand.
