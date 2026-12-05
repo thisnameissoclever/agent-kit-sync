@@ -957,7 +957,7 @@ class MergeReadTests(OwnEditCase):
         self.assertEqual(self.pushed(self.FIRST).strip(), "Theirs x.")
         self.assert_both_sides_held_once(a)
 
-    def test_a_merge_killed_part_way_and_then_cancelled_holds_each_side_once(self):
+    def test_a_merge_killed_part_way_and_then_canceled_holds_each_side_once(self):
         a = self.killed_part_way()
         git(a.layout.config, "merge", "--abort")
         _engine, report = a.sync()
