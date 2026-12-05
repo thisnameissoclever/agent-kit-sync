@@ -89,6 +89,7 @@ class Plan:
     skipped: Dict[str, str] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)   # modules that could not be rendered
+    unread: Dict[str, gitops.GitReadError] = field(default_factory=dict)   # failed modules Git could not read a file of
     cursor_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Cursor
     antigravity_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Antigravity
 
@@ -502,6 +503,8 @@ class Planner:
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)
                 plan.skipped[module.name] = f"error: {error}"
+                if isinstance(error, gitops.GitReadError):
+                    plan.unread[module.name] = error
         return plan
 
     def _local_text(self, module: str, item: str) -> Tuple[Optional[str], Optional[str], Optional[bytes]]:

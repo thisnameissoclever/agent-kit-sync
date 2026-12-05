@@ -66,6 +66,7 @@ def ensure_tool(layout: Layout, tool_url: Optional[str]) -> str:
             upstream = found.stdout.decode().strip() if found.returncode == 0 else None
         if upstream:
             gitops.run(layout.tool_repo, "remote", "set-url", "origin", upstream)
+    # A failed read raises here, before a version is installed, instead of falling back to HEAD.
     commit = gitops.rev(layout.tool_repo, "main") or gitops.rev(layout.tool_repo, "HEAD")
     if commit is None:
         raise RuntimeError(f"the tool repo at {source} has no commits")

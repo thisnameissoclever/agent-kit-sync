@@ -73,6 +73,9 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
     except ConfigError as error:
         print(f"agent-kit-sync cannot read the config repo, so this held change stays as it is until the config repo is corrected: {error}")
         return 1
+    except gitops.GitReadError as error:
+        print(f"Git could not read the config repo, so this held change stays as it is: {error}")
+        return 1
     held.remove(entry["id"])
     info = index.items.get(item_key)
     if info and info.get("frozen") == entry["id"]:
@@ -101,7 +104,6 @@ def _edit(layout, machine, index, entry, choice):
         from .model import Module
         files = {rel: Held(layout).blob(entry, number) for number, rel in entry.get("sources", {}).items()}
         owner = Module(module, root, root != layout.config / "modules" / module)
-        base = installed_base(layout.config, machine, index, owner, item_key)
         before = {rel: read_or_none(root / Path(*PurePosixPath(rel).parts)) for rel in files}
         recorded = entry.get("before")
         if files and recorded is None:
@@ -125,6 +127,7 @@ def _edit(layout, machine, index, entry, choice):
                 f"save your edit somewhere else, then run agent-kit-sync held resolve {entry['id']} discard: the next sync replaces the edited copies "
                 "with the version this machine installs, and you can make your edit again on that version.")
         try:
+            base = installed_base(layout.config, machine, index, owner, item_key)
             other_source = base is not None and moved_sources(layout.config, owner, base, files, before)
         except gitops.GitReadError as error:
             raise Refused(

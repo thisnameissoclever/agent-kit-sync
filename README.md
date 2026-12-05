@@ -350,6 +350,8 @@ Two examples of held changes:
 - **Another program reset a setting.** `held` shows `setting`, with the new value. Choose `always-restore` if the same program keeps doing it.
 - **Two machines changed the same lines.** `held` shows `merge-conflict`. The other machine's version is installed, and this machine's is saved; choose `use-this` to keep this machine's instead.
 
+When Git cannot read the config repo, for example on a machine out of memory, agent-kit-sync keeps what is installed, shows Git's error, and tries again at the next sync. A sync that finds a merge unfinished in the config repo checkout aborts it, after saving under `held` any file there that holds something neither side of the merge has.
+
 ## Cloud sessions
 
 agent-kit-sync does not support cloud sessions, such as Claude Code on the web. A cloud session starts from a fresh copy of the repository it works on and does not read your home folder's skills, subagent definitions, hooks, or instructions, so nothing agent-kit-sync installs on your machines reaches it. To use a skill or subagent definition in a cloud session, commit it to that repository's `.claude` folder.

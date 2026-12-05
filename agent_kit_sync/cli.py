@@ -210,8 +210,12 @@ def cmd_status(args, layout: Layout) -> int:
     from .model import ConfigError, policy_lines
     engine = Engine(layout)
     say(f"agent-kit-sync {VERSION} on {engine.machine.name}; apps: {', '.join(engine.machine.apps) or 'none'}")
-    head = gitops.head(layout.config) if (layout.config / ".git").exists() else None
-    say(f"Config repo commit: {head[:12] if head else 'none'}")
+    head, unread = None, None
+    try:
+        head = gitops.head(layout.config) if (layout.config / ".git").exists() else None
+    except gitops.GitReadError as error:
+        unread = error  # The rest of the status still shows; the command fails.
+    say(f"Config repo commit: {head[:12] if head else 'could not be read' if unread else 'none'}")
     say("Policy, with where each row comes from:")
     for line in policy_lines(engine.machine) + engine.machine.policy_notes:
         say(line)
@@ -265,10 +269,11 @@ def cmd_status(args, layout: Layout) -> int:
             say(f"  {path}")
         if len(unsynced) > 30:
             say(f"  ... and {len(unsynced) - 30} more")
+    if unread:
+        say(f"Problem: agent-kit-sync could not read the config repo's history: {unread}")
     if config_error:
         say(f"Problem: agent-kit-sync cannot read the config repo, so nothing installs until it is corrected: {config_error}")
-        return 1
-    return 0
+    return 1 if unread or config_error else 0
 
 
 def _unsynced(engine) -> List[str]:
@@ -363,7 +368,11 @@ def cmd_override(args, layout: Layout) -> int:
                 return 2
             entry["file"] = str(Path(args.file).resolve())
         if args.kind == "pin":
-            entry["commit"] = args.commit or gitops.head(layout.config)
+            try:
+                entry["commit"] = args.commit or gitops.head(layout.config)
+            except gitops.GitReadError as error:
+                say(f"agent-kit-sync could not read the config repo's current commit, so no override was saved: {error}")
+                return 1
         overrides[args.target] = entry
     _save_machine(layout, data)
     say(f"Override for {args.target} saved. The next sync applies it.")

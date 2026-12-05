@@ -34,8 +34,7 @@ class SkillPolicyTests(unittest.TestCase):
         return Engine(layout), load_module(module, "work", local=False)
 
     def effective(self, engine, module):
-        with mock.patch("agent_kit_sync.engine.gitops.head", return_value="current"):
-            result, _trees = engine._effective_modules([module], incoming=True)
+        result, _trees = engine._effective_modules([module], incoming=True, head="current")
         return [item.key for item in result[0].items]
 
     def test_repo_policy_applies_skills_and_retires_obsolete_approval_hold(self):

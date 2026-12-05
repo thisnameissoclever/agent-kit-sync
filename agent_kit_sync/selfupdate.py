@@ -95,7 +95,10 @@ def update(layout: Layout, policy: str, network: bool = True) -> Tuple[str, str]
             gitops.run(layout.tool_repo, "fetch", "--quiet", "origin", "+refs/heads/main:refs/heads/main", timeout=gitops.NETWORK_TIMEOUT)
         except gitops.GitError as error:
             return "offline", str(error)
-    commit = gitops.rev(layout.tool_repo, "main")
+    try:
+        commit = gitops.rev(layout.tool_repo, "main")
+    except gitops.GitReadError as error:
+        return "offline", str(error)  # As for a failed fetch: this machine stays on its version.
     if commit is None:
         return "failed", "the tool repo has no main branch"
     if current_name(layout) == commit[:12]:

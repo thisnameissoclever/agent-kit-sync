@@ -8,8 +8,9 @@ import os
 import shutil
 import time
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import checks, gitops, render, sections, settings, toml, tomledit
 from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
@@ -299,6 +300,8 @@ class Engine:
         self.frozen_fields: Set[str] = set()     # modules kept as installed while a change to where they install, or a removal from an unreadable version, is held
         self.field_accepts: Dict[str, dict] = {}  # module fields to record once the module installs; see _judge_module_fields
         self.config_modules: Optional[Set[str]] = None
+        self.unread: Set[str] = set()            # frozen modules Git could not read a version of in this install
+        self._history_failed = False             # a failed read of the config repo stopped part of this run
         self.carry_modules: List[Module] = []   # the modules edits are carried back to, for {{kit.hook}} commands
         self.replace_existing: Set[str] = set() # "app|module/item" allowed to overwrite unmanaged files
         self.carried: Dict[str, Optional[str]] = {}  # copy or block keys carried back, with their hash when found
@@ -368,17 +371,34 @@ class Engine:
         for alert in self.alerts.open():
             if alert.get("key", "").startswith("size:"):
                 self.alerts.close(alert["key"])
+        if not self._end_unfinished_merge():
+            return self._finish()
         # Taken before any merge: the fallback for what this machine last installed; see _seed_fields.
-        self.start_head = gitops.head(self.checkout) if (self.checkout / ".git").exists() else None
+        self.start_head, unread = None, None
+        try:
+            self.start_head = self._current_head()
+        except gitops.GitReadError as error:
+            unread = error
         modules = self._load_or_alert(recover_from_remote=network)
-        if modules is None:
+        if unread is not None:
+            self._history_unread(unread)
+        if modules is None or unread is not None:
             return self._finish()
         changes = self.find_local_changes(modules)
         if changes:
             self.carry_modules = modules
             self.carry_back(modules, changes)
             self.index.save()  # The own versions recorded for the edits, which a later failure must not lose.
-        self.commit_local("Sync edits from " + self.machine.name)
+        try:
+            self.commit_local("Sync edits from " + self.machine.name)
+        except gitops.GitReadError as error:
+            # A merge would set the uncommitted edits aside as files that failed the checks, so the run stops.
+            self._history_unread(error, "nothing was committed, merged, installed, or pushed this time")
+            return self._finish()
+        if gitops.merge_unfinished(self.checkout):
+            # Left by the recovery merge above, or started since: nothing was committed, so nothing else runs.
+            self.report.errors.append("a merge in the config repo checkout is unfinished, so nothing was committed, installed, or pushed")
+            return self._finish()
         modules = self._load_or_alert()
         if modules is None:
             return self._finish()
@@ -394,7 +414,61 @@ class Engine:
         self.install(modules, incoming=True)
         if network and gitops.has_remote(self.checkout) and not self.machine.cloud:
             self.push()
+        if not self._history_failed:
+            self.alerts.close("history")
         return self._finish()
+
+    def _current_head(self) -> Optional[str]:
+        """The checkout's commit; None without a checkout or a first commit. Raises gitops.GitReadError."""
+        return gitops.head(self.checkout) if (self.checkout / ".git").exists() else None
+
+    def _history_unread(self, error: gitops.GitError, outcome: str = "this machine keeps everything as installed for now") -> None:
+        """Report that Git failed to read the config repo, and what this run leaves undone because of it."""
+        self._history_failed = True
+        message = f"agent-kit-sync could not read the config repo's history, so {outcome}. {error}"
+        self.alerts.raise_("history", message, "agent-kit-sync status")
+        if message not in self.report.errors:
+            self.report.errors.append(message)
+
+    def _end_unfinished_merge(self) -> bool:
+        """Abort a merge left unfinished in the checkout; False when it is still there afterwards.
+
+        Committing it could conclude a merge only partly resolved, which every machine would read as
+        deletions. Aborting it keeps both sides' commits, and the next merge starts again. A file
+        holding what neither side has, such as a resolution made by hand, is saved as a held change first.
+        """
+        if not gitops.merge_unfinished(self.checkout):
+            self.alerts.close("unfinished-merge")
+            return True
+        try:
+            saved, changed_since = [], []
+            for entry in gitops.status_porcelain(self.checkout):
+                code, path = entry[:2], entry[3:]
+                if code[0] in (" ", "?"):
+                    continue  # The merge did not touch it, so aborting leaves it as it is.
+                if code in ("MM", "RM", "CM"):
+                    changed_since.append(path)  # Git refuses to abort over a merged file changed since.
+                data = read_or_none(self.checkout / path)
+                if data is None:
+                    continue
+                ours = gitops.show(self.checkout, "HEAD", path)
+                if data != ours and data != gitops.show(self.checkout, "MERGE_HEAD", path):
+                    saved.append((path, data, ours))
+            for path, data, ours in saved:
+                # Keyed by content, so it never replaces another file saved for this path.
+                self._hold_checkout_file(path, f"{path} was part of an unfinished merge in the config repo checkout, which was aborted, so this copy of it was saved.",
+                                         data, ours, key=f"unfinished-merge:{path}:{sha256(data)[:12]}")
+                self.report.held.append(path)
+            for path in changed_since:
+                gitops.run(self.checkout, "checkout", "-q", "--", path)  # Back to the merge's result; saved above.
+            gitops.run(self.checkout, "merge", "--abort")
+        except (gitops.GitError, OSError) as error:
+            message = f"agent-kit-sync could not end the unfinished merge in the config repo checkout, so this machine keeps everything as installed for now. {error}"
+            self.alerts.raise_("unfinished-merge", message, "agent-kit-sync status")
+            self.report.errors.append(message)
+            return False
+        self.alerts.close("unfinished-merge")
+        return True
 
     def _close_deletions_of_removed_items(self, modules: List[Module]) -> None:
         """Close each held deletion of an item the merged config repo no longer has. The item's index
@@ -1226,12 +1300,17 @@ class Engine:
     # ------------------------------------------------------------ git
 
     def commit_local(self, message: str) -> None:
-        """Commit changed files in the checkout that pass the checks; leave the rest uncommitted."""
-        if not (self.checkout / ".git").exists():
+        """Commit changed files in the checkout that pass the checks; leave the rest uncommitted.
+
+        Commits nothing while a merge is unfinished. Raises gitops.GitReadError, with nothing set back
+        or committed, when Git cannot read the commit or a version the checks need.
+        """
+        if not (self.checkout / ".git").exists() or gitops.merge_unfinished(self.checkout):
             return
         from .tree import ignored
         head = gitops.head(self.checkout)
         paths, failed = [], []
+        earlier: Dict[str, Optional[bytes]] = {}   # path: its bytes at the commit before this one
         templated_paths, header_paths = self._templated_paths()
         systems = self._systems_by_module()
         for entry in gitops.status_porcelain(self.checkout):
@@ -1246,7 +1325,7 @@ class Engine:
             target = self.checkout / path
             data = read_or_none(target)
             if data is not None:
-                old = gitops.show(self.checkout, "HEAD", path) if head else None
+                old = earlier[path] = gitops.show(self.checkout, "HEAD", path) if head else None
                 templated = path in templated_paths or (path.endswith(".md") and "/sections/" in path) or "/agents/" in path
                 header = path in header_paths or ("/agents/" in path and path.endswith(".md"))
                 parts = PurePosixPath(path).parts
@@ -1256,10 +1335,14 @@ class Engine:
                     failed.append((path, problems))
                     continue
             paths.append(path)
-        test_failures, manifest_fixes = self._hook_test_failures(paths)
+        test_failures, manifest_fixes = self._hook_test_failures(paths, head)
         for path, problems in test_failures:
             paths.remove(path)
             failed.append((path, problems))
+        # Every version a file may be set back to is read before the first file is written.
+        for path, _problems in failed:
+            if path not in earlier:
+                earlier[path] = gitops.show(self.checkout, "HEAD", path) if head else None
         for path, (fixed, names, problems) in manifest_fixes.items():
             # Only the failing hooks' entries go back to their last commit; the rest of module.toml is committed.
             target = self.checkout / path
@@ -1271,7 +1354,7 @@ class Engine:
         for path, problems in failed:
             # Save the failing file as a held change, then put it back to its last commit so it never blocks a later merge.
             data = read_or_none(self.checkout / path)
-            committed = gitops.show(self.checkout, "HEAD", path) if head else None
+            committed = earlier[path]
             if data is not None:
                 self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set back: " + "; ".join(str(p) for p in problems[:3]), data, committed)
             if committed is not None:
@@ -1285,7 +1368,12 @@ class Engine:
         for path in paths:
             if path not in manifest_fixes:
                 self.alerts.close(f"checkout:{path}")
-        commit = gitops.commit_all(self.checkout, message, self.machine.git_identity, paths=paths)
+        try:
+            commit = gitops.commit_all(self.checkout, message, self.machine.git_identity, paths=paths)
+        except gitops.GitReadError as error:
+            # The commit is made and only its name could not be read, so nothing in it is recorded as own work.
+            self._history_unread(error, "the changes this machine just committed are not recorded as its own work")
+            return
         if commit:
             self.record.data["commits"].append(commit)
             for path in paths:
@@ -1309,12 +1397,12 @@ class Engine:
                     self.index.drop_own_file(path)
             self._approve_own_items(paths, head, commit)
 
-    def _hold_checkout_file(self, path: str, summary: str, ours: bytes, set_back: Optional[bytes]) -> None:
+    def _hold_checkout_file(self, path: str, summary: str, ours: bytes, set_back: Optional[bytes], key: str = "") -> None:
         """Save a checkout file that was set back, with what it was set back to, so `use-this` can tell if it changed since."""
         data = {"ours": ours}
         if set_back is not None:
             data["set-back"] = set_back
-        self.held.add(f"checkout:{path}", "checkout-edit", summary, ["discard", "use-this"], data, path=path, set_back_absent=set_back is None)
+        self.held.add(key or f"checkout:{path}", "checkout-edit", summary, ["discard", "use-this"], data, path=path, set_back_absent=set_back is None)
 
     def _approve_own_items(self, paths: List[str], parent: Optional[str], commit: Optional[str] = None) -> None:
         """Items this machine just committed, such as a `remember` entry or an `add`, are its own
@@ -1455,7 +1543,7 @@ class Engine:
         tree.own_ignore = tuple(old_module.ignore)
         return old_module, tree
 
-    def _hook_test_failures(self, paths: List[str]) -> Tuple[List[Tuple[str, List[checks.Finding]]], Dict[str, Tuple[bytes, List[str], List[checks.Finding]]]]:
+    def _hook_test_failures(self, paths: List[str], head: Optional[str]) -> Tuple[List[Tuple[str, List[checks.Finding]]], Dict[str, Tuple[bytes, List[str], List[checks.Finding]]]]:
         """Changed checkout files of synced hooks with no tests or with failing tests.
 
         Returns the hook files to leave uncommitted, with their problems, and, for each module.toml
@@ -1473,7 +1561,6 @@ class Engine:
             return [], {}
         failures: Dict[str, List[checks.Finding]] = {}
         manifests: Dict[str, Tuple[bytes, List[str], List[checks.Finding]]] = {}
-        head = gitops.head(self.checkout)
         for module in modules:
             if module.name not in touched or module.local or module.source:
                 continue
@@ -1564,6 +1651,15 @@ class Engine:
                 self.report.errors.append(str(error))
                 return
             self.alerts.close("fetch")
+        try:
+            self._merge_fetched()
+        except gitops.GitReadError as error:
+            self._history_unread(error, "nothing from the config repo was merged this time")
+
+    def _merge_fetched(self) -> None:
+        """Merge the fetched upstream into the checkout. A merge that fails part way is aborted."""
+        if gitops.merge_unfinished(self.checkout):
+            return  # The next run ends it before anything else.
         upstream = gitops.upstream(self.checkout)
         remote = gitops.rev(self.checkout, upstream)
         local = gitops.head(self.checkout)
@@ -1586,34 +1682,49 @@ class Engine:
                 self.alerts.raise_("merge", f"agent-kit-sync could not merge the config repo: {result.stdout.decode('utf-8', 'replace').strip()[-300:]}", "agent-kit-sync status")
                 self.report.errors.append("merge failed")
                 return
-            self._resolve_conflicts(local, remote)
-            gitops.run(self.checkout, "commit", "-q", "--no-verify", "--no-edit", env=env)
+            try:
+                record = self._resolve_conflicts(local, remote)
+                gitops.run(self.checkout, "commit", "-q", "--no-verify", "--no-edit", env=env)
+            except BaseException:
+                # A merge left unfinished could be committed with entries missing, so it never stays.
+                try:
+                    gitops.run(self.checkout, "merge", "--abort", check=False)
+                except (gitops.GitError, OSError):
+                    pass  # The next run ends it; the error that stopped the merge is the one raised.
+                raise
+            for action in record:
+                action()
         self.report.merged = True
 
     def _set_aside_uncommitted(self) -> None:
         """Save files left uncommitted in the checkout as held changes, so they never block a merge."""
+        aside = []
         for entry in gitops.status_porcelain(self.checkout):
             path = entry[3:].split(" -> ", 1)[-1]
-            data = read_or_none(self.checkout / path)
-            self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set aside before merging.", data or b"", gitops.show(self.checkout, "HEAD", path))
+            aside.append((path, read_or_none(self.checkout / path), gitops.show(self.checkout, "HEAD", path)))
+        for path, data, committed in aside:
+            self._hold_checkout_file(path, f"{path} was changed in the config repo checkout but failed the checks, so it was set aside before merging.", data or b"", committed)
         gitops.run(self.checkout, "reset", "-q", "--hard", "HEAD", check=False)
         gitops.run(self.checkout, "clean", "-fdq", check=False)
 
-    def _resolve_conflicts(self, local: str, remote: str) -> None:
+    def _resolve_conflicts(self, local: str, remote: str) -> List[Callable[[], object]]:
+        """Resolve each conflicted file in the checkout; returns what to record once the merge is
+        committed, so that an aborted merge leaves no held change or alert about it."""
+        record: List[Callable[[], object]] = []
         restored_items = set()
         for path, code in sorted(gitops.unmerged(self.checkout).items()):
             target = self.checkout / path
             if code in ("UU", "AA"):
-                ours = gitops.run(self.checkout, "show", f":2:{path}", check=False).stdout
+                ours = gitops.conflict_side(self.checkout, 2, path)
                 if path.endswith("module.toml"):
                     # A manifest: keep both sides' entries by taking theirs and re-adding ours that are missing.
-                    theirs = gitops.run(self.checkout, "show", f":3:{path}", check=False).stdout
+                    theirs = gitops.conflict_side(self.checkout, 3, path)
                     merged = self._union_manifest(ours, theirs)
                     atomic_write(target, merged)
                 else:
-                    self.held.add(f"merge:{path}", "merge-conflict", f"This machine and another changed {path} in the same place. The other machine's version was kept; this machine's version is saved here.", ["discard", "use-this"], {"ours": ours}, path=path)
                     gitops.run(self.checkout, "checkout", "--theirs", "--", path)
-                    self.report.held.append(path)
+                    record.append(partial(self.held.add, f"merge:{path}", "merge-conflict", f"This machine and another changed {path} in the same place. The other machine's version was kept; this machine's version is saved here.", ["discard", "use-this"], {"ours": ours}, path=path))
+                    record.append(partial(self.report.held.append, path))
                 gitops.run(self.checkout, "add", "--", path)
             elif code in ("UD", "DU"):
                 # One side deleted, the other edited: the edit wins and the item stays.
@@ -1623,7 +1734,7 @@ class Engine:
                 if len(parts) >= 2 and parts[0] == "modules":
                     restored_items.add(parts[1])
                 who = "Another machine" if code == "UD" else "This machine"
-                self.alerts.raise_(f"kept:{path}", f"{who} deleted {path}, which the other machine had edited. The edit was kept, and the item stays.", "agent-kit-sync status")
+                record.append(partial(self.alerts.raise_, f"kept:{path}", f"{who} deleted {path}, which the other machine had edited. The edit was kept, and the item stays.", "agent-kit-sync status"))
             else:
                 if target.exists():
                     gitops.run(self.checkout, "rm", "-q", "--", path)
@@ -1631,6 +1742,7 @@ class Engine:
                     gitops.run(self.checkout, "rm", "-q", "--cached", "--", path, check=False)
         for module in restored_items:
             self._restore_manifest_entries(module, local, remote)
+        return record
 
     def _union_manifest(self, ours: bytes, theirs: bytes) -> bytes:
         """Take the other machine's module.toml and add back any entries only this machine has."""
@@ -1687,8 +1799,12 @@ class Engine:
             gitops.run(self.checkout, "add", "--", "kit.toml")
 
     def push(self) -> None:
-        local = gitops.head(self.checkout)
-        remote = gitops.rev(self.checkout, gitops.upstream(self.checkout))
+        try:
+            local = gitops.head(self.checkout)
+            remote = gitops.rev(self.checkout, gitops.upstream(self.checkout))
+        except gitops.GitReadError as error:
+            self._history_unread(error, "nothing was pushed this time")
+            return
         if local is None or local == remote or (remote and gitops.is_ancestor(self.checkout, local, remote)):
             return
         for attempt in range(2):
@@ -1711,16 +1827,16 @@ class Engine:
 
     # ------------------------------------------------------------ policy for incoming changes
 
-    def _effective_modules(self, modules: List[Module], incoming: bool) -> Tuple[List[Module], Dict[str, Tree]]:
+    def _effective_modules(self, modules: List[Module], incoming: bool, head: Optional[str]) -> Tuple[List[Module], Dict[str, Tree]]:
         """Replace held or pinned items with the version this machine last approved."""
         latest = Index(self.layout)
         for key, value in latest.approvals.items():
             self.index.approvals.setdefault(key, value)
         trees: Dict[str, Tree] = {}
-        head = gitops.head(self.checkout) if (self.checkout / ".git").exists() else None
         result = []
         present = set()
         self.frozen_fields = set()
+        self.unread = set()
         self._own_only = set()
         for held in self.held.all():
             if held.get("kind") in ("new-item", "incoming", "removal") and held.get("item_key"):
@@ -1732,6 +1848,9 @@ class Engine:
             tree = Tree(module.root)
             for item in module.items:
                 present.add(item.key)
+                if module.name in self.unread:
+                    kept.append(item)  # Not judged; its name is still there for rendering other modules.
+                    continue
                 try:
                     if self._disabled_incoming(item.key):
                         kept.append(item)  # Retain hook names for rendering other enabled items.
@@ -1823,6 +1942,7 @@ class Engine:
                     # Not "cannot be read" above, which is a version the config repo lacks: Git failed, so
                     # nothing about the change is known, and the module stays as installed without a question.
                     self._keep_unread(module.name, error)
+                    kept.append(item)
             clone = Module(module.name, module.root, module.local, module.description, module.apps, module.requires, module.ignore, kept, module.source, module.apps_default)
             result.append(clone)
         self._incoming_removals(modules, present, head, result, trees)
@@ -1930,7 +2050,13 @@ class Engine:
                 effective = by_name.get(module.name)
                 if item.key in self._retest or item.key in failures or effective is None or item not in effective.items:
                     continue  # Unchanged hooks are tested after the changed ones have settled, below.
-                failure = run_staged_tests(self.layout, self.machine, effective, result, item, tree_for)
+                if module.name in self.unread:
+                    continue
+                try:
+                    failure = run_staged_tests(self.layout, self.machine, effective, result, item, tree_for)
+                except gitops.GitReadError as error:
+                    self._keep_unread(module.name, error)  # Untested, so nothing of the module installs.
+                    continue
                 if failure == UNPLANNED:
                     continue  # The install fails the whole module, reports why, and keeps its previous copies.
                 if failure == SKIPPED:
@@ -1962,13 +2088,17 @@ class Engine:
         originals = {module.name: module for module, _i, _o in pending}
         for name in sorted(self._touched | set(originals)):
             effective = by_name.get(name)
-            if effective is None or effective.local or name in held_back:
+            if effective is None or effective.local or name in held_back or name in self.unread:
                 continue
             module = originals.get(name) or effective
             for item in [i for i in effective.items if i.kind == "hook"]:
                 if item.key in settled:
                     continue
-                failure = run_staged_tests(self.layout, self.machine, effective, result, item, tree_for)
+                try:
+                    failure = run_staged_tests(self.layout, self.machine, effective, result, item, tree_for)
+                except gitops.GitReadError as error:
+                    self._keep_unread(name, error)
+                    break
                 if failure in (None, SKIPPED, UNPLANNED):
                     continue
                 if self._installed_tests_pass(module, item):
@@ -1980,12 +2110,12 @@ class Engine:
             self.alerts.raise_(f"tests:{name}", f"agent-kit-sync kept module {name} at the version this machine has, because with the new version of the module an installed hook of it fails its tests here. The next sync tries again. {failure[:300]}", "agent-kit-sync test")
         for alert in self.alerts.open():
             key = alert.get("key", "")
-            if key.startswith("tests:") and "/" not in key and key[len("tests:"):] not in held_back:
+            if key.startswith("tests:") and "/" not in key and key[len("tests:"):] not in set(held_back) | self.unread:
                 self.alerts.close(key)
         for module, item, old_commit in pending:
             effective = by_name.get(module.name)
             failure = failures.get(item.key)
-            if effective is None:
+            if effective is None or module.name in self.unread:
                 continue
             if failure is None or (module.name in held_back and item.key not in self._retest):
                 self.alerts.close(f"tests:{item.key}")  # Passed, or the module alert says why nothing changed.
@@ -2023,6 +2153,8 @@ class Engine:
             if self._disabled_incoming(item_key):
                 continue
             module_name, item_name = item_key.split("/", 1)
+            if module_name in self.unread:
+                continue
             pin = self.machine.overrides.get(item_key) or self.machine.overrides.get(module_name)
             pinned = bool(pin and pin.get("kind") == "pin" and pin.get("commit"))
             # The version this machine has, pinned or installed, which decides whether the removal removes code.
@@ -2088,10 +2220,11 @@ class Engine:
     def _keep_unread(self, module_name: str, error: gitops.GitError) -> None:
         """Keep a module exactly as installed because Git could not read a version of it, and show Git's error.
 
-        A failed read says nothing about the files, so nothing of the module is judged, held,
+        A failed read says nothing about the files, so nothing more of the module is judged, held,
         installed, or removed this sync; the next sync judges it again.
         """
         self.frozen_fields.add(module_name)
+        self.unread.add(module_name)
         message = f"agent-kit-sync could not read module {module_name} from the config repo's history, so this machine keeps the module as installed. {error}"
         self.alerts.raise_(f"module:{module_name}", message, "agent-kit-sync status")
         if message not in self.report.errors:
@@ -2131,7 +2264,7 @@ class Engine:
                 planners.extend([real, hypothetical])
             return planners
         for position, clone in enumerate(result):
-            if clone.name not in config:
+            if clone.name not in config or clone.name in self.unread:
                 continue
             try:
                 replacement = self._module_fields_verdict(clone, get_planners, head)
@@ -2428,16 +2561,13 @@ class Engine:
 
     def install(self, modules: List[Module], incoming: bool) -> None:
         try:
-            effective, trees = self._effective_modules(modules, incoming)
+            head = self._current_head()  # Read once, before anything is written.
+            effective, trees = self._effective_modules(modules, incoming, head)
         except gitops.GitReadError as error:
-            # A read the steps above do not handle themselves, such as staging a hook's tests from a
-            # pinned version: nothing is known about what to install, so nothing changes this time.
-            message = f"agent-kit-sync could not read the config repo's history, so this machine keeps everything as installed for now. {error}"
-            self.alerts.raise_("history", message, "agent-kit-sync status")
-            if message not in self.report.errors:
-                self.report.errors.append(message)
+            # The commit's name, or a read no single module accounts for: nothing is known about
+            # what to install, so nothing changes this time.
+            self._history_unread(error)
             return
-        self.alerts.close("history")
 
         def tree_for(module: Module, item: Item) -> Tree:
             return trees.get(item.key) or Tree(module.root)
@@ -2453,6 +2583,8 @@ class Engine:
                     self._keep_unread(name, error)  # Its copies stay on record as they were, as for a module that cannot be planned.
                 # Keep everything this machine installed for the module, exactly as a module that cannot be planned keeps it.
                 plan.drop_module(name)
+        for name in (set(self.held_back) | self.frozen_fields) - self.unread:
+            self.alerts.close(f"module:{name}")  # Kept for another reason now, so an earlier failure no longer applies.
         self.failed_modules = set(plan.failed)
         for name, fields in self.field_accepts.items():
             if name not in plan.failed:
@@ -2485,7 +2617,6 @@ class Engine:
         self.write_antigravity_plugin(plan)
         self._write_settings(plan)
         self.index.save()
-        head = gitops.head(self.checkout) if (self.checkout / ".git").exists() else None
         for module in effective:
             if module.name in self.failed_modules and not any(item.key in own_edits for item in module.items):
                 continue
