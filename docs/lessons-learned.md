@@ -1,5 +1,12 @@
 # Lessons learned
 
+## 2026-12-05: Match the host app's hook timeout limits
+
+1. **What happened:** Codex showed a hook warning in user settings and in each project that loaded the same user hook.
+2. **Root cause:** The shared registration code gave the Codex `SessionEnd` dispatcher at least 60 seconds. Codex reduced it to three seconds and reported the mismatch.
+3. **Prevention:** Apply the host app's event-specific limit when generating its registration. Use the same generated definition to verify hook trust.
+4. **How to verify:** Run `python -m unittest -v test_hooks.DispatcherTimeoutTests` from `tests`. After syncing, list hooks for user settings and projects through the Codex app server. Check for a three-second user `SessionEnd` entry, preserved trust, and no timeout warning.
+
 ## Preserve existing project directories
 
 Sync installs managed configuration. Existing project directory names are user choices. Sync must preserve their paths and data, including when an older config requests a directory migration. Keep path references as written in the source templates. A change to naming guidance never authorizes moving existing data.
