@@ -740,41 +740,105 @@ def _restore_blocks(path: Path, old_text: str) -> None:
 # ---------------------------------------------------------------- uninstall
 
 
+WITHOUT_SYNC = (" To remove agent-kit-sync without that sync, as from an installation too broken to sync, run "
+                "agent-kit-sync uninstall --yes --without-sync: edits not yet synced are then not carried back to the config repo.")
+
+
 def cmd_uninstall(args, layout: Layout) -> int:
     from .engine import Engine
-    from .model import load_machine
+    from .model import ConfigError, load_machine
     from .register import unregister
-    from .state import Held, run_lock
+    from .state import LockBusy, run_lock
+    skip = getattr(args, "without_sync", False)
     if not args.yes:
-        say("This removes agent-kit-sync's blocks, settings, hook entries, and installed copies from this machine and restores what they replaced. Run agent-kit-sync uninstall --yes to continue.")
+        said = "This removes agent-kit-sync's blocks, settings, hook entries, and installed copies from this machine and restores what they replaced."
+        if skip:
+            say(said + " It does so without a last sync, so edits not yet synced are not carried back to the config repo. "
+                       "Run agent-kit-sync uninstall --yes --without-sync to continue.")
+        else:
+            say(said + " Run agent-kit-sync uninstall --yes to continue.")
         return 0
+    if not skip:
+        code = _sync_before_uninstall(layout)
+        if code:
+            return code
+    try:
+        machine = load_machine(layout)
+    except ConfigError as error:
+        say(f"agent-kit-sync cannot read this machine's file, which says what it installed where. Nothing was removed. Correct it, then run this command again: {error}")
+        return 1
+    try:
+        with run_lock(layout, wait=30):
+            engine = Engine(layout)
+            engine.restoring = True
+            from .plan import Plan
+            plan = Plan()
+            engine.index.hooks = []
+            engine._write_copies(plan)
+            engine._write_sections(plan)
+            engine.write_cursor_rules(plan, everything_removed=True)
+            engine._write_settings(plan)
+            engine.index.save()
+            unregister(layout, machine)
+            engine.write_antigravity_plugin(plan, everything_removed=True)
+            from .setup import restore_registrations
+            restore_registrations(layout)
+    except LockBusy:
+        say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
+        return 1
+    say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
+    if skip:
+        say("The last sync was skipped, so edits not yet synced were not carried back to the config repo. Copies, instruction blocks, "
+            "and settings edited since agent-kit-sync last wrote them are left as they are. The config repo checkout, with any commit "
+            f"it has not pushed, and any held changes stay in {layout.root}.")
+    return 0
+
+
+def _sync_before_uninstall(layout: Layout) -> int:
+    """Run the sync that carries this machine's edits to the config repo. 0 when they got there and
+    nothing waits for a decision; otherwise a failing code, having said why nothing was removed."""
     from types import SimpleNamespace
     from .cli import cmd_sync
-    cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False), layout)
-    if _refused_while_unfinished(layout, "removed"):
-        return 1  # The sync could not carry local edits into the checkout, so removing their copies could lose them.
-    if Held(layout).all():
-        say("Resolve the held changes first (agent-kit-sync held), so no edit is lost.")
+    from .model import ConfigError, load_machine
+    from .state import Held
+    code = cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False, must_run=True), layout)
+    if _refused_while_unfinished(layout, "removed"):   # The sync could not carry local edits into the checkout.
+        say(WITHOUT_SYNC.strip())
         return 1
-    machine = load_machine(layout)
-    with run_lock(layout, wait=30):
-        engine = Engine(layout)
-        engine.restoring = True
-        empty = []
-        from .plan import Plan
-        plan = Plan()
-        engine.index.hooks = []
-        engine._write_copies(plan)
-        engine._write_sections(plan)
-        engine.write_cursor_rules(plan, everything_removed=True)
-        engine._write_settings(plan)
-        engine.index.save()
-        unregister(layout, machine)
-        engine.write_antigravity_plugin(plan, everything_removed=True)
-        from .setup import restore_registrations
-        restore_registrations(layout)
-    say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
+    if code:
+        say("The sync that carries your edits back to the config repo failed, as shown above. Nothing was removed. Correct that and "
+            "run agent-kit-sync uninstall --yes again; if this machine is offline, run it once it is online." + WITHOUT_SYNC)
+        return code
+    if Held(layout).all():
+        say("Resolve the held changes first (agent-kit-sync held), so no edit is lost. Nothing was removed." + WITHOUT_SYNC)
+        return 1
+    try:
+        reason = _not_pushed(layout, load_machine(layout))
+    except ConfigError as error:
+        reason = f"agent-kit-sync cannot read this machine's file: {error}"
+    if reason:
+        say(f"{reason}\nNothing was removed. Run agent-kit-sync uninstall --yes again once the push works." + WITHOUT_SYNC)
+        return 1
     return 0
+
+
+def _not_pushed(layout: Layout, machine) -> Optional[str]:
+    """Why this machine's commits are not known to be in the config repo it pushes to; None when they
+    are, or when it pushes to none. A sync that could not push reports that with an alert only."""
+    from .state import Alerts
+    try:
+        if machine.cloud or not gitops.has_remote(layout.config):
+            return None
+        head = gitops.head(layout.config)
+        if head is None:
+            return None
+        remote = gitops.rev(layout.config, gitops.upstream(layout.config))
+        if remote is not None and (remote == head or gitops.is_ancestor(layout.config, head, remote)):
+            return None
+    except gitops.GitReadError as error:
+        return f"agent-kit-sync could not tell whether this machine's commits reached the config repo: {error}"
+    alert = next((alert["message"] for alert in Alerts(layout).open() if alert["key"] == "push"), "")
+    return f"Commits in the config repo checkout, {layout.config}, are not pushed. {alert}".rstrip()
 
 
 # ---------------------------------------------------------------- update

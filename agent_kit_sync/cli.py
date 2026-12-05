@@ -53,7 +53,7 @@ def cmd_sync(args, layout: Layout) -> int:
         request_rerun(layout)
         if not args.background:
             say("Another agent-kit-sync run is in progress; it will run again when it finishes.")
-        return 0
+        return 1 if getattr(args, "must_run", False) else 0   # A caller that goes on only after a sync.
     except Exception as error:  # Every failure must reach the user, not only the log.
         import traceback
         from .state import Alerts
@@ -491,8 +491,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("repair", help="Register the dispatcher again with this machine's Python")
     p = sub.add_parser("undo", help="Reverse this machine's most recent run that changed anything")
     p.add_argument("--yes", action="store_true")
-    p = sub.add_parser("uninstall", help="Remove agent-kit-sync's changes from this machine")
-    p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("uninstall", help="Remove agent-kit-sync's changes from this machine, after a last sync")
+    p.add_argument("--yes", action="store_true", help="Confirm the removal")
+    p.add_argument("--without-sync", action="store_true",
+                   help="Remove without the last sync, for a machine that cannot sync; edits not yet synced are not carried back to the config repo")
     p = sub.add_parser("update", help="Show or apply a held tool update")
     p.add_argument("--apply", action="store_true")
     p = sub.add_parser("setup", help="First-time setup steps, run by the setup skill")

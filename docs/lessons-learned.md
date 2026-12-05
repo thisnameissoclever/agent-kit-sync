@@ -59,3 +59,10 @@ Sync installs managed configuration. Existing project directory names are user c
 2. **Root cause:** The carried-back source was checked against every edited copy, so the copy that lost always failed the check before the code that saved it ran, and no test reached that code.
 3. **Prevention:** Check only the winning change against the source it gives. Save each change that source does not reproduce, local text and replacement files included, before anything writes over its copy. A held edit saves every edited copy, a choice that writes over copies first saves any edit made since the hold, and what a resolved change saved stays on disk. A choice's message states only what the choice does.
 4. **How to verify:** Run `tests/test_edit_conflicts.py`. For a new kind of held change or choice, assert what is saved before the choice, what each copy holds after the next sync, and that the other text is still on disk.
+
+## 2026-12-05: Remove nothing until the last sync has delivered the edits
+
+1. **What happened:** `uninstall --yes` ignored whether its last sync worked, so it could report success while an edit had never reached the config repo.
+2. **Root cause:** The caller discarded the sync's exit code, and the sync reports some failures only as alerts: a refused or failed push, and another run holding the lock, both ended in success.
+3. **Prevention:** A step that deletes after another step must check the result it depends on, not only the exit code: here that the sync ran, succeeded, left nothing held, and the commits are on the remote. Give a person who cannot satisfy that a separate, named option, and have its output say what was not carried.
+4. **How to verify:** Run `tests/test_uninstall.py`, which fails the sync by taking the remote away, by failing the push, by crashing, and by holding the lock.

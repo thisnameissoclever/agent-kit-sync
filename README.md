@@ -395,7 +395,11 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 
 ## Uninstall
 
-`agent-kit-sync uninstall --yes` runs one last sync so your latest edits reach the config repo, and stops if that leaves held changes, or the config repo checkout has a conflicted file or an unfinished merge, cherry-pick, revert, rebase, or `git am`. Then it removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
+`agent-kit-sync uninstall --yes` runs one last sync so your latest edits reach the config repo. It stops before removing anything, shows why, and exits with an error when that sync fails, when commits in the config repo checkout are not pushed, when held changes wait, or when the checkout has a conflicted file or an unfinished merge, cherry-pick, revert, rebase, or `git am`. Offline, the sync cannot fetch, so uninstall stops; the sync has already committed the edits it could carry back in the config repo checkout, and uninstall works once the machine is online again.
+
+`agent-kit-sync uninstall --yes --without-sync` removes agent-kit-sync without that sync and past all of those stops, for a machine that cannot sync, such as a broken installation. Edits not yet synced are then not carried back to the config repo. Copies, instruction blocks, and settings edited since agent-kit-sync last wrote them are left as they are, and the config repo checkout, with any commit it has not pushed, and the held changes stay in the kit folder. It still needs a `machine.toml` it can read, because that file says where agent-kit-sync installed.
+
+When it goes ahead, uninstall removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
 
 ## Security
 
