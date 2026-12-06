@@ -300,8 +300,10 @@ class MigrationTests(FolderCase):
         from agent_kit_sync.resolve import resolve
         engine, holds = self.edited_second_folder([None, self.other])
         commits = self.commits()
-        with self.a.env():
-            self.assertEqual(resolve(self.a.layout, holds[0], "discard"), 0)
+        code, out = self.cli(None, "held", "resolve", holds[0], "discard")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Dropped the saved text of writing/brief; the config repo's text stays.", out)
+        self.assertNotIn("Kept the other edit", out)
         _engine, report = self.sync_in(self.other)
         self.nothing_happened(report)
         self.assertEqual((self.commits(), self.remote_text("brief")), (commits, "Keep it brief.\n"))
@@ -345,6 +347,10 @@ class MigrationTests(FolderCase):
         self.assertEqual((report.edits, report.errors, len(report.held)), ([], [], 1))
         held, saved = self.saved_text(engine, report.held[0])
         self.assertEqual((saved, held["choices"]), (b"Keep it my way.\n", ["discard"]))
+        self.assertNotIn("nor empty", held["summary"])
+        code, out = self.cli(None, "held", "resolve", held["id"], "discard")
+        self.assertEqual(code, 0, out)
+        self.assertIn("Dropped the saved text of writing/brief; the block stays removed.", out)
         for folder in (None, self.other, None):
             _engine, report = self.sync_in(folder)
             self.nothing_happened(report)
@@ -376,6 +382,117 @@ class MigrationTests(FolderCase):
         _engine, report = self.sync_in(self.other)
         self.nothing_happened(report)
         self.assertIn("Keep it brief.", self.second().read_text(encoding="utf-8"))
+
+    def cli(self, folder, *args):
+        """Run a command of the tool for machine a, seeing the second Codex folder when `folder` is given."""
+        import io
+        from contextlib import redirect_stdout
+        from agent_kit_sync.cli import main
+        out = io.StringIO()
+        with self.a.env(), redirect_stdout(out):
+            if folder is not None:
+                os.environ["CODEX_HOME"] = str(folder)
+            code = main(list(args))
+        return code, out.getvalue()
+
+    def resolve(self, held_id, choice="discard"):
+        return self.cli(None, "held", "resolve", held_id, choice)
+
+    def held_by_policy(self, edit="Keep it my way."):
+        """Both folders synced; the policy asks before an edit leaves; an edit of `brief` in the first folder is held."""
+        self.sync_in()
+        self.sync_in(self.other)
+        data = self.a.machine_data()
+        data["policy"]["outgoing"] = "ask"
+        self.a.write_machine(data)
+        self.edit(self.first(), "Keep it brief.", edit)
+        engine, report = self.sync_in()
+        self.assertEqual([e["kind"] for e in engine.held.all()], ["outgoing"])
+        return engine.held.all()[0]
+
+    def test_the_unrecorded_text_is_saved_before_it_is_written_over(self):
+        from unittest import mock
+        self.sync_in()
+        self.old_format()
+        self.edit(self.first(), "Write plainly.", "Write plainly, my way.")
+        with mock.patch("agent_kit_sync.state.Held.add", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.sync_in()
+        self.assertIn("my way", self.first().read_text(encoding="utf-8"))
+        engine, report = self.sync_in()
+        self.assertEqual(len(report.held), 1)
+        self.assertEqual(self.saved_text(engine, report.held[0])[1], b"Write plainly, my way.\n")
+        self.assertNotIn("my way", self.first().read_text(encoding="utf-8"))
+
+    def test_a_discarded_edit_of_an_earlier_version_stays_discarded_in_every_folder(self):
+        held = self.held_by_policy()
+        self.old_format(self.second())
+        code, out = self.resolve(held["id"])
+        self.assertEqual(code, 0, out)
+        for folder in (self.other, None, self.other, None):
+            _engine, report = self.sync_in(folder)
+            self.nothing_happened(report)
+        self.assertIn("Keep it brief.", self.first().read_text(encoding="utf-8"))
+        self.assertNotIn("my way", self.first().read_text(encoding="utf-8"))
+
+    def test_a_different_edit_after_a_discard_is_still_saved(self):
+        held = self.held_by_policy()
+        self.old_format(self.second())
+        self.assertEqual(self.resolve(held["id"])[0], 0)
+        self.sync_in(self.other)
+        self.edit(self.first(), "Keep it my way.", "Keep it another way.")
+        engine, report = self.sync_in()
+        self.assertEqual(self.saved_text(engine, report.held[0])[1], b"Keep it another way.\n")
+
+    def test_the_discarded_text_is_dropped_with_the_marker_by_restore(self):
+        from agent_kit_sync.resolve import _deletion
+        from agent_kit_sync.state import Index
+        held = self.held_by_policy()
+        self.old_format(self.second())
+        self.assertEqual(self.resolve(held["id"])[0], 0)
+        index = Index(self.a.layout)
+        marker = next(e for e in index.legacy_blocks.values() if e["key"] == "writing/brief" and e["app"] == "codex")
+        self.assertEqual(marker["discarded"], [sha256(b"Keep it my way.\n")])
+        with self.a.env():
+            _deletion(self.a.layout, None, index, {"item_key": "writing/brief"}, "restore")
+        self.assertFalse([e for e in index.legacy_blocks.values() if e["key"] == "writing/brief"])
+
+    def test_an_edit_made_while_an_earlier_versions_change_was_held_is_saved_before_a_discard(self):
+        held = self.held_by_policy()
+        self.old_format(self.second())
+        self.edit(self.first(), "Keep it my way.", "Keep it my way, again.")
+        code, out = self.resolve(held["id"])
+        self.assertEqual(code, 1, out)
+        saved = next(e for e in json.loads((self.a.layout.state / "held.json").read_text(encoding="utf-8")) if e["id"] == held["id"])
+        self.assertEqual(len(saved["copies"]), 2)
+        self.assertEqual(self.resolve(held["id"])[0], 0)
+
+    def test_uninstall_without_a_sync_leaves_a_hand_edited_block_when_the_record_is_an_earlier_versions(self):
+        from agent_kit_sync.state import Held
+        self.sync_in()
+        self.old_format()
+        self.edit(self.first(), "Keep it brief.", "Keep it my way.")
+        code, out = self.cli(None, "uninstall", "--yes", "--without-sync")
+        self.assertEqual(code, 0, out)
+        text = self.first().read_text(encoding="utf-8")
+        self.assertIn("Keep it my way.", text)
+        self.assertNotIn("Write plainly.", text)
+        self.assertNotIn("agent-kit-sync begin writing/plain", text)
+        self.assertEqual(Held(self.a.layout).all(), [])
+
+    def test_uninstall_without_a_sync_removes_the_blocks_of_a_folder_that_never_adopted_the_record(self):
+        self.sync_in()
+        self.sync_in(self.other)
+        self.old_format(self.first())
+        self.sync_in()  # The first folder adopts the record, which stays as a marker.
+        self.edit(self.second(), "Keep it brief.", "Keep it my way.")
+        code, out = self.cli(self.other, "uninstall", "--yes", "--without-sync")
+        self.assertEqual(code, 0, out)
+        text = self.second().read_text(encoding="utf-8")
+        self.assertIn("Keep it my way.", text)
+        self.assertNotIn("Write plainly.", text)
+        self.assertNotIn("agent-kit-sync begin writing/plain", text)
+        self.assertNotIn("agent-kit-sync begin agent-kit-sync/rules", text)
 
     def crlf(self, path: Path) -> None:
         path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))

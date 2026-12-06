@@ -96,6 +96,8 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
         print(f"Git could not read the config repo, so this held change stays as it is: {error}")
         return 1
     if kind in ("edit", "outgoing", "edit-conflict"):
+        if choice == "discard":
+            _remember_discard(held, index, entry)
         folder = _keep_saved(layout, entry)  # The choice may write over the copies these were saved from.
         if folder is not None:
             message += f" What this held change saved is kept in {folder}."
@@ -332,6 +334,8 @@ def _edit_conflict(layout, machine, index, entry, choice):
     if choice == "discard":
         if record and "name" not in record:
             return f"Dropped the deletion of {record['path']}; {item_key} keeps the edit."
+        if entry.get("unrecorded"):
+            return f"Dropped the saved text of {item_key}; " + ("the block stays removed." if entry.get("removed") else "the config repo's text stays.")
         return f"Kept the other edit of {item_key}."
     saved = Held(layout).blob(entry, record["name"]) if record and "name" in record else None
     if saved is None:
@@ -388,12 +392,14 @@ def _save_later_edits(layout, machine, index, entry, choice) -> None:
         current = read_or_none(Path(copy["path"])) if copy["item_key"] == item_key else None
         if current is not None and not _as_written(current, copy["hash"], index.rendered(key)):
             found.append(({"key": key, "app": copy["app"], "path": copy["path"], "block": False}, current, sha256(current)))
-    for key, block in index.blocks.items():
+    own = {(block["app"], block["path"], block["key"]) for block in index.blocks.values()}
+    for key, block in list(index.blocks.items()) + list(index.legacy_blocks.items()):
         if block["item_key"] != item_key or block["app"] not in machine.apps:
             continue
         path = machine.app_homes[block["app"]] / INSTRUCTION_FILES[block["app"]]
-        if block["path"] != str(real(path)):
-            continue  # Another folder's file; a sync here does not write it.
+        # A file is compared with its own record, or with an earlier version's record when it has none.
+        if block.get("path", str(real(path))) != str(real(path)) or ("path" not in block and (block["app"], str(real(path)), block["key"]) in own):
+            continue
         raw = read_or_none(path)
         try:
             text = sections.extract(raw.decode("utf-8")).get(block["key"]) if raw is not None else None
@@ -406,7 +412,9 @@ def _save_later_edits(layout, machine, index, entry, choice) -> None:
             found.append(({"key": key, "app": block["app"], "path": str(path), "block": True}, current, sha256(current)))
     data, unsaved = {}, []
     for record, content, digest in found:
-        if any(other["key"] == record["key"] and other.get("found") == digest for other in records):
+        # A block's key from an earlier version has no path, so blocks are matched by their section.
+        if any(other.get("found") == digest and (other["key"] == record["key"] or (
+                record["block"] and other.get("block") and other["app"] == record["app"] and other["key"].rsplit("|", 1)[-1] == record["key"].rsplit("|", 1)[-1])) for other in records):
             continue
         record.update(saved_edit(record, content, digest))
         data[record["name"]] = content
@@ -417,6 +425,16 @@ def _save_later_edits(layout, machine, index, entry, choice) -> None:
     raise Refused(f"{', '.join(record['path'] for record in unsaved)} changed since this change to {item_key} was held, and {choice} "
                   f"would write over that. This held change saves it now; see agent-kit-sync held show {entry['id']}. "
                   f"Run the same command again to {choice}.")
+
+
+def _remember_discard(held, index, entry) -> None:
+    """Remember the text of each block a discarded change saved, on the earlier record of that block, so a sync
+    in any other folder of the app does not save the same text again."""
+    for record in entry.get("copies") or []:
+        saved = held.blob(entry, record["name"]) if record.get("block") and "name" in record else None
+        for marker in index.legacy_blocks.values() if saved is not None else ():
+            if (marker["item_key"], marker["app"], marker["key"]) == (entry.get("item_key"), record["app"], record["key"].rsplit("|", 1)[-1]):
+                marker.setdefault("discarded", []).append(sha256(saved))
 
 
 def _keep_saved(layout, entry) -> Optional[Path]:
