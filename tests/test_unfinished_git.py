@@ -279,10 +279,10 @@ class DetachedHeadTests(UnfinishedCase):
         a = self.checkout()
         self.git("checkout", "-q", "--detach")
         self.commit({"modules/work/detached.md": "Made while detached.\n"}, "made while detached")
-        commands = ("git branch kept-commits", "git switch main", "git merge kept-commits")
+        commands = ("git branch kept-commits", "git checkout main", "git merge kept-commits")
         self.assert_left_alone(a, "detached HEAD", commands)
         self.git("branch", "kept-commits")
-        self.git("switch", "-q", "main")
+        self.git("checkout", "-q", "main")
         self.git("merge", "-q", "kept-commits")
         self.assert_syncs_again(a)
         self.assertEqual(git(self.remote, "show", "main:modules/work/detached.md").strip(), "Made while detached.")
@@ -290,8 +290,8 @@ class DetachedHeadTests(UnfinishedCase):
     def test_a_head_detached_at_a_commit_on_a_branch_waits_until_a_switch(self):
         a = self.checkout()
         self.git("checkout", "-q", "HEAD~1")
-        self.assert_left_alone(a, "detached HEAD", ("git switch main", "loses no commit"))
-        self.git("switch", "-q", "main")
+        self.assert_left_alone(a, "detached HEAD", ("git checkout main", "loses no commit"))
+        self.git("checkout", "-q", "main")
         self.assert_syncs_again(a)
 
     def bisecting(self):
@@ -322,7 +322,7 @@ class DetachedHeadTests(UnfinishedCase):
         a = self.checkout()
         self.git("branch", "--unset-upstream", "main")
         self.git("checkout", "-q", "--detach")
-        self.assert_left_alone(a, "detached HEAD", ("git switch BRANCH", "git branch lists"))
+        self.assert_left_alone(a, "detached HEAD", ("git checkout BRANCH", "git branch lists"))
 
     def test_commands_that_write_in_the_checkout_and_uninstall_wait(self):
         a = self.checkout()
@@ -510,6 +510,6 @@ class ReftableTests(UnfinishedCase):
         self.assertIsNone(gitops.unfinished(repo))
         self.git("checkout", "-q", "--detach")
         self.assertEqual(gitops.unfinished(repo), "detached")
-        self.assertIn("git switch BRANCH", gitops.unfinished_advice(repo, "detached"))
-        self.git("switch", "-q", "main")
+        self.assertIn("git checkout BRANCH", gitops.unfinished_advice(repo, "detached"))
+        self.git("checkout", "-q", "main")
         self.assertIsNone(gitops.unfinished(repo))

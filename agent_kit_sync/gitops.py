@@ -457,9 +457,9 @@ def _detached_advice(repo: Path) -> str:
     if bisecting:
         leave, which = "git bisect reset", ", which returns to the branch the bisect started from"
     elif len(synced) == 1:
-        leave, which = f"git switch {synced[0]}", ""
+        leave, which = f"git checkout {synced[0]}", ""
     else:
-        leave, which = "git switch BRANCH", ", where BRANCH is the branch agent-kit-sync should sync (git branch lists them)"
+        leave, which = "git checkout BRANCH", ", where BRANCH is the branch agent-kit-sync should sync (git branch lists them)"
     text = (f"The config repo checkout, {repo}, has a detached HEAD: no branch is checked out"
             + (", because a git bisect is in progress. " if bisecting else ", as after git checkout of a commit or tag, or git rebase --quit. "))
     if holding:
