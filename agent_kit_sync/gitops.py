@@ -318,7 +318,10 @@ def upstream(repo: Path) -> str:
 
 
 def push(repo: Path, branch: str = "main", remote: str = "origin") -> bool:
-    result = run(repo, "push", "--quiet", remote, f"HEAD:refs/heads/{branch}", timeout=NETWORK_TIMEOUT, check=False)
+    """Push the local branch to the remote's branch of the same name. HEAD is never pushed, so a HEAD
+    that a rebase or checkout has moved since the caller looked cannot send a detached commit."""
+    ref = f"refs/heads/{branch}"
+    result = run(repo, "push", "--quiet", remote, f"{ref}:{ref}", timeout=NETWORK_TIMEOUT, check=False)
     if result.returncode == 0:
         return True
     text = messages(result)  # Git writes why it refused a push to stderr.
@@ -407,14 +410,14 @@ def unfinished(repo: Path) -> Optional[str]:
     folder = _git_folder(repo)
     if folder is None:
         return None
-    if _present(folder / "MERGE_HEAD"):
-        return "merge"
-    # Before CHERRY_PICK_HEAD, which a rebase stopped on a commit left empty has too, and only the
-    # rebase's own commands end the rebase.
+    # Before MERGE_HEAD and CHERRY_PICK_HEAD, which a rebase stopped on a merge or on a commit left
+    # empty has too, and only the rebase's own commands end the rebase.
     if _present(folder / "rebase-merge"):
         return "rebase"
     if _present(folder / "rebase-apply"):
         return "am" if _present(folder / "rebase-apply" / "applying") else "rebase"
+    if _present(folder / "MERGE_HEAD"):
+        return "merge"
     for name, kind in (("CHERRY_PICK_HEAD", "cherry-pick"), ("REVERT_HEAD", "revert")):
         # A repository that keeps its references in tables has no file for these.
         if _present(folder / name) or (_present(folder / "reftable") and _revision(repo, name) is not None):

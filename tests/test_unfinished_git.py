@@ -198,6 +198,31 @@ class RebaseTests(UnfinishedCase):
         self.ends(a, "A rebase", self.COMMANDS, "rebase", "--abort")
 
 
+    def test_a_rebase_of_merges_stopped_on_a_merge_conflict_is_a_rebase_not_a_merge(self):
+        """Git leaves MERGE_HEAD too, but `git merge --abort` does not end the rebase."""
+        a = self.checkout()
+        self.git("checkout", "-q", "-b", "moved", "HEAD~1")
+        self.commit({"modules/work/moved.md": "Moved.\n"}, "moved")
+        self.git("checkout", "-q", "-b", "other", "HEAD~1")
+        self.commit({FILE: "Other.\n"}, "other")
+        self.git("checkout", "-q", "-b", "topic", "moved~1")
+        self.commit({FILE: "Topic.\n"}, "topic")
+        self.git("merge", "--no-edit", "other", fails=True)
+        self.write(FILE, "Resolved.\n")
+        self.git("add", FILE)
+        self.git("commit", "-q", "--no-edit")
+        self.git("rebase", "--rebase-merges", "moved", fails=True)  # The merge conflicts again on the new base.
+        folder = self.config / ".git"
+        self.assertTrue((folder / "MERGE_HEAD").exists() and (folder / "rebase-merge").is_dir())
+        self.assertEqual(gitops.unfinished(self.config), "rebase")
+        self.assert_left_alone(a, "A rebase", self.COMMANDS)
+        self.assertNotIn("git merge --abort", self.message(a.sync()[0]))
+        self.git("rebase", "--abort")
+        self.assertFalse((folder / "MERGE_HEAD").exists() or (folder / "rebase-merge").exists())
+        self.git("checkout", "-q", "main")
+        self.assert_syncs_again(a)
+
+
 class MailTests(UnfinishedCase):
     COMMANDS = ("git am --continue", "git am --skip", "git am --abort")
 
@@ -361,6 +386,24 @@ class DetachedHeadTests(UnfinishedCase):
         self.assertFalse(report.pushed)
         self.assertEqual(git(self.remote, "rev-parse", "main"), remote)
 
+    def test_a_head_detached_with_a_new_commit_between_the_check_and_the_push_is_not_pushed(self):
+        """The push names the branch, so a HEAD that moved after the check cannot send its commit."""
+        a = self.checkout()
+        real = gitops.push
+
+        def late(repo, *args, **kwargs):
+            self.git("checkout", "-q", "--detach")
+            self.commit({"modules/work/detached.md": "Made while detached.\n"}, "made while detached")
+            return real(repo, *args, **kwargs)
+
+        with mock.patch("agent_kit_sync.gitops.push", late):
+            _engine, report = a.sync()
+        self.assertTrue(report.pushed)  # The branch's own commit, made before HEAD moved.
+        detached = git(self.config, "rev-parse", "HEAD").strip()
+        self.assertEqual(git(self.remote, "rev-parse", "main").strip(), git(self.config, "rev-parse", "main").strip())
+        self.assertNotEqual(git(self.remote, "rev-parse", "main").strip(), detached)
+        self.assertNotIn("detached.md", git(self.remote, "ls-tree", "-r", "--name-only", "main"))
+
     def test_a_head_git_cannot_read_stops_the_sync_with_gits_error(self):
         a = self.checkout()
         self.write(FILE, "Uncommitted.\n")
@@ -450,7 +493,7 @@ class UnfinishedCommandTests(UnfinishedCase):
                 self.assertIn("simulated failure", out)
                 self.assertEqual(self.snapshot(), before)
 
-    def test_a_cherry_pick_started_while_a_sync_merges_is_neither_installed_over_nor_pushed(self):
+    def test_a_cherry_pick_started_after_the_merge_step_is_neither_installed_over_nor_pushed(self):
         a = self.checkout()
         real = Engine._merge_remote
 
@@ -466,6 +509,72 @@ class UnfinishedCommandTests(UnfinishedCase):
         self.assertFalse(report.pushed)
         self.assertEqual(git(self.remote, "rev-parse", "main"), remote)
         self.assertNotIn("<<<<<<<", a.read(".claude", "CLAUDE.md"))
+
+    def stopped_cherry_pick_work(self):
+        """What a person is doing in the checkout: a cherry-pick stopped on a conflict, with markers in a file."""
+        self.git("cherry-pick", "side~1", fails=True)
+        marked = (self.config / FILE).read_bytes()
+        self.assertIn(b"<<<<<<<", marked)
+        return marked
+
+    def assert_untouched(self, a, engine, report, marked, remote):
+        self.assertTrue((self.config / ".git" / "CHERRY_PICK_HEAD").exists())
+        self.assertEqual((self.config / FILE).read_bytes(), marked)
+        self.assertNotIn(b"<<<<<<<", a.read(".claude", "CLAUDE.md").encode("utf-8"))
+        self.assertIn("git cherry-pick --abort", self.message(engine))
+        self.assertFalse(report.merged)
+        self.assertFalse(report.pushed)
+        self.assertEqual(git(self.remote, "rev-parse", "main"), remote)
+
+    def test_a_cherry_pick_started_before_the_merge_is_not_reset_or_merged_over(self):
+        """The guard at the top of the merge protects the reset and clean that set uncommitted files aside."""
+        a = self.checkout()
+        self.other({"modules/work/other.md": "Another machine.\n"})
+        remote = git(self.remote, "rev-parse", "main")
+        real, state = gitops.fetch, {}
+
+        def fetched(repo, *args, **kwargs):
+            real(repo, *args, **kwargs)
+            state["marked"] = self.stopped_cherry_pick_work()
+
+        with mock.patch("agent_kit_sync.gitops.fetch", fetched):
+            engine, report = a.sync()
+        self.assert_untouched(a, engine, report, state["marked"], remote)
+        self.assertEqual(git(self.config, "status", "--porcelain", "--", FILE)[:2], "UU")
+
+    def test_a_cherry_pick_started_before_the_push_retry_merges_is_not_reset_or_merged_over(self):
+        a = self.checkout()
+        self.edit_notes(a)
+        real, calls, state = gitops.fetch, [], {}
+
+        def fetched(repo, *args, **kwargs):
+            real(repo, *args, **kwargs)
+            calls.append(1)
+            if len(calls) == 1:
+                self.other({"modules/work/other.md": "Another machine.\n"})  # The push is then rejected.
+            else:
+                state["marked"] = self.stopped_cherry_pick_work()
+
+        with mock.patch("agent_kit_sync.gitops.fetch", fetched):
+            engine, report = a.sync()
+        self.assertEqual(len(calls), 2)
+        self.assert_untouched(a, engine, report, state["marked"], git(self.remote, "rev-parse", "main"))
+
+    def test_a_cherry_pick_started_while_local_edits_are_committed_is_not_installed(self):
+        """The check after the commit stops the first install from writing the files that hold conflict markers."""
+        a = self.checkout()
+        self.edit_notes(a)
+        real, state = Engine.commit_local, {}
+
+        def committing(engine, message):
+            state["marked"] = self.stopped_cherry_pick_work()
+            return real(engine, message)
+
+        remote = git(self.remote, "rev-parse", "main")
+        with mock.patch.object(Engine, "commit_local", committing):
+            engine, report = a.sync()
+        self.assert_untouched(a, engine, report, state["marked"], remote)
+        self.assertEqual((report.installed, report.removed), ([], []))
 
     def test_a_rebase_started_just_before_the_push_is_not_pushed(self):
         """During a rebase HEAD is detached, and a push would send it to the main branch."""
