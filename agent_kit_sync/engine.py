@@ -17,7 +17,7 @@ from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, prune_empty_dirs, 
 from .model import ConfigError, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
 from .paths import Layout, antigravity_plugin_dir, default_app_home
 from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, values_for
-from .state import Alerts, Held, Index, Journal, RunRecord
+from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord
 from .tree import CommitTree, Tree
 
 DELETION_GUARD = 3
@@ -386,6 +386,12 @@ class Engine:
             self.alerts.close("unfinished-merge")
         except gitops.GitReadError as error:
             state_unread = error  # Nothing in the checkout changes, but a broken config's correction is still fetched.
+        if state_unread is None:
+            try:
+                self._check_hand_finished_merge()  # Before anything loads the modules or installs from them.
+            except gitops.GitReadError as error:
+                self._history_unread(error, "nothing was committed, merged, installed, or pushed this time")
+                return self._finish()
         # Taken before any merge: the fallback for what this machine last installed; see _seed_fields.
         self.start_head, remote, unread = None, False, None
         try:
@@ -485,6 +491,49 @@ class Engine:
             aborted = False
         self._checkout_unfinished()
         return aborted
+
+    def _check_hand_finished_merge(self) -> None:
+        """Give back the module.toml entry of each file kept over a deletion by a merge that a sync
+        started and a person finished, as after the sync was killed.
+
+        Git merges the manifest without the deleted item's entry, and the sync that adds it back may
+        not have reached the file, so the item would be gone and the next install would remove its
+        installed copies. Raises gitops.GitReadError, and a later sync checks again.
+        """
+        own = OwnMerge(self.layout)
+        noted = own.pending()
+        if not noted:
+            return
+        local, remote = noted["local"], noted["remote"]
+        head = gitops.head(self.checkout)
+        if head is None or gitops.rev(self.checkout, local) is None or gitops.rev(self.checkout, remote) is None \
+                or not gitops.is_ancestor(self.checkout, remote, head):
+            own.finish()  # The merge was canceled, or never made.
+            return
+        base = gitops.merge_base(self.checkout, local, remote)
+        ours = gitops.changes(self.checkout, base, local) if base else {}
+        theirs = gitops.changes(self.checkout, base, remote) if base else {}
+        kept = []
+        for path in sorted(set(ours) & set(theirs)):
+            parts = PurePosixPath(path).parts
+            if {ours[path], theirs[path]} in ({"D", "M"}, {"D", "T"}) and len(parts) > 2 and parts[0] == "modules" \
+                    and (self.checkout / path).is_file():
+                kept.append((path, parts[1], "/".join(parts[2:])))
+        manifests = {f"modules/{module}/module.toml" for _path, module, _rel in kept}
+        for rel in sorted(manifests | ({"kit.toml"} if kept else set())):
+            try:
+                toml.loads((read_or_none(self.checkout / rel) or b"").decode("utf-8"))
+            except (UnicodeDecodeError, toml.TOMLDecodeError):
+                return  # Loading the config repo reports it; the files are checked once it is corrected.
+        clean = not gitops.status_entries(self.checkout)
+        written: Dict[str, Optional[bytes]] = {}
+        restored = [path for path, module, rel in kept if self._restore_manifest_entries(module, local, remote, written, covering=rel)]
+        if written and clean:  # Otherwise they are committed, after the checks, with what else is uncommitted.
+            gitops.commit_all(self.checkout, "Keep the entries of files a merge kept", self.machine.git_identity, paths=sorted(written))
+        for path in restored:
+            self.alerts.raise_(f"kept:{path}", f"{path} was deleted on one machine and edited on the other, and a merge a sync started "
+                               "was finished by hand with the file kept. Its missing entry was added back, so the item stays.", "agent-kit-sync status")
+        own.finish()
 
     def _close_deletions_of_removed_items(self, modules: List[Module]) -> None:
         """Close each held deletion of an item the merged config repo no longer has. The item's index
@@ -1813,11 +1862,14 @@ class Engine:
             self.report.merged = True
             return True
         take_back: List[Callable[[], object]] = []
+        own = OwnMerge(self.layout)
+        own.begin(local, remote)  # Before the merge starts, so a run killed at any later point leaves it noted.
         try:
             result = gitops.run(self.checkout, "merge", "--no-edit", "-q", upstream, check=False, env=env)
             if result.returncode != 0:
                 if not gitops.unmerged(self.checkout):
-                    self._abort_own_merge()
+                    if self._abort_own_merge():
+                        own.finish()
                     self.alerts.raise_("merge", f"agent-kit-sync could not merge the config repo: {gitops.messages(result).strip()[-300:]}", "agent-kit-sync status")
                     self.report.errors.append("merge failed")
                     return False
@@ -1826,9 +1878,11 @@ class Engine:
         except BaseException:
             # This run's own merge never stays: committed later, it could hold entries missing.
             if self._abort_own_merge():
+                own.finish()
                 for undo in reversed(take_back):
                     undo()
             raise
+        own.finish()
         self.report.merged = True
         return True
 
@@ -1945,13 +1999,19 @@ class Engine:
         # A file written back has a new timestamp, which `git merge --abort` refuses until the index records it.
         gitops.run(self.checkout, "update-index", "-q", "--unmerged", "--refresh", check=False)
 
-    def _restore_manifest_entries(self, module: str, local: str, remote: str, written: Dict[str, Optional[bytes]]) -> None:
+    def _restore_manifest_entries(self, module: str, local: str, remote: str, written: Dict[str, Optional[bytes]],
+                                  covering: Optional[str] = None) -> bool:
         """Put back module.toml entries for items whose files the merge kept because of an edit. The caller
-        stages the files written; `written` receives each one's earlier content before it is written."""
+        stages the files written; `written` receives each one's earlier content before it is written.
+
+        `covering`, a path inside the module, limits the entries to those of that file, and leaves the
+        manifest unwritten when none is missing. Returns whether an entry was added, for a module in
+        kit.toml or for an item in module.toml."""
         manifest_rel = f"modules/{module}/module.toml"
         current = read_or_none(self.checkout / manifest_rel)
         sources = [gitops.show(self.checkout, commit, manifest_rel) for commit in (local, remote)]
         text = current.decode("utf-8") if current else 'description = ""\n'
+        added = False
         for source in sources:
             if source is None:
                 continue
@@ -1965,22 +2025,28 @@ class Engine:
                 for entry in old_data.get(array, []):
                     name = entry.get("name")
                     rel = entry.get("file") or entry.get("dir") or entry.get("path")
+                    if covering is not None and rel and not (covering + "/").startswith(rel.rstrip("/") + "/"):
+                        continue
                     if name and (array, name) not in names and rel and (self.checkout / "modules" / module / rel).exists():
                         raw = tomledit.entry_text(old, array, name)
                         if raw:
                             text = tomledit.append_entry_text(text, raw)
                             names.add((array, name))
-        written[manifest_rel] = current
-        atomic_write(self.checkout / manifest_rel, text.encode("utf-8"))
+                            added = True
+        if covering is None or added:
+            written[manifest_rel] = current
+            atomic_write(self.checkout / manifest_rel, text.encode("utf-8"))
         kit = self.checkout / "kit.toml"
         try:
             kit_text = kit.read_text(encoding="utf-8") if kit.exists() else "format = 1\n"
             listed = {m.get("name") for m in toml.loads(kit_text).get("modules", [])}
         except (OSError, UnicodeDecodeError, toml.TOMLDecodeError):
-            return  # Loading the config repo after the merge reports the unreadable kit.toml.
+            return added  # Loading the config repo after the merge reports the unreadable kit.toml.
         if module not in listed:
             written["kit.toml"] = read_or_none(kit)
             atomic_write(kit, tomledit.append_entry(kit_text, "modules", {"name": module}).encode("utf-8"))
+            added = True
+        return added
 
     def push(self) -> None:
         try:

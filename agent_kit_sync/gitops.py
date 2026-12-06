@@ -336,6 +336,28 @@ def is_ancestor(repo: Path, older: str, newer: str) -> bool:
     raise GitReadError(args, result.returncode, messages(result))
 
 
+def merge_base(repo: Path, first: str, second: str) -> Optional[str]:
+    """A best common ancestor of two commits; None when they share none. Raises GitReadError when Git cannot say."""
+    args = ["merge-base", first, second]
+    result = _read(repo, *args)
+    if result.returncode == 0:
+        return result.stdout.decode().strip()
+    if result.returncode == 1:
+        return None
+    raise GitReadError(args, result.returncode, messages(result))
+
+
+def changes(repo: Path, old: str, new: str) -> Dict[str, str]:
+    """Each path that differs between two commits, with Git's status letter; a rename is listed as a
+    deletion and an addition. Raises GitReadError when Git cannot say."""
+    args = ["diff", "--no-renames", "--name-status", "-z", old, new, "--"]
+    result = _read(repo, *args)
+    if result.returncode != 0:
+        raise GitReadError(args, result.returncode, messages(result))
+    fields = result.stdout.decode("utf-8", "replace").split("\0")
+    return {path: status for status, path in zip(fields[::2], fields[1::2])}
+
+
 LOCAL_REFS = "refs/agent-kit-sync/own/"
 
 

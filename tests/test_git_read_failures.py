@@ -1614,3 +1614,135 @@ class ToolOriginReadTests(FieldsCase):
         with mock.patch("agent_kit_sync.gitops.has_remote", lambda repo, name="origin": False if repo == source else real(repo, name)):
             a, name = self.install_tool()
         self.assertEqual(git(a.layout.tool_repo, "remote", "get-url", "origin").strip().replace("\\", "/"), source.as_posix())
+
+
+class HandFinishedMergeTests(OwnEditCase):
+    """A sync killed during its merge, wherever it was, and a person who finishes that merge keeping a
+    file one side deleted: the next sync gives the file its module.toml entry back, so the item stays."""
+
+    SKILL, LAST = ResolvedAsItGoesTests.SKILL, ResolvedAsItGoesTests.LAST
+    removed_skill_then_a_conflict, killed_at, entries_of, finish_by_hand, pushed = (
+        ResolvedAsItGoesTests.removed_skill_then_a_conflict, ResolvedAsItGoesTests.killed_at,
+        ResolvedAsItGoesTests.entries_of, ResolvedAsItGoesTests.finish_by_hand, MergeReadTests.pushed)
+
+    @contextmanager
+    def killed_once_merged(self):
+        """The process ends right after Git stops its merge on conflicts, before any of them is resolved."""
+        with mock.patch.object(Engine, "_resolve_conflicts", side_effect=Killed()), mock.patch.object(Engine, "_abort_own_merge", lambda engine: False):
+            with self.assertRaises(Killed):
+                yield
+
+    def record(self, machine):
+        return machine.layout.state / "merge.json"
+
+    def killed_then_kept(self, kill):
+        a = self.removed_skill_then_a_conflict()
+        with kill:
+            a.sync()
+        self.assertTrue(merge_left(a))
+        self.finish_by_hand(a)
+        self.assertEqual(self.entries_of(a), {"plain"})  # Git's merge took the entry out with the other side.
+        return a
+
+    def assert_kept(self, a):
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(report.removed, [])
+        self.assertIn("notes", self.entries_of(a))
+        self.assertIn('name = "notes"', self.pushed("modules/work/module.toml"))
+        self.assert_edit_installed(a)
+        self.assertEqual(git(a.layout.config, "status", "--porcelain"), "")
+        self.assertFalse(self.record(a).exists())
+        head = git(self.remote, "rev-parse", "main")
+        _engine, report = a.sync()
+        self.assertEqual((report.errors, report.removed), ([], []))
+        self.assertEqual(git(self.remote, "rev-parse", "main"), head)
+
+    def test_a_sync_killed_before_the_kept_files_checkout(self):
+        a = self.killed_then_kept(self.killed_at(["checkout", "--ours", "--", self.SKILL]))
+        self.assert_kept(a)
+        message = next(alert["message"] for alert in Alerts(a.layout).open() if alert["key"] == "kept:" + self.SKILL)
+        self.assertIn("added back", message)
+
+    def test_a_sync_killed_before_it_resolved_anything(self):
+        a = self.killed_then_kept(self.killed_once_merged())
+        self.assertNotIn("kept:" + self.SKILL, [alert["key"] for alert in Alerts(a.layout).open()])
+        self.assert_kept(a)
+        self.assertIn("kept:" + self.SKILL, [alert["key"] for alert in Alerts(a.layout).open()])
+
+    def test_a_file_this_machine_deleted_and_the_person_keeps(self):
+        self.start(APPS, NOTES, PLAIN)
+        a = self.machine("a", policy=ALL_APPLY)
+        a.sync()
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        theirs = (self.seed / self.SKILL).read_text(encoding="utf-8").replace("Take notes.", "Another machine's notes.")
+        self.other({self.SKILL: theirs})
+        config = a.layout.config
+        git(config, "rm", "-q", "-r", "modules/work/skills/notes")
+        a.write(config / "modules" / "work" / "module.toml", APPS + PLAIN)
+        with self.killed_once_merged():
+            a.sync()
+        git(config, "add", "--", self.SKILL)
+        git(config, "commit", "-q", "--no-edit")
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn("notes", self.entries_of(a))
+        self.assertIn('name = "notes"', self.pushed("modules/work/module.toml"))
+        self.assert_edit_installed(a, "Another machine's notes.")
+
+    def test_a_file_the_person_deletes_instead_gets_no_entry(self):
+        a = self.removed_skill_then_a_conflict()
+        with self.killed_once_merged():
+            a.sync()
+        git(a.layout.config, "rm", "-q", "-f", "--", self.SKILL)
+        self.finish_by_hand(a)
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertNotIn("notes", self.entries_of(a))
+        self.assertFalse(a.path(".claude", "skills", "notes", "SKILL.md").exists())
+        self.assertFalse(self.record(a).exists())
+
+    def test_a_merge_the_person_cancels_is_forgotten(self):
+        a = self.removed_skill_then_a_conflict()
+        with self.killed_once_merged():
+            a.sync()
+        git(a.layout.config, "merge", "--abort")
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn("notes", self.entries_of(a))
+        self.assertFalse(self.record(a).exists())
+
+    def test_a_removal_made_after_the_hand_finished_merge_was_checked_stays(self):
+        a = self.killed_then_kept(self.killed_once_merged())
+        a.sync()
+        config = a.layout.config
+        a.write(config / "modules" / "work" / "module.toml", APPS + PLAIN)
+        for _sync in range(2):
+            _engine, report = a.sync()
+            self.assertEqual(report.errors, [])
+        self.assertNotIn("notes", self.entries_of(a))
+
+    def test_a_check_git_cannot_read_removes_nothing_and_is_made_again(self):
+        a = self.killed_then_kept(self.killed_once_merged())
+        copy = a.path(".claude", "skills", "notes", "SKILL.md")
+        before, head = copy.read_bytes(), git(a.layout.config, "rev-parse", "HEAD")
+        with failing_command(lambda args: args[:1] == ["diff"] and "--name-status" in args) as fake:
+            _engine, report = a.sync()
+        self.assertGreater(fake.failed, 0)
+        self.assertIn("simulated failure", " ".join(report.errors))
+        self.assertEqual((copy.read_bytes(), git(a.layout.config, "rev-parse", "HEAD")), (before, head))
+        self.assertTrue(self.record(a).exists())
+        self.assert_kept(a)
+
+    def test_a_manifest_committed_unreadable_is_checked_once_it_is_corrected(self):
+        a = self.removed_skill_then_a_conflict()
+        with self.killed_once_merged():
+            a.sync()
+        manifest = a.layout.config / "modules" / "work" / "module.toml"
+        good = manifest.read_bytes()
+        manifest.write_bytes(b"not toml [\n")
+        self.finish_by_hand(a)
+        a.sync()
+        self.assertTrue(self.record(a).exists())
+        manifest.write_bytes(good)
+        self.assert_kept(a)

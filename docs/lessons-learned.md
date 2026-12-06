@@ -80,3 +80,10 @@ Sync installs managed configuration. Existing project directory names are user c
 2. **Root cause:** Entries were restored in a second pass after every conflict was resolved. Records written ahead of a file stated the outcome as done. The origin read ran with `check=False` after the clone.
 3. **Prevention:** Stage each file together with everything that belongs to its resolution, resolving manifests before anything adds entries to them. A record written before an action states what is saved and what a finished run will do. A file the run writes into a merge and cannot stage is given its earlier content back and the index is refreshed, because `git merge --abort` refuses a changed file, and also an unchanged one with a new timestamp. A test of such a write-back has to let a second pass first, or it passes by timing. Read what a step needs before creating anything that depends on it, and let a failed read raise.
 4. **How to verify:** Run `ResolvedAsItGoesTests` and `ToolOriginReadTests` in `tests/test_git_read_failures.py`. For a new write during conflict resolution, kill the run on each side of it and finish the merge by hand.
+
+## 2026-12-05: Note an operation before starting it when a person may have to finish it
+
+1. **What happened:** A sync killed during its merge, before it reached a file it keeps over a deletion, left a merge a person could finish by keeping that file. The committed manifest lacked its entry, and the next sync removed the installed copies without a held change.
+2. **Root cause:** Entries were added back only while the run resolved conflicts, and nothing told a later run that the merge had been the sync's own.
+3. **Prevention:** Note what is needed to finish the work (here the two commits) before starting the operation, clear the note only when the run commits or cancels it, and check the note before anything loads or installs. Writing the repair earlier in the run only narrows the window.
+4. **How to verify:** Run `HandFinishedMergeTests` in `tests/test_git_read_failures.py`, which kills the run at different points, finishes or cancels the merge by hand, and syncs.

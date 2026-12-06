@@ -125,6 +125,27 @@ class Index:
         })
 
 
+# ---------------------------------------------------------------- the sync's own merge
+
+
+class OwnMerge:
+    """The two commits a sync is merging, noted before Git starts the merge and cleared once the sync
+    has committed or canceled it, so that a merge a person finishes instead can be checked."""
+
+    def __init__(self, layout: Layout):
+        self.path = layout.state / "merge.json"
+
+    def pending(self) -> Optional[dict]:
+        return _load(self.path, None)
+
+    def begin(self, local: str, remote: str) -> None:
+        _save(self.path, {"local": local, "remote": remote})
+
+    def finish(self) -> None:
+        if self.path.exists():
+            self.path.unlink()
+
+
 # ---------------------------------------------------------------- journal
 
 
