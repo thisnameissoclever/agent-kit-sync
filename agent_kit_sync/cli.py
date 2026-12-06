@@ -509,6 +509,19 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def tolerate_console_encoding(*streams) -> None:
+    """Write characters the console's encoding lacks as escapes instead of failing.
+
+    Commands print text from other programs, such as a hook test's output, and a Windows
+    console or pipe that uses a code page such as cp1252 cannot encode every character.
+    Characters it can encode are written unchanged.
+    """
+    for stream in streams or (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(errors="backslashreplace")
+
+
 def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -521,6 +534,8 @@ def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> i
         return cmd_hook(args, layout, launcher)
     if args.command == "run-hook":
         return cmd_run_hook(args, layout)
+    # Hook commands are left out: their standard output is the app's hook protocol.
+    tolerate_console_encoding()
     if args.command == "sync":
         return cmd_sync(args, layout)
     if args.command == "status":
