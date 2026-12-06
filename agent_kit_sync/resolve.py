@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from . import gitops, sections, toml
-from .fsutil import atomic_write, prune_empty_dirs, read_or_none, sha256
+from .fsutil import atomic_write, prune_empty_dirs, read_or_none, real, sha256
 from .model import ConfigError, load_machine
 from .paths import Layout
 from .plan import INSTRUCTION_FILES
@@ -263,8 +263,9 @@ def _deletion(layout, machine, index, entry, choice):
     if choice == "restore":
         for key in [k for k, e in index.copies.items() if e["item_key"] == item_key]:
             index.drop_copy(key)
-        for key in [k for k, e in index.blocks.items() if e["item_key"] == item_key]:
-            del index.blocks[key]
+        for records in (index.blocks, index.legacy_blocks):
+            for key in [k for k, e in records.items() if e["item_key"] == item_key]:
+                del records[key]
         return f"{item_key} will be installed again."
     if choice == "disable-here":
         data = toml.load_file(layout.machine_file)
@@ -340,6 +341,9 @@ def _edit_conflict(layout, machine, index, entry, choice):
                       f"copy of {item_key}, sync, then resolve this with discard.")
     path = Path(record["path"])
     on_record = (index.blocks if record["block"] else index.copies).get(record["key"])
+    if on_record is None and record["block"]:
+        # A change held by an earlier version, whose key for a block had no path.
+        on_record = index.blocks.get(index.block_key(record["app"], record["path"], record["key"].rsplit("|", 1)[-1]))
     if on_record is None:
         raise Refused(f"agent-kit-sync no longer installs the copy at {path}. The edit stays saved; see agent-kit-sync held show {entry['id']}.")
     if any(other["kind"] in ("edit", "outgoing", "deletion", "collision") and other.get("item_key") == item_key for other in Held(layout).all()):
@@ -388,6 +392,8 @@ def _save_later_edits(layout, machine, index, entry, choice) -> None:
         if block["item_key"] != item_key or block["app"] not in machine.apps:
             continue
         path = machine.app_homes[block["app"]] / INSTRUCTION_FILES[block["app"]]
+        if block["path"] != str(real(path)):
+            continue  # Another folder's file; a sync here does not write it.
         raw = read_or_none(path)
         try:
             text = sections.extract(raw.decode("utf-8")).get(block["key"]) if raw is not None else None

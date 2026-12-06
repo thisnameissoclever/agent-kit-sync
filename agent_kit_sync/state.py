@@ -11,10 +11,12 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
-from .fsutil import atomic_write, read_or_none
+from .fsutil import atomic_write, read_or_none, real
 from .paths import Layout
 
-INDEX_VERSION = 1
+# 2: a section block's record is keyed by the instruction file's path and holds it as "path".
+# Nothing reads the number; a record with no "path" is what version 1 wrote.
+INDEX_VERSION = 2
 
 
 def _load(path: Path, default):
@@ -40,7 +42,12 @@ class Index:
         raw = _load(self.path, {})
         self.copies: Dict[str, dict] = dict(raw.get("copies", {}))
         self.settings: Dict[str, dict] = dict(raw.get("settings", {}))
-        self.blocks: Dict[str, dict] = dict(raw.get("blocks", {}))
+        # What the tool last wrote into each instruction file's section blocks, by Index.block_key. Records an
+        # earlier version made have no path: they say what was written into one of an app's files, not which.
+        # They wait in `legacy_blocks` until a file adopts them, see Engine._adopt_legacy_blocks.
+        recorded = dict(raw.get("blocks", {}))
+        self.blocks: Dict[str, dict] = {key: entry for key, entry in recorded.items() if "path" in entry}
+        self.legacy_blocks: Dict[str, dict] = {key: entry for key, entry in recorded.items() if "path" not in entry}
         self.items: Dict[str, dict] = dict(raw.get("items", {}))
         self.registrations: Dict[str, dict] = dict(raw.get("registrations", {}))
         self.hooks: List[dict] = list(raw.get("hooks", []))
@@ -58,6 +65,11 @@ class Index:
         self._dropped_approvals: set = set()
         self._cleared_force: set = set()
         self._dropped_own_files: set = set()
+
+    @staticmethod
+    def block_key(app: str, path, key: str) -> str:
+        """The key of the record of section `key`'s block in one app's instruction file at `path`."""
+        return f"{app}|{real(path)}|{key}"
 
     def drop_approval(self, key: str) -> None:
         self.approvals.pop(key, None)
@@ -112,7 +124,7 @@ class Index:
             "version": INDEX_VERSION,
             "copies": self.copies,
             "settings": self.settings,
-            "blocks": self.blocks,
+            "blocks": {**self.legacy_blocks, **self.blocks},
             "items": self.items,
             "registrations": self.registrations,
             "hooks": self.hooks,
