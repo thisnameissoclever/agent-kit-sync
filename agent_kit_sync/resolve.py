@@ -77,11 +77,12 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
     if choice in WRITES_CHECKOUT.get(kind, ()):
         try:
             state = gitops.unfinished(layout.config)
+            advice = None if state is None else gitops.unfinished_advice(layout.config, state)
         except gitops.GitReadError as error:
             print(f"Git could not read the state of the config repo checkout, so this held change stays as it is: {error}")
             return 1
-        if state is not None:
-            print(gitops.unfinished_advice(layout.config, state) + " This held change stays as it is; resolve it again after that.")
+        if advice is not None:
+            print(advice + " This held change stays as it is; resolve it again after that.")
             return 1
     try:
         message = handler(layout, machine, index, entry, choice)

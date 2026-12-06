@@ -36,17 +36,18 @@ def dispatch(args, layout: Layout, launcher: Path) -> int:
 
 def _refused_while_unfinished(layout: Layout, undone: str = "changed") -> bool:
     """True, having said why, while the config repo checkout holds an unfinished merge, cherry-pick,
-    revert, rebase, or am, or an unmerged file, so a command that needs to write or commit there leaves
+    revert, rebase, or am, an unmerged file, or a detached HEAD, so a command that needs to write or commit there leaves
     the checkout to whoever is finishing it; True too when Git cannot say. `undone` says what the
     command therefore did not do."""
     try:
         state = gitops.unfinished(layout.config)
+        advice = None if state is None else gitops.unfinished_advice(layout.config, state)
     except gitops.GitReadError as error:
         say(f"Git could not read the state of the config repo checkout, so nothing was {undone}: {error}")
         return True
-    if state is None:
+    if advice is None:
         return False
-    say(gitops.unfinished_advice(layout.config, state) + f" Nothing was {undone}; run this command again after that.")
+    say(advice + f" Nothing was {undone}; run this command again after that.")
     return True
 
 

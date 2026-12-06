@@ -461,8 +461,8 @@ class Engine:
             self.report.errors.append(message)
 
     def _checkout_unfinished(self) -> bool:
-        """True while the run must leave the checkout alone: an operation in it is unfinished or a file is
-        unmerged, with the unfinished-merge alert raised, or Git cannot say, which is reported.
+        """True while the run must leave the checkout alone: an operation in it is unfinished, a file is
+        unmerged, or HEAD is detached, with the unfinished-merge alert raised, or Git cannot say, which is reported.
 
         A person may be resolving it, and its files may hold conflict markers, so the run leaves the
         checkout as it is and neither commits, merges, installs, nor pushes from it.
@@ -1471,7 +1471,7 @@ class Engine:
     def commit_local(self, message: str) -> None:
         """Commit changed files in the checkout that pass the checks; leave the rest uncommitted.
 
-        Commits nothing while an operation is unfinished or a file is unmerged. Raises gitops.GitReadError,
+        Commits nothing while an operation is unfinished, a file is unmerged, or HEAD is detached. Raises gitops.GitReadError,
         with nothing set back or committed, when Git cannot read that, the commit, or a version the checks need.
         """
         if not (self.checkout / ".git").exists() or gitops.unfinished(self.checkout) is not None:

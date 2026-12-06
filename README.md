@@ -359,7 +359,7 @@ When a sync is stopped during its merge, for example by a shutdown, and you fini
 
 When Git cannot read the config repo, for example on a machine out of memory, agent-kit-sync shows Git's error, leaves undone whatever depends on that read, and tries again at the next sync. A damaged branch in the config repo checkout, such as a branch file a crash left empty, stays an error until you repair the checkout.
 
-While the config repo checkout has a conflicted file, or a merge, cherry-pick, revert, rebase, or `git am` that is neither finished nor canceled, even one that stopped without a conflict, a sync does not commit, merge, install, or push, so conflict markers never reach another machine. The commands that would write there refuse: `add` to a synced module, `remember`, `forget`, `undo` of a run that made commits, and the `held resolve` choices that change the checkout. `uninstall --yes` stops too, before it removes anything, because its last sync cannot save your edits in the checkout. The alert and `status` name the state. In the checkout folder, resolve each conflicted file, stage it with `git add`, and finish, or cancel:
+While the config repo checkout has a conflicted file, or a merge, cherry-pick, revert, rebase, or `git am` that is neither finished nor canceled, even one that stopped without a conflict, or a detached HEAD (no branch checked out), a sync does not commit, merge, install, or push, so conflict markers never reach another machine and a detached commit is never pushed over the branch. The commands that would write there refuse: `add` to a synced module, `remember`, `forget`, `undo` of a run that made commits, and the `held resolve` choices that change the checkout. `uninstall --yes` stops too, before it removes anything, because its last sync cannot save your edits in the checkout. The alert and `status` name the state. In the checkout folder, resolve each conflicted file, stage it with `git add`, and finish, or cancel:
 
 | State | Finish | Cancel |
 |---|---|---|
@@ -369,6 +369,8 @@ While the config repo checkout has a conflicted file, or a merge, cherry-pick, r
 | Rebase | `git rebase --continue`, or `--skip` | `git rebase --abort` |
 | `git am` | `git am --continue`, or `--skip` | `git am --abort` |
 | Conflicted files only, as after `git stash pop` | `git add` or `git rm` each file | No Git command cancels it |
+
+For a detached HEAD, the alert gives the commands that check a branch out again. When the commit checked out is on no branch, the first of them, `git branch kept-commits`, keeps it.
 
 `--skip` leaves out the commit or patch the operation stopped on, as when Git says nothing is left to commit. Canceling discards work done in the operation, such as conflict resolutions, and can remove commits it already made. If you did not start it, cancel it only if nobody needs that work. For conflicted files with no operation, `git reset --merge` puts them and every staged change back to the last commit; run it only if nobody needs those changes or they are saved elsewhere, as a conflicted `git stash pop` keeps its stash in `git stash list`.
 

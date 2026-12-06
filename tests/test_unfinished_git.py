@@ -1,8 +1,9 @@
 """A Git operation left unfinished in the config repo checkout stays with whoever is resolving it.
 
 While the checkout has a conflicted file, or a merge, cherry-pick, revert, rebase, or `git am` that is
-neither finished nor canceled, whether it stopped on a conflict or not, a sync commits, merges,
-installs, and pushes nothing, and its alert names the state and the commands that end it. Committing
+neither finished nor canceled, whether it stopped on a conflict or not, or while it has a detached
+HEAD, a sync commits, merges, installs, and pushes nothing, and its alert names the state and the
+commands that end it. Committing
 such a state would push files with conflict markers to every machine. Each case here runs the real
 Git operation that leaves the state, and then the real command the alert gives to cancel it.
 """
@@ -266,6 +267,115 @@ class ConflictWithoutOperationTests(UnfinishedCase):
         self.git("rebase", "side", fails=True)
         self.git("rebase", "--quit")
         self.assert_left_alone(a, "has conflicted files", self.PARTS)
+        self.write(FILE, "Resolved.\n")
+        self.git("add", FILE)
+        self.assertEqual(gitops.unfinished(self.config), "detached")  # Quitting leaves HEAD where the rebase was.
+
+
+class DetachedHeadTests(UnfinishedCase):
+    """With no branch checked out, a sync would commit onto no branch and push HEAD to the main branch."""
+
+    def test_commits_made_with_a_detached_head_wait_and_the_advice_keeps_them(self):
+        a = self.checkout()
+        self.git("checkout", "-q", "--detach")
+        self.commit({"modules/work/detached.md": "Made while detached.\n"}, "made while detached")
+        commands = ("git branch kept-commits", "git switch main", "git merge kept-commits")
+        self.assert_left_alone(a, "detached HEAD", commands)
+        self.git("branch", "kept-commits")
+        self.git("switch", "-q", "main")
+        self.git("merge", "-q", "kept-commits")
+        self.assert_syncs_again(a)
+        self.assertEqual(git(self.remote, "show", "main:modules/work/detached.md").strip(), "Made while detached.")
+
+    def test_a_head_detached_at_a_commit_on_a_branch_waits_until_a_switch(self):
+        a = self.checkout()
+        self.git("checkout", "-q", "HEAD~1")
+        self.assert_left_alone(a, "detached HEAD", ("git switch main", "loses no commit"))
+        self.git("switch", "-q", "main")
+        self.assert_syncs_again(a)
+
+    def bisecting(self):
+        a = self.checkout()
+        for number in range(3):
+            self.commit({"modules/work/step.md": f"Step {number}.\n"}, f"step {number}")
+        self.git("bisect", "start", "HEAD", "HEAD~3")
+        self.assertEqual(gitops.unfinished(self.config), "detached")
+        return a
+
+    def test_a_bisect_waits_until_it_is_reset(self):
+        a = self.bisecting()
+        self.assert_left_alone(a, "git bisect", ("git bisect reset", "loses no commit"))
+        self.git("bisect", "reset")
+        self.assert_syncs_again(a)
+
+    def test_a_commit_made_during_a_bisect_is_kept_by_the_advice(self):
+        a = self.bisecting()
+        self.commit({"modules/work/found.md": "Found.\n"}, "made during the bisect")
+        self.assert_left_alone(a, "git bisect", ("git branch kept-commits", "git bisect reset", "git merge kept-commits"))
+        self.git("branch", "kept-commits")
+        self.git("bisect", "reset")
+        self.git("merge", "-q", "--no-edit", "kept-commits")
+        self.assert_syncs_again(a)
+        self.assertEqual(git(self.remote, "show", "main:modules/work/found.md").strip(), "Found.")
+
+    def test_without_a_single_synced_branch_the_advice_names_none(self):
+        a = self.checkout()
+        self.git("branch", "--unset-upstream", "main")
+        self.git("checkout", "-q", "--detach")
+        self.assert_left_alone(a, "detached HEAD", ("git switch BRANCH", "git branch lists"))
+
+    def test_commands_that_write_in_the_checkout_and_uninstall_wait(self):
+        a = self.checkout()
+        self.git("checkout", "-q", "--detach")
+        self.write("modules/shared-memory/entries/old.md", "An old rule.\n")
+        source = self.tmp / "extra.txt"
+        source.write_text("Extra.\n", encoding="utf-8")
+        entry = Held(a.layout).add("merge:" + FILE, "merge-conflict", "A conflict.", ["discard", "use-this"], {"ours": b"Mine.\n"}, path=FILE)
+        record = RunRecord(a.layout)
+        record.data["commits"].append(git(self.config, "rev-parse", "HEAD").strip())
+        record.save()
+        before = self.snapshot()
+        installed = a.read(".claude", "CLAUDE.md")
+        commands = (("remember", "A new rule."), ("forget", "old"), ("add", str(source), "--module", "work"),
+                    ("held", "resolve", entry["id"], "use-this"), ("undo", "--yes"), ("uninstall", "--yes"))
+        for command in commands:
+            with self.subTest(command=command[0]):
+                code, out = self.cli(a, *command)
+                self.assertEqual(code, 1)
+                self.assertIn("detached HEAD", out)
+                self.assertEqual(self.snapshot(), before)
+                self.assertEqual(a.read(".claude", "CLAUDE.md"), installed)
+
+    def test_a_head_detached_just_before_the_push_is_not_pushed(self):
+        a = self.checkout()
+        real = Engine.push
+
+        def detached(engine):
+            self.git("checkout", "-q", "--detach")
+            return real(engine)
+
+        remote = git(self.remote, "rev-parse", "main")
+        with mock.patch.object(Engine, "push", detached):
+            engine, report = a.sync()
+        self.assertIn("detached HEAD", self.message(engine))
+        self.assertFalse(report.pushed)
+        self.assertEqual(git(self.remote, "rev-parse", "main"), remote)
+
+    def test_a_head_git_cannot_read_stops_the_sync_with_gits_error(self):
+        a = self.checkout()
+        self.write(FILE, "Uncommitted.\n")
+
+        def stops(matches):
+            before = self.snapshot()
+            with failing_command(matches) as fake:
+                _engine, report = a.sync()
+            self.assertGreater(fake.failed, 0)
+            self.assertIn("simulated failure", " ".join(report.errors))
+            self.assertEqual(self.snapshot(), before)
+
+        stops(lambda args: args == ["symbolic-ref", "--quiet", "HEAD"])
+        self.git("checkout", "-q", "--detach")
+        stops(lambda args: args[:2] == ["for-each-ref", "--contains"])
 
 
 class UnfinishedCommandTests(UnfinishedCase):
@@ -389,3 +499,17 @@ class ReftableTests(UnfinishedCase):
         self.assertIsNone(gitops.unfinished(repo))
         self.git("cherry-pick", "side", fails=True)
         self.assertEqual(gitops.unfinished(repo), "cherry-pick")
+
+    def test_a_detached_head_in_a_repository_that_keeps_refs_in_tables_is_found(self):
+        repo = self.tmp / "tables"
+        made = gitops.run(None, "init", "-q", "--ref-format=reftable", "-b", "main", str(repo), check=False)
+        if made.returncode != 0:
+            self.skipTest("this Git cannot make a reftable repository")
+        self.config = repo
+        self.commit({"f": "base\n"}, "base")
+        self.assertIsNone(gitops.unfinished(repo))
+        self.git("checkout", "-q", "--detach")
+        self.assertEqual(gitops.unfinished(repo), "detached")
+        self.assertIn("git switch BRANCH", gitops.unfinished_advice(repo, "detached"))
+        self.git("switch", "-q", "main")
+        self.assertIsNone(gitops.unfinished(repo))

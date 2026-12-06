@@ -400,8 +400,9 @@ def unfinished(repo: Path) -> Optional[str]:
     """What is unfinished in the checkout: "merge", "rebase", "am", "cherry-pick", or "revert" while that
     operation has been started and neither finished nor canceled, whether or not it stopped on a conflict;
     "conflicts" while a file is unmerged with no such operation in progress, as after a conflicted
-    `git stash pop`; None otherwise, including for a folder that is not a checkout. Raises GitReadError
-    when that cannot be read.
+    `git stash pop`; "detached" while no branch is checked out, as during `git bisect` or after a
+    checkout of a commit; None otherwise, including for a folder that is not a checkout. Raises
+    GitReadError when that cannot be read.
     """
     folder = _git_folder(repo)
     if folder is None:
@@ -430,7 +431,45 @@ def unfinished(repo: Path) -> Optional[str]:
     result = _read(repo, *args)
     if result.returncode != 0:
         raise GitReadError(args, result.returncode, messages(result))
-    return "conflicts" if result.stdout else None
+    if result.stdout:
+        return "conflicts"
+    # Asked of Git: in a repository that keeps its references in tables, the HEAD file does not say.
+    args = ["symbolic-ref", "--quiet", "HEAD"]
+    result = _read(repo, *args)
+    if result.returncode in (0, 1):
+        return "detached" if result.returncode == 1 else None
+    raise GitReadError(args, result.returncode, messages(result))
+
+
+def _detached_advice(repo: Path) -> str:
+    """What a person is told about a detached HEAD, with commands that keep every commit made there.
+    Raises GitReadError when Git cannot say which branches hold the commit checked out."""
+    def lines(*args: str) -> List[str]:
+        result = _read(repo, *args)
+        if result.returncode != 0:
+            raise GitReadError(list(args), result.returncode, messages(result))
+        return result.stdout.decode("utf-8", "replace").splitlines()
+
+    holding = lines("for-each-ref", "--contains", "HEAD", "--format=%(refname:short)", "refs/heads")
+    synced = [name for name, _, upstream in (line.partition("\0") for line in lines("for-each-ref", "--format=%(refname:short)%00%(upstream:short)", "refs/heads")) if upstream]
+    folder = _git_folder(repo)
+    bisecting = folder is not None and _present(folder / "BISECT_LOG")
+    if bisecting:
+        leave, which = "git bisect reset", ", which returns to the branch the bisect started from"
+    elif len(synced) == 1:
+        leave, which = f"git switch {synced[0]}", ""
+    else:
+        leave, which = "git switch BRANCH", ", where BRANCH is the branch agent-kit-sync should sync (git branch lists them)"
+    text = (f"The config repo checkout, {repo}, has a detached HEAD: no branch is checked out"
+            + (", because a git bisect is in progress. " if bisecting else ", as after git checkout of a commit or tag, or git rebase --quit. "))
+    if holding:
+        text += (f"The commit checked out is on a branch ({', '.join(holding)}), so leaving it loses no commit. In that folder, run {leave}{which}. "
+                 "If you commit there first, run git branch kept-commits before that and git merge kept-commits after it, or the commit is left on no branch.")
+    else:
+        text += (f"The commit checked out is on no branch, so keep it first. In that folder, run git branch kept-commits (with another name if that one is taken), "
+                 f"then {leave}{which}, then git merge kept-commits to bring the commits onto that branch.")
+    return (text + " Git refuses to leave over uncommitted changes it would overwrite; commit the ones to keep before the first command. "
+            "If you did not leave the checkout this way, do this only if nobody is still working there.")
 
 
 def _git_folder(repo: Path) -> Optional[Path]:
@@ -479,7 +518,10 @@ _OPERATIONS = {
 
 
 def unfinished_advice(repo: Path, state: str) -> str:
-    """What a person is told while the config repo checkout is in a state `unfinished` names."""
+    """What a person is told while the config repo checkout is in a state `unfinished` names. Raises
+    GitReadError when the advice depends on something Git cannot say."""
+    if state == "detached":
+        return _detached_advice(repo)
     if state == "conflicts":
         return (f"The config repo checkout, {repo}, has conflicted files, which git status lists as unmerged, with no merge, "
                 "cherry-pick, revert, rebase, or am in progress, as git stash pop, git cherry-pick --no-commit, git merge --squash, "

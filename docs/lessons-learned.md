@@ -87,3 +87,10 @@ Sync installs managed configuration. Existing project directory names are user c
 2. **Root cause:** Entries were added back only while the run resolved conflicts, and nothing told a later run that the merge had been the sync's own.
 3. **Prevention:** Note what is needed to finish the work (here the two commits) before starting the operation, clear the note only when the run commits or cancels it, and check the note before anything loads or installs. Writing the repair earlier in the run only narrows the window.
 4. **How to verify:** Run `HandFinishedMergeTests` in `tests/test_git_read_failures.py`, which kills the run at different points, finishes or cancels the merge by hand, and syncs.
+
+## 2026-12-05: Push only from a checked-out branch
+
+1. **What happened:** With a detached HEAD in the config repo checkout, a sync committed onto no branch and pushed HEAD to the remote's `main`, with no alert.
+2. **Root cause:** The branch name fell back to `main` when HEAD was detached, and the state check looked only for unfinished operations and conflicts.
+3. **Prevention:** Treat a detached HEAD as a state a sync changes nothing in, and ask Git for it, because the HEAD file of a repository that keeps references in tables does not say. Check it after the operations that detach HEAD themselves. Advice that leaves a detached HEAD keeps a commit that is on no branch before it switches.
+4. **How to verify:** Run `DetachedHeadTests` and `ReftableTests` in `tests/test_unfinished_git.py`, which run the advised commands against the real states.
