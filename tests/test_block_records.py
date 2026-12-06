@@ -370,18 +370,49 @@ class MigrationTests(FolderCase):
         self.assertNotIn("brief", self.second().read_text(encoding="utf-8"))
         self.assertNotIn("brief", self.first().read_text(encoding="utf-8"))
 
-    def test_a_discarded_edit_of_an_earlier_version_is_not_saved_again(self):
-        self.sync_in()
-        self.sync_in(self.other)
+    def discarded_in_the_first_folder_edited_in_the_second(self, runs):
+        """An earlier version's held edit of the first folder, discarded by a session that sees only that folder, then a
+        different hand edit in the second folder; `runs` are the next syncs, as folders."""
+        held = self.held_by_policy()
         self.old_format(self.first())
-        self.edit(self.second(), "Keep it brief.", "Keep it my way.")
-        path = self.a.layout.state / "index.json"
-        data = json.loads(path.read_text(encoding="utf-8"))
-        data["items"]["writing/brief"]["force"] = True  # What discarding a held edit sets.
-        path.write_text(json.dumps(data), encoding="utf-8")
-        _engine, report = self.sync_in(self.other)
-        self.nothing_happened(report)
-        self.assertIn("Keep it brief.", self.second().read_text(encoding="utf-8"))
+        code, out = self.resolve(held["id"])
+        self.assertEqual(code, 0, out)
+        self.edit(self.second(), "Keep it brief.", "Keep it in my way.")
+        holds = []
+        for folder in runs:
+            _engine, report = self.sync_in(folder)
+            self.assertEqual((report.edits, report.errors), ([], []))
+            holds.append(len(report.held))
+        for folder in (self.other, None, self.other, None):
+            _engine, report = self.sync_in(folder)
+            self.nothing_happened(report)
+        return holds
+
+    def test_a_hand_edit_in_the_second_folder_is_saved_after_a_discard_in_the_first_folder_ran_first(self):
+        self.assertEqual(self.discarded_in_the_first_folder_edited_in_the_second([self.other, None]), [1, 0])
+        self.assertIn("Keep it brief.", self.first().read_text(encoding="utf-8"))
+
+    def test_a_hand_edit_in_the_second_folder_is_saved_after_a_discard_in_the_first_folder_ran_last(self):
+        self.assertEqual(self.discarded_in_the_first_folder_edited_in_the_second([None, self.other]), [0, 1])
+        self.assertNotIn("my way", self.second().read_text(encoding="utf-8"))
+
+    def test_discarding_the_same_text_twice_remembers_it_once(self):
+        from agent_kit_sync.resolve import _remember_discard
+        from agent_kit_sync.state import Index
+
+        class Saved:
+            def blob(self, _entry, _name):
+                return b"Keep it my way.\n"
+
+        held = self.held_by_policy()
+        self.old_format(self.first())
+        self.assertEqual(self.resolve(held["id"])[0], 0)
+        index = Index(self.a.layout)
+        marker = next(e for e in index.legacy_blocks.values() if e["key"] == "writing/brief" and e["app"] == "codex")
+        self.assertEqual(marker["discarded"], [sha256(b"Keep it my way.\n")])
+        again = {"item_key": "writing/brief", "copies": [{"app": "codex", "key": "codex|writing/brief", "block": True, "name": "saved"}]}
+        _remember_discard(Saved(), index, again)
+        self.assertEqual(marker["discarded"], [sha256(b"Keep it my way.\n")])
 
     def cli(self, folder, *args):
         """Run a command of the tool for machine a, seeing the second Codex folder when `folder` is given."""

@@ -813,7 +813,7 @@ class Engine:
         own = {entry["key"] for entry in self._blocks_of(app, path).values()}
         for entry in self._legacy_blocks_of(app):
             key, text = entry["key"], present.get(entry["key"])
-            if text is None or key in own or self.restoring or self.forced(entry["item_key"]) or self._as_recorded(entry, text):
+            if text is None or key in own or self.restoring or self._as_recorded(entry, text):
                 continue
             wanted = desired[key].encode("utf-8") if key in desired else None
             found = same_line_breaks(text.encode("utf-8"), wanted if wanted is not None else entry.get("content", "").encode("utf-8"))

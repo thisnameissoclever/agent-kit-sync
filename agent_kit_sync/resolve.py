@@ -434,7 +434,8 @@ def _remember_discard(held, index, entry) -> None:
         saved = held.blob(entry, record["name"]) if record.get("block") and "name" in record else None
         for marker in index.legacy_blocks.values() if saved is not None else ():
             if (marker["item_key"], marker["app"], marker["key"]) == (entry.get("item_key"), record["app"], record["key"].rsplit("|", 1)[-1]):
-                marker.setdefault("discarded", []).append(sha256(saved))
+                if sha256(saved) not in marker.setdefault("discarded", []):
+                    marker["discarded"].append(sha256(saved))
 
 
 def _keep_saved(layout, entry) -> Optional[Path]:
