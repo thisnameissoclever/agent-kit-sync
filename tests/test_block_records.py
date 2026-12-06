@@ -212,7 +212,7 @@ class MigrationTests(FolderCase):
         self.nothing_happened(report)
         self.assertIn("Write plainly, always.", self.first().read_text(encoding="utf-8"))
         self.assertEqual([e["content"] for e in self.recorded(engine, self.first())], ["Write plainly, always.\n"])
-        self.assertEqual(engine.index.legacy_blocks, {})
+        self.assertTrue(all(e["consumed"] for e in engine.index.legacy_blocks.values()))
         self.edit(self.first(), "always.", "always, and briefly.")
         _engine, report = self.sync_in()
         self.assertEqual((report.edits, report.held, report.errors), ([PLAIN_KEY], [], []))
@@ -237,9 +237,11 @@ class MigrationTests(FolderCase):
             self.assertIn("Write plainly, always.", path.read_text(encoding="utf-8"))
         return engine, holds
 
-    def test_older_text_in_the_second_folder_is_overwritten_when_the_first_folder_ran_last(self):
-        _engine, holds = self.two_folders_with_one_record(self.first(), [None, self.other])
-        self.assertEqual(holds, 0)
+    def test_older_text_in_the_second_folder_is_saved_when_the_first_folder_ran_first(self):
+        engine, holds = self.two_folders_with_one_record(self.first(), [None, self.other])
+        self.assertEqual(holds, 1)
+        held = engine.held.all()[0]
+        self.assertEqual(engine.held.blob(held, held["copies"][0]["name"]), b"Write plainly.\n")
 
     def test_older_text_in_the_second_folder_is_saved_when_it_runs_before_the_record_is_adopted(self):
         engine, holds = self.two_folders_with_one_record(self.first(), [self.other, None])
@@ -251,9 +253,152 @@ class MigrationTests(FolderCase):
         _engine, holds = self.two_folders_with_one_record(self.second(), [self.other, None])
         self.assertEqual(holds, 0)
 
-    def test_the_first_folder_meets_the_record_of_the_second_folder(self):
+    def test_the_first_folder_meets_the_record_of_the_second_folder_and_the_second_holds_its_text(self):
+        # The second folder holds what the record says, so it is overwritten with nothing to save.
         _engine, holds = self.two_folders_with_one_record(self.second(), [None, self.other])
         self.assertEqual(holds, 0)
+
+    def remove_brief_upstream(self):
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        (self.seed / "modules/writing/sections/brief.md").unlink()
+        self.seed_files({"modules/writing/module.toml": '[[sections]]\nname = "plain"\nfile = "sections/plain.md"\n'}, "remove brief")
+        git(self.a.layout.config, "pull", "-q", "--ff-only", "origin", "main")  # Another run fetched it already.
+
+    def edited_second_folder(self, runs, survivor=None):
+        """Both folders synced, the old index with one record, a hand edit of `brief` in the second folder."""
+        self.sync_in()
+        self.sync_in(self.other)
+        self.old_format(survivor or self.first())
+        self.edit(self.second(), "Keep it brief.", "Keep it my way.")
+        commits = self.commits()
+        holds = []
+        for folder in runs:
+            engine, report = self.sync_in(folder)
+            self.assertEqual((report.edits, report.errors), ([], []), folder)
+            holds += report.held
+        self.assertEqual(self.commits(), commits)
+        return engine, holds
+
+    def saved_text(self, engine, held_id):
+        held = engine.held.find(held_id)
+        return held, engine.held.blob(held, held["copies"][0]["name"])
+
+    def assert_hand_edit_saved(self, runs):
+        engine, holds = self.edited_second_folder(runs)
+        self.assertEqual(len(holds), 1)
+        self.assertEqual(self.saved_text(engine, holds[0])[1], b"Keep it my way.\n")
+        self.assertIn("Keep it brief.", self.second().read_text(encoding="utf-8"))
+        self.assertNotIn("my way", self.second().read_text(encoding="utf-8"))
+
+    def test_a_hand_edit_in_the_second_folder_is_saved_when_the_first_folder_runs_first(self):
+        self.assert_hand_edit_saved([None, self.other])
+
+    def test_a_hand_edit_in_the_second_folder_is_saved_when_it_runs_first(self):
+        self.assert_hand_edit_saved([self.other, None])
+
+    def test_discarding_the_saved_edit_keeps_the_config_text(self):
+        from agent_kit_sync.resolve import resolve
+        engine, holds = self.edited_second_folder([None, self.other])
+        commits = self.commits()
+        with self.a.env():
+            self.assertEqual(resolve(self.a.layout, holds[0], "discard"), 0)
+        _engine, report = self.sync_in(self.other)
+        self.nothing_happened(report)
+        self.assertEqual((self.commits(), self.remote_text("brief")), (commits, "Keep it brief.\n"))
+        self.assertIn("Keep it brief.", self.second().read_text(encoding="utf-8"))
+
+    def test_using_the_saved_edit_carries_it_back(self):
+        from agent_kit_sync.resolve import resolve
+        _engine, holds = self.edited_second_folder([self.other, None])
+        with self.a.env():
+            self.assertEqual(resolve(self.a.layout, holds[0], "use-this"), 0)
+        self.assertIn("my way", self.second().read_text(encoding="utf-8"))
+        _engine, report = self.sync_in(self.other)
+        self.assertEqual((report.edits, report.errors), (["writing/brief"], []))
+        self.assertEqual(self.remote_text("brief"), "Keep it my way.\n")
+
+    def test_the_old_record_stays_as_a_marker_that_is_saved_and_never_counted(self):
+        from agent_kit_sync.state import Index
+        engine, _holds = self.edited_second_folder([None, self.other])
+        markers = Index(self.a.layout).legacy_blocks
+        self.assertEqual(sorted(e["key"] for e in markers.values() if e["app"] == "codex"), ["agent-kit-sync/rules", "writing/brief", PLAIN_KEY])
+        self.assertTrue(all(e["consumed"] and e["hash"] and "path" not in e for e in markers.values()))
+        self.assertFalse([e for e in engine.index.blocks.values() if "consumed" in e])
+
+    def test_restore_drops_the_markers_of_its_item(self):
+        from agent_kit_sync.resolve import _deletion
+        from agent_kit_sync.state import Index
+        self.edited_second_folder([None, self.other])
+        index = Index(self.a.layout)
+        with self.a.env():
+            _deletion(self.a.layout, None, index, {"item_key": "writing/brief"}, "restore")
+        self.assertEqual(sorted({e["item_key"] for e in index.legacy_blocks.values()}), ["agent-kit-sync/rules", "writing/plain"])
+
+    def test_a_section_removed_upstream_is_removed_from_a_folder_that_did_not_hold_the_record(self):
+        self.sync_in()
+        self.sync_in(self.other)
+        self.old_format(self.first())
+        self.edit(self.second(), "Keep it brief.", "Keep it my way.")
+        self.remove_brief_upstream()
+        commits = self.commits()
+        engine, report = self.sync_in(self.other)
+        self.assertEqual((report.edits, report.errors, len(report.held)), ([], [], 1))
+        held, saved = self.saved_text(engine, report.held[0])
+        self.assertEqual((saved, held["choices"]), (b"Keep it my way.\n", ["discard"]))
+        for folder in (None, self.other, None):
+            _engine, report = self.sync_in(folder)
+            self.nothing_happened(report)
+        for path in (self.first(), self.second()):
+            self.assertNotIn("brief", path.read_text(encoding="utf-8"))
+            self.assertIn("Write plainly.", path.read_text(encoding="utf-8"))
+        self.assertEqual(self.commits(), commits)
+
+    def test_a_removed_section_in_a_folder_that_holds_the_recorded_text_is_removed_without_a_hold(self):
+        self.sync_in()
+        self.sync_in(self.other)
+        self.old_format(self.first())
+        self.remove_brief_upstream()
+        for folder in (self.other, None, self.other):
+            _engine, report = self.sync_in(folder)
+            self.nothing_happened(report)
+        self.assertNotIn("brief", self.second().read_text(encoding="utf-8"))
+        self.assertNotIn("brief", self.first().read_text(encoding="utf-8"))
+
+    def test_a_discarded_edit_of_an_earlier_version_is_not_saved_again(self):
+        self.sync_in()
+        self.sync_in(self.other)
+        self.old_format(self.first())
+        self.edit(self.second(), "Keep it brief.", "Keep it my way.")
+        path = self.a.layout.state / "index.json"
+        data = json.loads(path.read_text(encoding="utf-8"))
+        data["items"]["writing/brief"]["force"] = True  # What discarding a held edit sets.
+        path.write_text(json.dumps(data), encoding="utf-8")
+        _engine, report = self.sync_in(self.other)
+        self.nothing_happened(report)
+        self.assertIn("Keep it brief.", self.second().read_text(encoding="utf-8"))
+
+    def crlf(self, path: Path) -> None:
+        path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+
+    def test_a_file_saved_with_windows_line_breaks_adopts_a_record_of_the_same_text(self):
+        self.sync_in()
+        self.old_format()
+        self.crlf(self.first())
+        commits = self.commits()
+        engine, report = self.sync_in()
+        self.nothing_happened(report)
+        self.assertEqual(self.commits(), commits)
+        self.assertEqual([e["content"] for e in self.recorded(engine, self.first())], ["Write plainly.\n"])
+
+    def test_a_file_saved_with_windows_line_breaks_saves_a_differing_block_with_unix_ones(self):
+        self.sync_in()
+        self.old_format()
+        self.edit(self.first(), "Write plainly.", "Write plainly, my way.")
+        self.crlf(self.first())
+        engine, report = self.sync_in()
+        self.assertEqual((report.edits, report.errors, len(report.held)), ([], [], 1))
+        self.assertEqual(self.saved_text(engine, report.held[0])[1], b"Write plainly, my way.\n")
+        self.assertNotIn("my way", self.first().read_text(encoding="utf-8"))
 
     def test_a_block_that_is_the_current_text_but_not_the_record_is_no_edit(self):
         self.sync_in()
@@ -307,11 +452,12 @@ class MigrationTests(FolderCase):
         text = self.first().read_text(encoding="utf-8")
         self.a.write(self.first(), text + "<!-- agent-kit-sync begin writing/lost -->\n")
         engine, _report = self.sync_in()
-        self.assertEqual(sorted(e["key"] for e in engine.index.legacy_blocks.values()), ["agent-kit-sync/rules", "writing/brief", PLAIN_KEY])
+        waiting = [e["key"] for e in engine.index.legacy_blocks.values() if e["app"] == "codex" and not e.get("consumed")]
+        self.assertEqual(sorted(waiting), ["agent-kit-sync/rules", "writing/brief", PLAIN_KEY])
         self.a.write(self.first(), text)
         engine, report = self.sync_in()
         self.nothing_happened(report)
-        self.assertEqual(engine.index.legacy_blocks, {})
+        self.assertTrue(all(e["consumed"] for e in engine.index.legacy_blocks.values()))
 
 
 class OwnEditRecordTests(FieldsCase):

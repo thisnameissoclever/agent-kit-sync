@@ -778,49 +778,61 @@ class Engine:
         return {"app": block.app, "path": str(real(path)), "key": block.key, "item_key": f"{block.module}/{block.item}", "source_rel": block.source_rel,
                 "hash": sha256(block.content.encode("utf-8")), "content": block.content, "local": block.local}
 
+    @staticmethod
+    def _as_recorded(entry: dict, text: str) -> bool:
+        """Whether a block holds the text a record says was written, apart from its line breaks."""
+        found, written = text.encode("utf-8"), entry.get("content", "").encode("utf-8")
+        return entry["hash"] in (sha256(found), sha256(same_line_breaks(found, written)))
+
     def _adopt_legacy_blocks(self, app: str, path: Path, present: Dict[str, str]) -> None:
         """Record, for this file, each block an earlier version recorded that the file still holds as written.
 
         That version kept one record per app, whichever of its files it wrote last. A file whose block is
-        not that text may never have held it, so it has no record yet; see _settle_legacy_blocks.
+        not that text may never have held it, so it has no record yet; see _settle_legacy_blocks. A record
+        adopted once stays in `legacy_blocks`, marked consumed, so no other file adopts it too.
         """
-        for old_key, entry in list(self.index.legacy_blocks.items()):
+        for entry in self.index.legacy_blocks.values():
             text = present.get(entry["key"])
-            if entry["app"] != app or text is None:
-                continue
-            found, written = text.encode("utf-8"), entry.get("content", "").encode("utf-8")
-            if entry["hash"] in (sha256(found), sha256(same_line_breaks(found, written))):
-                del self.index.legacy_blocks[old_key]
-                self.index.blocks[self.index.block_key(app, path, entry["key"])] = dict(entry, path=str(real(path)))
+            if entry["app"] == app and text is not None and not entry.get("consumed") and self._as_recorded(entry, text):
+                record = {name: value for name, value in entry.items() if name != "consumed"}
+                self.index.blocks[self.index.block_key(app, path, entry["key"])] = dict(record, path=str(real(path)))
+                entry["consumed"] = True
+
+    def _legacy_blocks_of(self, app: str) -> List[dict]:
+        return [entry for entry in self.index.legacy_blocks.values() if entry["app"] == app]
 
     def _settle_legacy_blocks(self, app: str, path: Path, present: Dict[str, str], desired: Dict[str, str]) -> None:
         """Finish with the records an earlier version made for this app, once the config repo's text is written.
 
-        A block with no record of this file is written over, as it is anywhere. Text that is neither the
-        record's nor the config repo's may be a hand edit made before the update, or text another folder
-        left; it is not carried back, and it is saved in a held change so the choice is the person's.
+        A block with no record of this file is written over, as it is anywhere, and a block of a section
+        the config repo no longer has is removed. Text that is neither the earlier record's nor what is
+        written may be a hand edit made before the update, or text another folder left; it is not carried
+        back, and it is saved in a held change so the choice is the person's. The record stays, marked
+        consumed, for every other folder of the app that has no record of its own.
         """
-        for old_key, entry in list(self.index.legacy_blocks.items()):
+        own = {entry["key"] for entry in self._blocks_of(app, path).values()}
+        for entry in self._legacy_blocks_of(app):
             key, text = entry["key"], present.get(entry["key"])
-            if entry["app"] != app:
-                continue
-            if text is not None and key in desired:
-                wanted = desired[key].encode("utf-8")
-                found = same_line_breaks(text.encode("utf-8"), wanted)   # A file saved with Windows line breaks holds it with them.
+            if text is not None and key not in own and not self.restoring and not self.forced(entry["item_key"]) and not self._as_recorded(entry, text):
+                wanted = desired[key].encode("utf-8") if key in desired else None
+                found = same_line_breaks(text.encode("utf-8"), wanted if wanted is not None else entry.get("content", "").encode("utf-8"))
                 if found != wanted:
-                    self._hold_unrecorded_text(app, path, entry["item_key"], key, found)
-            if key in desired or text is None:
-                del self.index.legacy_blocks[old_key]
+                    self._hold_unrecorded_text(app, path, entry["item_key"], key, found, removed=wanted is None)
+            entry["consumed"] = True
 
-    def _hold_unrecorded_text(self, app: str, path: Path, item_key: str, key: str, found: bytes) -> None:
+    def _hold_unrecorded_text(self, app: str, path: Path, item_key: str, key: str, found: bytes, removed: bool = False) -> None:
         block_key = self.index.block_key(app, path, key)
         record = {"key": block_key, "app": app, "path": str(path), "block": True}
         record.update(saved_edit(record, found, sha256(found)))
-        summary = (f"The block of {item_key} in {path} held text that is neither what agent-kit-sync last wrote nor what the config repo has now. "
-                   "It may be an edit made before this version of agent-kit-sync, or text left by another folder of the same app, so it was not carried back. "
-                   "The config repo's text was written over it and the old text is saved here. discard keeps the config repo's text; "
-                   "use-this puts the saved text back into that block, for the next sync to carry back.")
-        entry = self.held.add(f"edit-conflict:{block_key}:{record['name']}", "edit-conflict", summary, ["discard", "use-this"],
+        why = ("It may be an edit made before this version of agent-kit-sync, or text left by another folder of the same app, so it was not carried back. ")
+        if removed:
+            summary = (f"The block of {item_key} in {path}, which the config repo no longer has, held text that is neither what agent-kit-sync last wrote nor empty. "
+                       + why + "The block was removed and the old text is saved here. discard drops the saved text.")
+        else:
+            summary = (f"The block of {item_key} in {path} held text that is neither what agent-kit-sync last wrote nor what the config repo has now. "
+                       + why + "The config repo's text was written over it and the old text is saved here. discard keeps the config repo's text; "
+                       "use-this puts the saved text back into that block, for the next sync to carry back.")
+        entry = self.held.add(f"edit-conflict:{block_key}:{record['name']}", "edit-conflict", summary, ["discard"] if removed else ["discard", "use-this"],
                               {record["name"]: found}, item_key=item_key, copies=[record])
         self.report.held.append(entry["id"])
         self.alerts.raise_(f"edit-conflict:{item_key}", f"agent-kit-sync saved text of {item_key} that it could not tell from an edit. {summary}", "agent-kit-sync held")
@@ -3271,7 +3283,7 @@ class Engine:
         for block in plan.sections:
             if not self.frozen(f"{block.module}/{block.item}"):
                 by_app.setdefault(block.app, []).append(block)
-        frozen_keys = {entry["key"] for entry in self.index.blocks.values() if self.frozen(entry["item_key"])}
+        frozen_keys = {entry["key"] for entry in list(self.index.blocks.values()) + list(self.index.legacy_blocks.values()) if self.frozen(entry["item_key"])}
         apps = set(by_app) | {entry["app"] for entry in list(self.index.blocks.values()) + list(self.index.legacy_blocks.values())}
         for app in sorted(apps):
             if app not in self.machine.apps:
@@ -3285,7 +3297,7 @@ class Engine:
                 continue
             self._adopt_legacy_blocks(app, path, present)
             desired = {block.key: block.content for block in by_app.get(app, [])}
-            for entry in self._blocks_of(app, path).values():
+            for entry in list(self._blocks_of(app, path).values()) + self._legacy_blocks_of(app):
                 if entry["key"].split("/", 1)[0] in getattr(self, "failed_modules", set()) and entry["key"] in present:
                     desired.setdefault(entry["key"], present[entry["key"]])
             for key in frozen_keys:
@@ -3326,6 +3338,8 @@ class Engine:
             if early:
                 self.index.save()  # These do not depend on the write below, so a failed write or a crash must not lose them.
             managed = [entry["key"] for entry in self._blocks_of(app, path).values()] + list(desired)
+            if not self.restoring:  # A section the config repo dropped leaves a file that has no record of its block too.
+                managed += [entry["key"] for entry in self._legacy_blocks_of(app) if entry["key"] in present and entry["key"] not in desired]
             unwrap = []
             if self.restoring:
                 for entry in self._blocks_of(app, path).values():
