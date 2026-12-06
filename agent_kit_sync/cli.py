@@ -518,8 +518,12 @@ def tolerate_console_encoding(*streams) -> None:
     """
     for stream in streams or (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
-        if reconfigure is not None:
+        if reconfigure is None:
+            continue
+        try:
             reconfigure(errors="backslashreplace")
+        except (ValueError, OSError):
+            pass  # A closed or detached stream: the command runs as before.
 
 
 def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> int:

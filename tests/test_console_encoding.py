@@ -32,6 +32,19 @@ class ConsoleEncodingTests(unittest.TestCase):
         stream.write("\u2714")
         self.assertEqual(stream.getvalue(), "\u2714")
 
+    def test_with_no_arguments_it_applies_to_standard_output(self):
+        raw, stream = cp1252_stream()
+        with mock.patch.object(cli.sys, "stdout", stream), mock.patch.object(cli.sys, "stderr", io.StringIO()):
+            cli.tolerate_console_encoding()
+        stream.write("✔")
+        stream.flush()
+        self.assertEqual(raw.getvalue(), b"\u2714")
+
+    def test_a_closed_stream_does_not_stop_the_command(self):
+        _, stream = cp1252_stream()
+        stream.close()
+        cli.tolerate_console_encoding(stream)
+
     def test_commands_other_than_hooks_tolerate_the_console(self):
         with mock.patch.object(cli, "tolerate_console_encoding") as tolerate, \
                 mock.patch.object(cli, "cmd_test", return_value=0) as cmd_test:
