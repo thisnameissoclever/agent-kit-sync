@@ -186,11 +186,18 @@ class HeldChangeTests(FolderCase):
 class MigrationTests(FolderCase):
     """An index an earlier version wrote has one record per app, with no path."""
 
-    def old_format(self):
+    def old_format(self, survivor=None):
+        """Rewrite the index as an earlier version left it: one record per app and section. When two files
+        have a record, the one of the file at `survivor` is the one that was written last."""
         path = self.a.layout.state / "index.json"
         data = json.loads(path.read_text(encoding="utf-8"))
         data["version"] = 1
-        data["blocks"] = {f"{entry['app']}|{entry['key']}": {k: v for k, v in entry.items() if k != "path"} for entry in data["blocks"].values()}
+        legacy = {}
+        for entry in data["blocks"].values():
+            key = f"{entry['app']}|{entry['key']}"
+            if key not in legacy or (survivor is not None and entry["path"] == str(real(survivor))):
+                legacy[key] = {k: v for k, v in entry.items() if k != "path"}
+        data["blocks"] = legacy
         path.write_text(json.dumps(data), encoding="utf-8")
 
     def recorded(self, engine, path):
@@ -210,6 +217,43 @@ class MigrationTests(FolderCase):
         _engine, report = self.sync_in()
         self.assertEqual((report.edits, report.held, report.errors), ([PLAIN_KEY], [], []))
         self.assertEqual(self.commits(), commits + 1)
+
+    def two_folders_with_one_record(self, survivor, runs):
+        """The state of the incident: an index with one record per app, a first folder with the current text, and
+        a second folder with the older text. `survivor` is the file whose record the old index kept."""
+        self.both_folders()
+        self.old_format(survivor)
+        commits = self.commits()
+        holds = 0
+        for folder in runs:
+            engine, report = self.sync_in(folder)
+            self.assertEqual((report.edits, report.deletions, report.errors), ([], [], []), folder)
+            holds += len(report.held)
+        for folder in (self.other, None, self.other, None):
+            _engine, report = self.sync_in(folder)
+            self.nothing_happened(report)
+        self.assertEqual(self.commits(), commits)
+        for path in (self.first(), self.second()):
+            self.assertIn("Write plainly, always.", path.read_text(encoding="utf-8"))
+        return engine, holds
+
+    def test_older_text_in_the_second_folder_is_overwritten_when_the_first_folder_ran_last(self):
+        _engine, holds = self.two_folders_with_one_record(self.first(), [None, self.other])
+        self.assertEqual(holds, 0)
+
+    def test_older_text_in_the_second_folder_is_saved_when_it_runs_before_the_record_is_adopted(self):
+        engine, holds = self.two_folders_with_one_record(self.first(), [self.other, None])
+        self.assertEqual(holds, 1)
+        held = engine.held.all()[0]
+        self.assertEqual(engine.held.blob(held, held["copies"][0]["name"]), b"Write plainly.\n")
+
+    def test_the_record_of_the_second_folder_is_adopted_by_it_and_the_first_folder_needs_none(self):
+        _engine, holds = self.two_folders_with_one_record(self.second(), [self.other, None])
+        self.assertEqual(holds, 0)
+
+    def test_the_first_folder_meets_the_record_of_the_second_folder(self):
+        _engine, holds = self.two_folders_with_one_record(self.second(), [None, self.other])
+        self.assertEqual(holds, 0)
 
     def test_a_block_that_is_the_current_text_but_not_the_record_is_no_edit(self):
         self.sync_in()
