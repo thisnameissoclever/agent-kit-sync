@@ -621,9 +621,10 @@ class Engine:
                 except (sections.MarkerError, UnicodeDecodeError):
                     present = {}
                 for block_key, block_hash in entry["blocks"].items():
-                    key = block_key.split("|", 1)[1]
-                    if key not in present or block_key not in self.index.blocks:
+                    record = self.index.blocks.get(block_key)   # A key from an earlier version is on no record.
+                    if record is None or record["key"] not in present:
                         continue
+                    key = record["key"]
                     # A file saved with Windows line breaks gets its blocks written the same way; see _write_sections.
                     content = same_line_breaks(present[key].encode("utf-8"), b"").decode("utf-8")
                     if sha256(content.encode("utf-8")) == block_hash:
@@ -637,7 +638,8 @@ class Engine:
                 except (sections.MarkerError, UnicodeDecodeError):
                     present = None
                 for block_key in entry.get("removed", []) if present is not None else []:
-                    if block_key.split("|", 1)[1] not in present:
+                    record = self.index.blocks.get(block_key)
+                    if record is not None and record["key"] not in present:
                         self.index.blocks.pop(block_key, None)
                 continue
             if current is not None and sha256(current) == entry["hash"] and entry.get("copy_key"):
@@ -713,15 +715,15 @@ class Engine:
                 blocks = sections.extract(text.decode("utf-8")) if text is not None else {}
             except sections.MarkerError as error:
                 self.alerts.raise_(f"markers:{app}", f"The agent-kit-sync markers in {path} do not pair up: {error}. Fix the markers by hand.", "agent-kit-sync status")
-                named = {entry["item_key"] for entry in self.index.blocks.values() if entry["app"] == app}
+                named = {entry["item_key"] for entry in self._blocks_of(app, path).values()}
                 for item_key in named | sections.marker_keys(text.decode("utf-8", errors="replace")):
                     unsure.setdefault(item_key, set()).add(app)
                 continue
             self.alerts.close(f"markers:{app}")
             for key in blocks:  # A block's marker key is its section's item key.
                 present.setdefault(key, set()).add(app)
-            for block_key, entry in sorted(self.index.blocks.items()):
-                if entry["app"] != app or self.frozen(entry["item_key"]) or self.forced(entry["item_key"]):
+            for block_key, entry in sorted(self._blocks_of(app, path).items()):
+                if self.frozen(entry["item_key"]) or self.forced(entry["item_key"]):
                     continue
                 module, item = entry["item_key"].split("/", 1)
                 if entry["key"] not in blocks:
@@ -758,6 +760,87 @@ class Engine:
 
     def _instruction_paths(self) -> Dict[str, Path]:
         return {app: self.machine.app_homes[app] / name for app, name in INSTRUCTION_FILES.items() if app in self.machine.apps}
+
+    def _blocks_of(self, app: str, path: Path) -> Dict[str, dict]:
+        """The records of the section blocks the tool wrote into one instruction file.
+
+        A file is compared only with what was written into that file. One machine can see two folders
+        for an app, such as another CODEX_HOME, and a record of the other folder's file says nothing here.
+        """
+        where = str(real(path))
+        return {key: entry for key, entry in self.index.blocks.items() if entry["app"] == app and entry["path"] == where}
+
+    def _current_blocks(self) -> Dict[str, dict]:
+        """The records of the blocks in the instruction files this run reads."""
+        return {key: entry for app, path in self._instruction_paths().items() for key, entry in self._blocks_of(app, path).items()}
+
+    def _block_record(self, block: SectionBlock, path: Path) -> dict:
+        return {"app": block.app, "path": str(real(path)), "key": block.key, "item_key": f"{block.module}/{block.item}", "source_rel": block.source_rel,
+                "hash": sha256(block.content.encode("utf-8")), "content": block.content, "local": block.local}
+
+    @staticmethod
+    def _as_recorded(entry: dict, text: str) -> bool:
+        """Whether a block holds the text a record says was written, apart from its line breaks."""
+        found, written = text.encode("utf-8"), entry.get("content", "").encode("utf-8")
+        return entry["hash"] in (sha256(found), sha256(same_line_breaks(found, written)))
+
+    def _adopt_legacy_blocks(self, app: str, path: Path, present: Dict[str, str]) -> None:
+        """Record, for this file, each block an earlier version recorded that the file still holds as written.
+
+        That version kept one record per app, whichever of its files it wrote last. A file whose block is
+        not that text may never have held it, so it has no record yet; see _settle_legacy_blocks. A record
+        adopted once stays in `legacy_blocks`, marked consumed, so no other file adopts it too.
+        """
+        for entry in self.index.legacy_blocks.values():
+            text = present.get(entry["key"])
+            if entry["app"] == app and text is not None and not entry.get("consumed") and self._as_recorded(entry, text):
+                record = {name: value for name, value in entry.items() if name != "consumed"}
+                self.index.blocks[self.index.block_key(app, path, entry["key"])] = dict(record, path=str(real(path)))
+                entry["consumed"] = True
+
+    def _legacy_blocks_of(self, app: str) -> List[dict]:
+        return [entry for entry in self.index.legacy_blocks.values() if entry["app"] == app]
+
+    def _hold_unrecorded_blocks(self, app: str, path: Path, present: Dict[str, str], desired: Dict[str, str]) -> None:
+        """Save, before anything is written, the text an earlier version's record cannot vouch for.
+
+        A block with no record of this file is written over, as it is anywhere, and a block of a section
+        the config repo no longer has is removed. Text that is neither the earlier record's nor what is
+        written may be a hand edit made before the update, or text another folder left; it is not carried
+        back, and it is saved in a held change so the choice is the person's. Text the person already
+        discarded is not saved again.
+        """
+        own = {entry["key"] for entry in self._blocks_of(app, path).values()}
+        for entry in self._legacy_blocks_of(app):
+            key, text = entry["key"], present.get(entry["key"])
+            if text is None or key in own or self.restoring or self._as_recorded(entry, text):
+                continue
+            wanted = desired[key].encode("utf-8") if key in desired else None
+            found = same_line_breaks(text.encode("utf-8"), wanted if wanted is not None else entry.get("content", "").encode("utf-8"))
+            if found != wanted and sha256(found) not in entry.get("discarded", []):
+                self._hold_unrecorded_text(app, path, entry["item_key"], key, found, removed=wanted is None)
+
+    def _consume_legacy_blocks(self, app: str) -> None:
+        """Mark this app's earlier records used. They stay, so every other folder of the app is judged the same way."""
+        for entry in self._legacy_blocks_of(app):
+            entry["consumed"] = True
+
+    def _hold_unrecorded_text(self, app: str, path: Path, item_key: str, key: str, found: bytes, removed: bool = False) -> None:
+        block_key = self.index.block_key(app, path, key)
+        record = {"key": block_key, "app": app, "path": str(path), "block": True}
+        record.update(saved_edit(record, found, sha256(found)))
+        why = "It may be an edit made before this version of agent-kit-sync, or text left by another folder of the same app, so it was not carried back. "
+        if removed:
+            summary = (f"The block of {item_key} in {path}, which the config repo no longer has, held text that differs from what agent-kit-sync last wrote. "
+                       + why + "The block was removed and the old text is saved here. discard drops the saved text.")
+        else:
+            summary = (f"The block of {item_key} in {path} held text that is neither what agent-kit-sync last wrote nor what the config repo has now. "
+                       + why + "The config repo's text was written over it and the old text is saved here. discard keeps the config repo's text; "
+                       "use-this puts the saved text back into that block, for the next sync to carry back.")
+        entry = self.held.add(f"edit-conflict:{block_key}:{record['name']}", "edit-conflict", summary, ["discard"] if removed else ["discard", "use-this"],
+                              {record["name"]: found}, item_key=item_key, copies=[record], unrecorded=True, removed=removed)
+        self.report.held.append(entry["id"])
+        self.alerts.raise_(f"edit-conflict:{item_key}", f"agent-kit-sync saved text of {item_key} that it could not tell from an edit. {summary}", "agent-kit-sync held")
 
     def _rule_folders(self) -> Dict[str, Path]:
         """The folders of Cursor's and Antigravity's rule files, for the apps this machine has."""
@@ -3075,11 +3158,12 @@ class Engine:
                 items.add(item_key)
         present_by_app: Dict[str, Dict[str, str]] = {}
         for block in plan.sections:
-            item_key, block_key = f"{block.module}/{block.item}", f"{block.app}|{block.key}"
+            path = self.machine.app_homes[block.app] / INSTRUCTION_FILES[block.app]
+            item_key, block_key = f"{block.module}/{block.item}", self.index.block_key(block.app, path, block.key)
             if block.module != name or item_key not in self.report.edits or block_key not in self.index.blocks:
                 continue
             if block.app not in present_by_app:
-                raw = read_or_none(self.machine.app_homes[block.app] / INSTRUCTION_FILES[block.app])
+                raw = read_or_none(path)
                 try:
                     present_by_app[block.app] = sections.extract(raw.decode("utf-8")) if raw is not None else {}
                 except sections.MarkerError:
@@ -3088,12 +3172,11 @@ class Engine:
             present = present_by_app[block.app].get(block.key)
             if (present is not None and same_line_breaks(present.encode("utf-8"), content) == content
                     and self.carried_text.get(block_key) == sha256(content)):
-                self.index.blocks[block_key] = {"app": block.app, "key": block.key, "item_key": item_key, "source_rel": block.source_rel,
-                                                "hash": sha256(content), "content": block.content, "local": block.local}
+                self.index.blocks[block_key] = self._block_record(block, path)
                 self._settled(block_key)
                 settled.add(block_key)
                 items.add(item_key)
-        on_record = [(key, entry["item_key"]) for key, entry in list(self.index.copies.items()) + list(self.index.blocks.items())]
+        on_record = [(key, entry["item_key"]) for key, entry in list(self.index.copies.items()) + list(self._current_blocks().items())]
         return {item_key for item_key in items if all(key in settled for key, owner in on_record if owner == item_key)}
 
     def _copy_entry(self, copy: Copy) -> dict:
@@ -3205,8 +3288,8 @@ class Engine:
         for block in plan.sections:
             if not self.frozen(f"{block.module}/{block.item}"):
                 by_app.setdefault(block.app, []).append(block)
-        frozen_keys = {entry["key"] for entry in self.index.blocks.values() if self.frozen(entry["item_key"])}
-        apps = set(by_app) | {entry["app"] for entry in self.index.blocks.values()}
+        frozen_keys = {entry["key"] for entry in list(self.index.blocks.values()) + list(self.index.legacy_blocks.values()) if self.frozen(entry["item_key"])}
+        apps = set(by_app) | {entry["app"] for entry in list(self.index.blocks.values()) + list(self.index.legacy_blocks.values())}
         for app in sorted(apps):
             if app not in self.machine.apps:
                 continue
@@ -3217,9 +3300,10 @@ class Engine:
                 present = sections.extract(text)
             except sections.MarkerError:
                 continue
+            self._adopt_legacy_blocks(app, path, present)
             desired = {block.key: block.content for block in by_app.get(app, [])}
-            for entry in self.index.blocks.values():
-                if entry["app"] == app and entry["key"].split("/", 1)[0] in getattr(self, "failed_modules", set()) and entry["key"] in present:
+            for entry in list(self._blocks_of(app, path).values()) + self._legacy_blocks_of(app):
+                if entry["key"].split("/", 1)[0] in getattr(self, "failed_modules", set()) and entry["key"] in present:
                     desired.setdefault(entry["key"], present[entry["key"]])
             for key in frozen_keys:
                 if key in present:
@@ -3227,16 +3311,16 @@ class Engine:
             skip = set()
             vanished = set()
             if raw is not None:
-                for block_key, entry in self.index.blocks.items():
-                    if (entry["app"] == app and entry["key"] in desired and entry["key"] not in present and not self.frozen(entry["item_key"])
+                for block_key, entry in self._blocks_of(app, path).items():
+                    if (entry["key"] in desired and entry["key"] not in present and not self.frozen(entry["item_key"])
                             and self._deleted_since_found(block_key, entry, None, entry["item_key"], desired[entry["key"]].encode("utf-8"), entry.get("content", "").encode("utf-8"))):
                         vanished.add(entry["key"])  # Deleted during this run; keep its record so the next run carries the deletion.
                         desired.pop(entry["key"], None)
             skip |= vanished
             # Blocks edited again after this run carried an earlier edit back; see _write_copies.
-            rebase = {block.key for block in by_app.get(app, []) if self.carried_text.get(f"{app}|{block.key}") == sha256(block.content.encode("utf-8"))}
-            for block_key, entry in self.index.blocks.items():
-                if entry["app"] != app or entry["key"] not in present:
+            rebase = {block.key for block in by_app.get(app, []) if self.carried_text.get(self.index.block_key(app, path, block.key)) == sha256(block.content.encode("utf-8"))}
+            for block_key, entry in self._blocks_of(app, path).items():
+                if entry["key"] not in present:
                     continue
                 found = sha256(present[entry["key"]].encode("utf-8"))
                 expected = self.carried.get(block_key, entry["hash"]) if block_key in self.carried else entry["hash"]
@@ -3254,16 +3338,21 @@ class Engine:
                     skip.add(entry["key"])
             early = [block for block in by_app.get(app, []) if block.key in rebase and block.key in skip]
             for block in early:
-                self.index.blocks[f"{app}|{block.key}"] = {"app": app, "key": block.key, "item_key": f"{block.module}/{block.item}", "source_rel": block.source_rel, "hash": sha256(block.content.encode("utf-8")), "content": block.content, "local": block.local}
-                self._settled(f"{app}|{block.key}")
+                self.index.blocks[self.index.block_key(app, path, block.key)] = self._block_record(block, path)
+                self._settled(self.index.block_key(app, path, block.key))
             if early:
                 self.index.save()  # These do not depend on the write below, so a failed write or a crash must not lose them.
-            managed = [entry["key"] for entry in self.index.blocks.values() if entry["app"] == app] + list(desired)
+            managed = [entry["key"] for entry in self._blocks_of(app, path).values()] + list(desired)
+            # A section the config repo dropped leaves a file that has no record of its block too. Uninstall removes only
+            # what an earlier record says the tool wrote, and leaves an edited block as it is.
+            managed += [entry["key"] for entry in self._legacy_blocks_of(app) if entry["key"] in present and entry["key"] not in desired
+                        and (not self.restoring or self._as_recorded(entry, present[entry["key"]]))]
+            self._hold_unrecorded_blocks(app, path, present, desired)
             unwrap = []
             if self.restoring:
-                for entry in self.index.blocks.values():
+                for entry in self._blocks_of(app, path).values():
                     adopted = self.index.items.get(entry["item_key"], {}).get("adopted", [])
-                    if entry["app"] == app and str(real(path)) in adopted:
+                    if str(real(path)) in adopted:
                         unwrap.append(entry["key"])
             new_text = sections.apply(text, desired, managed, unwrap)
             if raw is not None and b"\r\n" in raw and b"\n" not in raw.replace(b"\r\n", b""):
@@ -3273,8 +3362,8 @@ class Engine:
             if new_text != text:
                 # Record what is about to be written, so a crash between the write and the index save
                 # is finished by the next run instead of being read as an edit.
-                pending = {f"{app}|{block.key}": sha256(block.content.encode("utf-8")) for block in by_app.get(app, [])}
-                removed = [key for key, entry in self.index.blocks.items() if entry["app"] == app and entry["key"] not in desired and entry["key"] not in vanished]
+                pending = {self.index.block_key(app, path, block.key): sha256(block.content.encode("utf-8")) for block in by_app.get(app, [])}
+                removed = [key for key, entry in self._blocks_of(app, path).items() if entry["key"] not in desired and entry["key"] not in vanished]
                 self.journal.begin([{"path": str(real(path)), "hash": sha256(new_text.encode("utf-8")), "blocks": pending, "removed": removed, "app": app}])
                 try:
                     atomic_write(path, new_text.encode("utf-8"), expect=sha256(raw) if raw is not None else None)
@@ -3282,14 +3371,15 @@ class Engine:
                     self.journal.finish()
                     continue
                 self.record.file(real(path), raw, kind="instructions")
-            for key in list(self.index.blocks):
-                if self.index.blocks[key]["app"] == app and self.index.blocks[key]["key"] not in desired and self.index.blocks[key]["key"] not in vanished:
+            self._consume_legacy_blocks(app)
+            for key, entry in self._blocks_of(app, path).items():
+                if entry["key"] not in desired and entry["key"] not in vanished:
                     del self.index.blocks[key]
             for block in by_app.get(app, []):
                 if block.key in skip and block.key not in rebase:
                     continue
-                self.index.blocks[f"{app}|{block.key}"] = {"app": app, "key": block.key, "item_key": f"{block.module}/{block.item}", "source_rel": block.source_rel, "hash": sha256(block.content.encode("utf-8")), "content": block.content, "local": block.local}
-                self._settled(f"{app}|{block.key}")
+                self.index.blocks[self.index.block_key(app, path, block.key)] = self._block_record(block, path)
+                self._settled(self.index.block_key(app, path, block.key))
             self.index.save()
             self.journal.finish()
 

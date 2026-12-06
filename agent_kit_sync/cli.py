@@ -230,7 +230,7 @@ def cmd_status(args, layout: Layout) -> int:
         from .plan import Planner
         from .tree import Tree
         config_error, skipped = None, Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root)).build().skipped
-    say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine.index.blocks)}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
+    say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine._current_blocks())}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
     for name, reason in sorted(skipped.items()):
         say(f"Skipped module {name}: {reason}")
     from .engine import fields_digest, module_fields
