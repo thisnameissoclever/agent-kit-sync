@@ -429,13 +429,16 @@ def _save_later_edits(layout, machine, index, entry, choice) -> None:
 
 def _remember_discard(held, index, entry) -> None:
     """Remember the text of each block a discarded change saved, on the earlier record of that block, so a sync
-    in any other folder of the app does not save the same text again."""
+    in any other folder of the app does not save the same text again. A block saved as it was found keeps the
+    line breaks of a file saved with Windows ones, which a sync compares without them, so both forms are kept."""
+    from .engine import same_line_breaks
     for record in entry.get("copies") or []:
         saved = held.blob(entry, record["name"]) if record.get("block") and "name" in record else None
         for marker in index.legacy_blocks.values() if saved is not None else ():
             if (marker["item_key"], marker["app"], marker["key"]) == (entry.get("item_key"), record["app"], record["key"].rsplit("|", 1)[-1]):
-                if sha256(saved) not in marker.setdefault("discarded", []):
-                    marker["discarded"].append(sha256(saved))
+                for text in (saved, same_line_breaks(saved, marker.get("content", "").encode("utf-8"))):
+                    if sha256(text) not in marker.setdefault("discarded", []):
+                        marker["discarded"].append(sha256(text))
 
 
 def _keep_saved(layout, entry) -> Optional[Path]:

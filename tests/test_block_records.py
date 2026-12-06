@@ -378,15 +378,30 @@ class MigrationTests(FolderCase):
         code, out = self.resolve(held["id"])
         self.assertEqual(code, 0, out)
         self.edit(self.second(), "Keep it brief.", "Keep it in my way.")
-        holds = []
+        holds, saved = [], []
         for folder in runs:
-            _engine, report = self.sync_in(folder)
+            engine, report = self.sync_in(folder)
             self.assertEqual((report.edits, report.errors), ([], []))
             holds.append(len(report.held))
+            saved += [self.saved_text(engine, held_id)[1] for held_id in report.held]
+        self.assertEqual(saved, [b"Keep it in my way.\n"])  # The hand edit of the second folder, not the discarded text.
         for folder in (self.other, None, self.other, None):
             _engine, report = self.sync_in(folder)
             self.nothing_happened(report)
         return holds
+
+    def test_a_later_edit_saved_with_windows_line_breaks_stays_discarded(self):
+        held = self.held_by_policy()
+        self.crlf(self.first())
+        path = self.first()
+        path.write_bytes(path.read_bytes().replace(b"Keep it my way.", b"Keep it my way, twice."))
+        self.old_format(self.first())
+        code, out = self.resolve(held["id"])
+        self.assertEqual(code, 1, out)  # The later edit is saved first, as designed.
+        self.assertEqual(self.resolve(held["id"])[0], 0)
+        _engine, report = self.sync_in()
+        self.nothing_happened(report)
+        self.assertIn("Keep it brief.", self.first().read_text(encoding="utf-8"))
 
     def test_a_hand_edit_in_the_second_folder_is_saved_after_a_discard_in_the_first_folder_ran_first(self):
         self.assertEqual(self.discarded_in_the_first_folder_edited_in_the_second([self.other, None]), [1, 0])
