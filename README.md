@@ -116,6 +116,8 @@ flowchart LR
 
 Local copies are rewritten before the push, so an edit reaches every app on this machine even without a network connection.
 
+When the copies of one file in two or more apps were edited differently before a sync, the edit saved last is carried back, and each other one is saved in a held change of kind `edit-conflict`. `discard` keeps the carried edit; `use-this` writes the saved one into the copy it came from, for the next sync to carry back instead. When a copy was deleted in one app and edited in another, the edit stays, and the held change reports the deletion. When the item's edit is held instead, for example because it fails a check or waits for outgoing approval, the held change saves every edited copy. `discard` and `approve` are refused once when a copy changed after the hold: the held change saves that edit too, and the same command then works. What a resolved edit change saved stays in `state/resolved/ID` in the kit folder.
+
 ## What deletion does
 
 Deleting an installed copy deletes that item from the config repo and from every machine. To remove something from one machine only, run `agent-kit-sync disable MODULE/ITEM`. A missing copy of an item disabled on this machine is never read as a deletion.
@@ -342,6 +344,7 @@ An alert appears in three places at once: a desktop notification, one line shown
 |---|---|
 | `agent-kit-sync status` | Each policy row and where it came from, open alerts, held changes, skipped modules, file sizes, and items not in your config repo |
 | `agent-kit-sync held` | Each held change and its choices |
+| `agent-kit-sync held show ID` | Each file a held change saved, where it is, and what it holds |
 | `agent-kit-sync held resolve ID CHOICE` | Apply a choice |
 | `agent-kit-sync doctor` | Check prerequisites, registrations, and Codex approvals |
 | `agent-kit-sync repair` | Register the dispatcher again, after Python moved |
@@ -350,7 +353,26 @@ An alert appears in three places at once: a desktop notification, one line shown
 Two examples of held changes:
 
 - **Another program reset a setting.** `held` shows `setting`, with the new value. Choose `always-restore` if the same program keeps doing it.
-- **Two machines changed the same lines.** `held` shows `merge-conflict`. The other machine's version is installed, and this machine's is saved; choose `use-this` to keep this machine's instead.
+- **Two machines changed the same lines.** `held` shows `merge-conflict`. The other machine's version is installed, and this machine's is saved; choose `use-this` to keep this machine's instead. If a sync was killed during the merge and you finished it by hand, the checkout holds the version you committed, and `use-this` still writes this machine's saved one.
+
+When a sync is stopped during its merge, for example by a shutdown, and you finish that merge yourself, keep or delete each file that one machine had deleted and the other had edited. For a file you keep, the next sync adds back a missing entry in `module.toml` or `kit.toml`, so the item stays installed.
+
+When Git cannot read the config repo, for example on a machine out of memory, agent-kit-sync shows Git's error, leaves undone whatever depends on that read, and tries again at the next sync. A damaged branch in the config repo checkout, such as a branch file a crash left empty, stays an error until you repair the checkout.
+
+While the config repo checkout has a conflicted file, or a merge, cherry-pick, revert, rebase, or `git am` that is neither finished nor canceled, even one that stopped without a conflict, or a detached HEAD (no branch checked out), a sync does not commit, merge, install, or push, so conflict markers never reach another machine and a detached commit is never pushed over the branch. The commands that would write there refuse: `add` to a synced module, `remember`, `forget`, `undo` of a run that made commits, and the `held resolve` choices that change the checkout. `uninstall --yes` stops too, before it removes anything, because its last sync cannot save your edits in the checkout. The alert and `status` name the state. In the checkout folder, resolve each conflicted file, stage it with `git add`, and finish, or cancel:
+
+| State | Finish | Cancel |
+|---|---|---|
+| Merge | `git commit` | `git merge --abort` |
+| Cherry-pick | `git cherry-pick --continue`, or `--skip` | `git cherry-pick --abort` |
+| Revert | `git revert --continue`, or `--skip` | `git revert --abort` |
+| Rebase | `git rebase --continue`, or `--skip` | `git rebase --abort` |
+| `git am` | `git am --continue`, or `--skip` | `git am --abort` |
+| Conflicted files only, as after `git stash pop` | `git add` or `git rm` each file | No Git command cancels it |
+
+For a detached HEAD, the alert gives the commands that check a branch out again. When the commit checked out is on no branch, the first of them, `git branch kept-commits`, keeps it.
+
+`--skip` leaves out the commit or patch the operation stopped on, as when Git says nothing is left to commit. Canceling discards work done in the operation, such as conflict resolutions, and can remove commits it already made. If you did not start it, cancel it only if nobody needs that work. For conflicted files with no operation, `git reset --merge` puts them and every staged change back to the last commit; run it only if nobody needs those changes or they are saved elsewhere, as a conflicted `git stash pop` keeps its stash in `git stash list`.
 
 ## Cloud sessions
 
@@ -362,7 +384,7 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 |---|---|
 | `sync` | Run a sync now |
 | `status` | Show alerts, held changes, and what is installed |
-| `held` | List and resolve held changes |
+| `held` | List, show, and resolve held changes |
 | `add PATH --module MODULE` | Add an item |
 | `disable`, `enable` | Turn a module or item off or on here |
 | `override` | Set or remove an override |
@@ -379,7 +401,11 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 
 ## Uninstall
 
-`agent-kit-sync uninstall --yes` runs one last sync so your latest edits reach the config repo, and stops if that leaves held changes. Then it removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
+`agent-kit-sync uninstall --yes` runs one last sync so your latest edits reach the config repo. It stops before removing anything, shows why, and exits with an error when that sync fails, when commits in the config repo checkout are not pushed, when held changes wait, or when the checkout has a conflicted file or an unfinished merge, cherry-pick, revert, rebase, or `git am`. Offline, the sync cannot fetch, so uninstall stops; the sync has already committed the edits it could carry back in the config repo checkout, and uninstall works once the machine is online again.
+
+`agent-kit-sync uninstall --yes --without-sync` removes agent-kit-sync without that sync and past all of those stops, for a machine that cannot sync, such as a broken installation. Edits not yet synced are then not carried back to the config repo. Copies, instruction blocks, and settings edited since agent-kit-sync last wrote them are left as they are, and the config repo checkout, with any commit it has not pushed, and the held changes stay in the kit folder. It still needs a `machine.toml` it can read, because that file says where agent-kit-sync installed.
+
+When it goes ahead, uninstall removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
 
 ## Security
 

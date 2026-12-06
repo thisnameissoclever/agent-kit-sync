@@ -34,6 +34,23 @@ def dispatch(args, layout: Layout, launcher: Path) -> int:
     return handler(args, layout)
 
 
+def _refused_while_unfinished(layout: Layout, undone: str = "changed") -> bool:
+    """True, having said why, while the config repo checkout holds an unfinished merge, cherry-pick,
+    revert, rebase, or am, an unmerged file, or a detached HEAD, so a command that needs to write or commit there leaves
+    the checkout to whoever is finishing it; True too when Git cannot say. `undone` says what the
+    command therefore did not do."""
+    try:
+        state = gitops.unfinished(layout.config)
+        advice = None if state is None else gitops.unfinished_advice(layout.config, state)
+    except gitops.GitReadError as error:
+        say(f"Git could not read the state of the config repo checkout, so nothing was {undone}: {error}")
+        return True
+    if advice is None:
+        return False
+    say(advice + f" Nothing was {undone}; run this command again after that.")
+    return True
+
+
 # ---------------------------------------------------------------- kit folder
 
 
@@ -58,14 +75,15 @@ def ensure_tool(layout: Layout, tool_url: Optional[str]) -> str:
     here = Path(__file__).resolve().parents[1]
     source = tool_url or str(here)
     if not layout.tool_repo.exists():
-        gitops.run(None, "clone", "-q", "--bare", source, str(layout.tool_repo), timeout=gitops.NETWORK_TIMEOUT)
         # Follow the public repository the clone came from, not the clone itself, which may be deleted.
+        # Read before cloning: a failed read then leaves no tool repo that follows the clone.
         upstream = tool_url
-        if upstream is None and (here / ".git").exists():
-            found = gitops.run(here, "remote", "get-url", "origin", check=False)
-            upstream = found.stdout.decode().strip() if found.returncode == 0 else None
+        if upstream is None and gitops.has_remote(here):
+            upstream = gitops.remote_url(here)
+        gitops.run(None, "clone", "-q", "--bare", source, str(layout.tool_repo), timeout=gitops.NETWORK_TIMEOUT)
         if upstream:
             gitops.run(layout.tool_repo, "remote", "set-url", "origin", upstream)
+    # A failed read raises here, before a version is installed, instead of falling back to HEAD.
     commit = gitops.rev(layout.tool_repo, "main") or gitops.rev(layout.tool_repo, "HEAD")
     if commit is None:
         raise RuntimeError(f"the tool repo at {source} has no commits")
@@ -89,7 +107,11 @@ def cmd_install(args, layout: Layout) -> int:
     from .fsutil import private_dir
     layout.root.mkdir(parents=True, exist_ok=True)
     private_dir(layout.root)
-    ensure_tool(layout, None)
+    try:
+        ensure_tool(layout, None)
+    except gitops.GitReadError as error:
+        say(f"agent-kit-sync could not read the tool repo, so nothing was installed: {error}")
+        return 1
     write_launcher(layout)
     if not layout.config.exists():
         if not args.config_url:
@@ -158,6 +180,8 @@ def cmd_add(args, layout: Layout) -> int:
     if not source.exists():
         say(f"{source} does not exist.")
         return 2
+    if not args.local and _refused_while_unfinished(layout):
+        return 1
     kind = args.kind or guess_kind(source)
     from .model import ConfigError
     try:
@@ -342,6 +366,8 @@ def cmd_remember(args, layout: Layout) -> int:
     if problems:
         say("Not saved: " + "; ".join(str(p) for p in problems))
         return 1
+    if _refused_while_unfinished(layout):
+        return 1
     from .model import ConfigError
     try:
         root = _ensure_memory_module(layout)
@@ -360,6 +386,8 @@ def cmd_forget(args, layout: Layout) -> int:
     if not path.exists():
         say(f"No shared memory entry {args.id}.")
         return 2
+    if _refused_while_unfinished(layout):
+        return 1
     path.unlink()
     rebuild_memory(layout)
     say(f"Removed shared memory entry {args.id}.")
@@ -585,10 +613,12 @@ def _dry_dispatch(layout: Layout, app: str, event: str):
             payload.update({"tool_name": "Read", "tool_input": {"file_path": str(Path.home() / "x")}})
     env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1")
     try:
-        result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30, env=env)
+        result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=env)
     except (OSError, subprocess.TimeoutExpired) as error:
         return 1, str(error)
-    return result.returncode, result.stdout.decode("utf-8", "replace")
+    # A dispatcher that succeeded is judged by its answer alone; a failed one is reported with all it printed.
+    said = result.stdout if result.returncode == 0 else result.stderr + result.stdout
+    return result.returncode, said.decode("utf-8", "replace")
 
 
 def cmd_repair(args, layout: Layout) -> int:
@@ -633,6 +663,8 @@ def cmd_undo(args, layout: Layout) -> int:
     with run_lock(layout, wait=30):
         own = [c for c in record["commits"] if c]
         if own and (layout.config / ".git").exists():
+            if _refused_while_unfinished(layout):
+                return 1
             env = gitops.identity_env(machine.git_identity)
             for commit in reversed(own):
                 result = gitops.run(layout.config, "revert", "--no-edit", commit, env=env, check=False)
@@ -709,39 +741,105 @@ def _restore_blocks(path: Path, old_text: str) -> None:
 # ---------------------------------------------------------------- uninstall
 
 
+WITHOUT_SYNC = (" To remove agent-kit-sync without that sync, as from an installation too broken to sync, run "
+                "agent-kit-sync uninstall --yes --without-sync: edits not yet synced are then not carried back to the config repo.")
+
+
 def cmd_uninstall(args, layout: Layout) -> int:
     from .engine import Engine
-    from .model import load_machine
+    from .model import ConfigError, load_machine
     from .register import unregister
-    from .state import Held, run_lock
+    from .state import LockBusy, run_lock
+    skip = getattr(args, "without_sync", False)
     if not args.yes:
-        say("This removes agent-kit-sync's blocks, settings, hook entries, and installed copies from this machine and restores what they replaced. Run agent-kit-sync uninstall --yes to continue.")
+        said = "This removes agent-kit-sync's blocks, settings, hook entries, and installed copies from this machine and restores what they replaced."
+        if skip:
+            say(said + " It does so without a last sync, so edits not yet synced are not carried back to the config repo. "
+                       "Run agent-kit-sync uninstall --yes --without-sync to continue.")
+        else:
+            say(said + " Run agent-kit-sync uninstall --yes to continue.")
         return 0
+    if not skip:
+        code = _sync_before_uninstall(layout)
+        if code:
+            return code
+    try:
+        machine = load_machine(layout)
+    except ConfigError as error:
+        say(f"agent-kit-sync cannot read this machine's file, which says what it installed where. Nothing was removed. Correct it, then run this command again: {error}")
+        return 1
+    try:
+        with run_lock(layout, wait=30):
+            engine = Engine(layout)
+            engine.restoring = True
+            from .plan import Plan
+            plan = Plan()
+            engine.index.hooks = []
+            engine._write_copies(plan)
+            engine._write_sections(plan)
+            engine.write_cursor_rules(plan, everything_removed=True)
+            engine._write_settings(plan)
+            engine.index.save()
+            unregister(layout, machine)
+            engine.write_antigravity_plugin(plan, everything_removed=True)
+            from .setup import restore_registrations
+            restore_registrations(layout)
+    except LockBusy:
+        say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
+        return 1
+    say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
+    if skip:
+        say("The last sync was skipped, so edits not yet synced were not carried back to the config repo. Copies, instruction blocks, "
+            "and settings edited since agent-kit-sync last wrote them are left as they are. The config repo checkout, with any commit "
+            f"it has not pushed, and any held changes stay in {layout.root}.")
+    return 0
+
+
+def _sync_before_uninstall(layout: Layout) -> int:
+    """Run the sync that carries this machine's edits to the config repo. 0 when they got there and
+    nothing waits for a decision; otherwise a failing code, having said why nothing was removed."""
     from types import SimpleNamespace
     from .cli import cmd_sync
-    cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False), layout)
-    if Held(layout).all():
-        say("Resolve the held changes first (agent-kit-sync held), so no edit is lost.")
+    from .model import ConfigError, load_machine
+    from .state import Held
+    code = cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False, must_run=True), layout)
+    if _refused_while_unfinished(layout, "removed"):   # The sync could not carry local edits into the checkout.
+        say(WITHOUT_SYNC.strip())
         return 1
-    machine = load_machine(layout)
-    with run_lock(layout, wait=30):
-        engine = Engine(layout)
-        engine.restoring = True
-        empty = []
-        from .plan import Plan
-        plan = Plan()
-        engine.index.hooks = []
-        engine._write_copies(plan)
-        engine._write_sections(plan)
-        engine.write_cursor_rules(plan, everything_removed=True)
-        engine._write_settings(plan)
-        engine.index.save()
-        unregister(layout, machine)
-        engine.write_antigravity_plugin(plan, everything_removed=True)
-        from .setup import restore_registrations
-        restore_registrations(layout)
-    say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
+    if code:
+        say("The sync that carries your edits back to the config repo failed, as shown above. Nothing was removed. Correct that and "
+            "run agent-kit-sync uninstall --yes again; if this machine is offline, run it once it is online." + WITHOUT_SYNC)
+        return code
+    if Held(layout).all():
+        say("Resolve the held changes first (agent-kit-sync held), so no edit is lost. Nothing was removed." + WITHOUT_SYNC)
+        return 1
+    try:
+        reason = _not_pushed(layout, load_machine(layout))
+    except ConfigError as error:
+        reason = f"agent-kit-sync cannot read this machine's file: {error}"
+    if reason:
+        say(f"{reason}\nNothing was removed. Run agent-kit-sync uninstall --yes again once the push works." + WITHOUT_SYNC)
+        return 1
     return 0
+
+
+def _not_pushed(layout: Layout, machine) -> Optional[str]:
+    """Why this machine's commits are not known to be in the config repo it pushes to; None when they
+    are, or when it pushes to none. A sync that could not push reports that with an alert only."""
+    from .state import Alerts
+    try:
+        if machine.cloud or not gitops.has_remote(layout.config):
+            return None
+        head = gitops.head(layout.config)
+        if head is None:
+            return None
+        remote = gitops.rev(layout.config, gitops.upstream(layout.config))
+        if remote is not None and (remote == head or gitops.is_ancestor(layout.config, head, remote)):
+            return None
+    except gitops.GitReadError as error:
+        return f"agent-kit-sync could not tell whether this machine's commits reached the config repo: {error}"
+    alert = next((alert["message"] for alert in Alerts(layout).open() if alert["key"] == "push"), "")
+    return f"Commits in the config repo checkout, {layout.config}, are not pushed. {alert}".rstrip()
 
 
 # ---------------------------------------------------------------- update

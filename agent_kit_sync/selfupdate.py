@@ -79,11 +79,6 @@ def prune(layout: Layout) -> None:
             shutil.rmtree(old, ignore_errors=True)
 
 
-def origin(layout: Layout) -> Optional[str]:
-    result = gitops.run(layout.tool_repo, "remote", "get-url", "origin", check=False)
-    return result.stdout.decode().strip() if result.returncode == 0 else None
-
-
 def update(layout: Layout, policy: str, network: bool = True) -> Tuple[str, str]:
     """Return (outcome, detail). Outcomes: current, updated, held, failed, pinned, offline."""
     if policy == "pin":
@@ -95,7 +90,10 @@ def update(layout: Layout, policy: str, network: bool = True) -> Tuple[str, str]
             gitops.run(layout.tool_repo, "fetch", "--quiet", "origin", "+refs/heads/main:refs/heads/main", timeout=gitops.NETWORK_TIMEOUT)
         except gitops.GitError as error:
             return "offline", str(error)
-    commit = gitops.rev(layout.tool_repo, "main")
+    try:
+        commit = gitops.rev(layout.tool_repo, "main")
+    except gitops.GitReadError as error:
+        return "offline", str(error)  # As for a failed fetch: this machine stays on its version.
     if commit is None:
         return "failed", "the tool repo has no main branch"
     if current_name(layout) == commit[:12]:

@@ -73,13 +73,17 @@ def stage_module(layout, machine, module, modules, stage: Path, tree_for) -> Sta
     sees in an agent app: an item disabled, held, or left out is absent, a templated or overridden file
     has this machine's bytes, and a file in the module folder that no item lists is never there.
     `modules` is every module of the sync, so placeholders naming another module's hook resolve.
-    `tree_for(module, item)` gives the tree to read an item's files from.
+    `tree_for(module, item)` gives the tree to read an item's files from. Raises gitops.GitReadError
+    when Git cannot read one of them from a commit, which says nothing about whether the module can be
+    planned.
     """
     from .fsutil import atomic_write
     from .plan import Planner, hook_commands
     planner = Planner(layout, machine, [module], tree_for)
     planner.hook_commands = hook_commands(layout, machine, modules)
     plan = planner.build()
+    if module.name in plan.unread:
+        raise plan.unread[module.name]
     disabled = [item.name for item in module.items if planner.disabled(module.name, item.name)]
     if module.name in plan.failed:
         reason = plan.skipped.get(module.name, "")
@@ -122,6 +126,7 @@ def run_staged_tests(layout, machine, module, modules, item, tree_for, prefix="a
     SKIPPED means there is nothing to test here, because the module is not installed on this machine or
     the hook is disabled on it, so the hook never runs here. UNPLANNED means the planner cannot plan the
     module at all, so nothing in it installs and the install reports the planner's error itself.
+    Raises gitops.GitReadError when Git cannot read a file the test needs.
     """
     missing = missing_tests(module, item)
     if missing:

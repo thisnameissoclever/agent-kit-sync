@@ -6,11 +6,13 @@ import json
 import os
 import sys
 from pathlib import Path, PurePosixPath
+from typing import Optional
 
-from . import gitops, toml
-from .fsutil import atomic_write, prune_empty_dirs, read_or_none
+from . import gitops, sections, toml
+from .fsutil import atomic_write, prune_empty_dirs, read_or_none, sha256
 from .model import ConfigError, load_machine
 from .paths import Layout
+from .plan import INSTRUCTION_FILES
 from .state import Alerts, Held, Index
 
 
@@ -45,7 +47,7 @@ def resolve(layout: Layout, held_id: str, choice: str) -> int:
 ALERT_KEYS = {
     "edit": "held:{item_key}", "outgoing": "held:{item_key}", "setting": "setting:{setting_key}",
     "incoming": "incoming:{item_key}", "new-item": "incoming:{item_key}", "removal": "incoming:{item_key}",
-    "collision": "collision:{app}|{item_key}", "deletion": "deletions", "checkout-edit": "checkout:{path}",
+    "collision": "collision:{app}|{item_key}", "deletion": "deletions", "checkout-edit": "checkout:{path}", "edit-conflict": "edit-conflict:{item_key}",
 }
 
 
@@ -54,6 +56,13 @@ def alert_key(entry: dict):
     if template is None:
         return None
     return template.format(item_key=entry.get("item_key", ""), setting_key=entry.get("setting_key", ""), app=entry.get("app", ""), path=entry.get("path", ""))
+
+
+# The choices, by kind of held change, whose handler writes in the config repo checkout.
+WRITES_CHECKOUT = {
+    "edit": ("approve",), "outgoing": ("approve",), "setting": ("keep-and-sync",), "deletion": ("delete-everywhere",),
+    "merge-conflict": ("use-this",), "checkout-edit": ("use-this",),
+}
 
 
 def _resolve_locked(layout, machine, held, entry, choice) -> int:
@@ -65,6 +74,16 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
     if handler is None:
         print(f"agent-kit-sync cannot resolve a held change of kind {kind}.")
         return 2
+    if choice in WRITES_CHECKOUT.get(kind, ()):
+        try:
+            state = gitops.unfinished(layout.config)
+            advice = None if state is None else gitops.unfinished_advice(layout.config, state)
+        except gitops.GitReadError as error:
+            print(f"Git could not read the state of the config repo checkout, so this held change stays as it is: {error}")
+            return 1
+        if advice is not None:
+            print(advice + " This held change stays as it is; resolve it again after that.")
+            return 1
     try:
         message = handler(layout, machine, index, entry, choice)
     except Refused as refusal:
@@ -73,6 +92,13 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
     except ConfigError as error:
         print(f"agent-kit-sync cannot read the config repo, so this held change stays as it is until the config repo is corrected: {error}")
         return 1
+    except gitops.GitReadError as error:
+        print(f"Git could not read the config repo, so this held change stays as it is: {error}")
+        return 1
+    if kind in ("edit", "outgoing", "edit-conflict"):
+        folder = _keep_saved(layout, entry)  # The choice may write over the copies these were saved from.
+        if folder is not None:
+            message += f" What this held change saved is kept in {folder}."
     held.remove(entry["id"])
     info = index.items.get(item_key)
     if info and info.get("frozen") == entry["id"]:
@@ -101,7 +127,6 @@ def _edit(layout, machine, index, entry, choice):
         from .model import Module
         files = {rel: Held(layout).blob(entry, number) for number, rel in entry.get("sources", {}).items()}
         owner = Module(module, root, root != layout.config / "modules" / module)
-        base = installed_base(layout.config, machine, index, owner, item_key)
         before = {rel: read_or_none(root / Path(*PurePosixPath(rel).parts)) for rel in files}
         recorded = entry.get("before")
         if files and recorded is None:
@@ -124,7 +149,16 @@ def _edit(layout, machine, index, entry, choice):
                 "files over that change. The edit stays held, and the copy you edited keeps it. To keep both, "
                 f"save your edit somewhere else, then run agent-kit-sync held resolve {entry['id']} discard: the next sync replaces the edited copies "
                 "with the version this machine installs, and you can make your edit again on that version.")
-        if base is not None and moved_sources(layout.config, owner, base, files, before):
+        _save_later_edits(layout, machine, index, entry, choice)
+        try:
+            base = installed_base(layout.config, machine, index, owner, item_key)
+            other_source = base is not None and moved_sources(layout.config, owner, base, files, before)
+        except gitops.GitReadError as error:
+            raise Refused(
+                f"agent-kit-sync could not read the version of {item_key} installed here, so it cannot tell whether approving this edit "
+                f"would write over a change that is not installed here: {error}. The edit stays held, and the copy you edited keeps it. "
+                "Try again once Git can read the config repo.") from None
+        if other_source:
             base = None  # The installed version is not the source the edit was held from, so it cannot be built on.
         for rel, blob in files.items():
             target = root / Path(*PurePosixPath(rel).parts)
@@ -156,6 +190,7 @@ def _edit(layout, machine, index, entry, choice):
         return f"Approved the edit to {item_key}; it is committed and pushed at the next sync." + warning
     if choice == "retry":
         return f"agent-kit-sync will try to carry the edit to {item_key} back again; fix the problem in the installed copy first."
+    _save_later_edits(layout, machine, index, entry, choice)
     # Discard: the next run overwrites the installed copies and blocks with the config repo's version.
     index.items.setdefault(item_key, {})["force"] = True
     return f"Discarded the edit to {item_key}; its installed copies go back to the config repo's version."
@@ -263,8 +298,8 @@ def _merge(layout, machine, index, entry, choice):
         blob = Held(layout).blob(entry, "ours")
         if blob is not None:
             atomic_write(layout.config / path, blob)
-            return f"This machine's version of {path} replaces the other machine's at the next sync."
-    return f"Kept the other machine's version of {path}."
+            return f"Wrote this machine's version of {path} to the config repo checkout, for the next sync to commit if it differs."
+    return f"Left {path} in the config repo checkout as it is."
 
 
 class Refused(Exception):
@@ -290,9 +325,104 @@ def _checkout_edit(layout, machine, index, entry, choice):
 
 
 def _edit_conflict(layout, machine, index, entry, choice):
-    if choice == "use-this":
-        return "Copy the saved version back into the installed copy you want, then sync; agent-kit-sync carries it back."
-    return "Discarded the other edit."
+    """One copy's change that carrying back another copy's edit did not keep."""
+    item_key = entry.get("item_key", "")
+    record = (entry.get("copies") or [None])[0]
+    if choice == "discard":
+        if record and "name" not in record:
+            return f"Dropped the deletion of {record['path']}; {item_key} keeps the edit."
+        return f"Kept the other edit of {item_key}."
+    saved = Held(layout).blob(entry, record["name"]) if record and "name" in record else None
+    if saved is None:
+        # Such as an entry an earlier version made, which recorded no copy to write into.
+        files = ", ".join(entry.get("files", {}).values()) or "none"
+        raise Refused(f"agent-kit-sync cannot put this edit back itself. Saved files: {files}. Copy what you want into an installed "
+                      f"copy of {item_key}, sync, then resolve this with discard.")
+    path = Path(record["path"])
+    on_record = (index.blocks if record["block"] else index.copies).get(record["key"])
+    if on_record is None:
+        raise Refused(f"agent-kit-sync no longer installs the copy at {path}. The edit stays saved; see agent-kit-sync held show {entry['id']}.")
+    if any(other["kind"] in ("edit", "outgoing", "deletion", "collision") and other.get("item_key") == item_key for other in Held(layout).all()):
+        raise Refused(f"Another held change of {item_key} waits; resolve it first. The edit stays saved here.")
+    raw = read_or_none(path)
+    if record["block"]:
+        try:
+            block = sections.extract(raw.decode("utf-8")).get(on_record["key"]) if raw is not None else None
+        except (sections.MarkerError, UnicodeDecodeError):
+            block = None
+        current = None if block is None else block.encode("utf-8")
+        written = on_record.get("content", "").encode("utf-8")
+    else:
+        current, written = raw, index.rendered(record["key"])
+    if current is None or not _as_written(current, on_record["hash"], written):
+        raise Refused(f"{path} changed since agent-kit-sync last wrote it, so writing the saved edit there could lose that change. "
+                      "Run agent-kit-sync sync first, then choose again. The edit stays saved here.")
+    replaced = layout.state / "resolved" / entry["id"] / ("replaced-" + record["name"])
+    atomic_write(replaced, current)
+    if record["block"]:
+        text = sections.apply(raw.decode("utf-8"), {on_record["key"]: saved.decode("utf-8")}, [on_record["key"]])
+        atomic_write(path, text.encode("utf-8"), expect=sha256(raw))
+    else:
+        atomic_write(path, saved, executable=on_record.get("executable"), expect=sha256(raw))
+    return f"Wrote the saved edit into {path}; the next sync carries it back in place of the other edit. What it replaced there is kept in {replaced}."
+
+
+def _as_written(current: bytes, written_hash: str, written: Optional[bytes]) -> bool:
+    """Whether a copy or block is as agent-kit-sync last wrote it, apart from its line breaks."""
+    from .engine import same_line_breaks
+    return sha256(current) == written_hash or sha256(same_line_breaks(current, written)) == written_hash
+
+
+def _save_later_edits(layout, machine, index, entry, choice) -> None:
+    """Refuse `choice`, which writes over the item's copies, when one holds an edit the entry has not
+    saved, such as one made while it was held; the entry saves it first."""
+    from .engine import saved_edit
+    item_key = entry["item_key"]
+    records = entry.get("copies") or []
+    found = []   # (record, content, hash of the file or block)
+    for key, copy in index.copies.items():
+        current = read_or_none(Path(copy["path"])) if copy["item_key"] == item_key else None
+        if current is not None and not _as_written(current, copy["hash"], index.rendered(key)):
+            found.append(({"key": key, "app": copy["app"], "path": copy["path"], "block": False}, current, sha256(current)))
+    for key, block in index.blocks.items():
+        if block["item_key"] != item_key or block["app"] not in machine.apps:
+            continue
+        path = machine.app_homes[block["app"]] / INSTRUCTION_FILES[block["app"]]
+        raw = read_or_none(path)
+        try:
+            text = sections.extract(raw.decode("utf-8")).get(block["key"]) if raw is not None else None
+        except (sections.MarkerError, UnicodeDecodeError):
+            continue  # A sync writes no block into a file whose markers do not pair up.
+        if text is None:
+            continue
+        current = text.encode("utf-8")
+        if not _as_written(current, block["hash"], block.get("content", "").encode("utf-8")):
+            found.append(({"key": key, "app": block["app"], "path": str(path), "block": True}, current, sha256(current)))
+    data, unsaved = {}, []
+    for record, content, digest in found:
+        if any(other["key"] == record["key"] and other.get("found") == digest for other in records):
+            continue
+        record.update(saved_edit(record, content, digest))
+        data[record["name"]] = content
+        unsaved.append(record)
+    if not unsaved:
+        return
+    Held(layout).save_more(entry["id"], data, unsaved)
+    raise Refused(f"{', '.join(record['path'] for record in unsaved)} changed since this change to {item_key} was held, and {choice} "
+                  f"would write over that. This held change saves it now; see agent-kit-sync held show {entry['id']}. "
+                  f"Run the same command again to {choice}.")
+
+
+def _keep_saved(layout, entry) -> Optional[Path]:
+    """Copy what a held change saved to a folder that stays after the entry is gone."""
+    held = Held(layout)
+    folder = None
+    for name in entry.get("files", {}):
+        data = held.blob(entry, name)
+        if data is not None:
+            folder = layout.state / "resolved" / entry["id"]
+            atomic_write(folder / name, data)
+    return folder
 
 
 def _collision(layout, machine, index, entry, choice):

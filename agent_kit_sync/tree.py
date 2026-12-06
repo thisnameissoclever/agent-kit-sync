@@ -73,7 +73,12 @@ class Tree:
 
 
 class CommitTree(Tree):
-    """Files under one root as they were at a commit of the checkout."""
+    """Files under one root as they were at a commit of the checkout.
+
+    A file the commit lacks reads as None and a folder it lacks as no files, as on disk. When Git
+    cannot read the commit, each read raises gitops.GitReadError instead, so a failed read never
+    looks like a missing file.
+    """
 
     def __init__(self, repo: Path, commit: str, prefix: str):
         super().__init__(repo / prefix)
@@ -97,4 +102,5 @@ class CommitTree(Tree):
     def files(self, rel_dir: str, ignore=()) -> List[Tuple[str, bool]]:
         ignore = self._ignore(ignore)
         entries = gitops.ls_tree(self.repo, self.commit, self._path(rel_dir))
-        return sorted((rel, mode == "100755") for mode, rel in entries if mode != "120000" and not ignored(rel, ignore))
+        # Links (120000) are not installed. A submodule entry (160000) names a commit in another repository.
+        return sorted((rel, mode == "100755") for mode, rel in entries if mode not in ("120000", "160000") and not ignored(rel, ignore))

@@ -9,7 +9,7 @@ import sys
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional
+from typing import Dict, Iterator, List, Optional, Tuple
 
 from .fsutil import atomic_write, read_or_none
 from .paths import Layout
@@ -123,6 +123,27 @@ class Index:
             "always_restore": self.always_restore,
             "last_fetch": self.last_fetch,
         })
+
+
+# ---------------------------------------------------------------- the sync's own merge
+
+
+class OwnMerge:
+    """The two commits a sync is merging, noted before Git starts the merge and cleared once the sync
+    has committed or canceled it, so that a merge a person finishes instead can be checked."""
+
+    def __init__(self, layout: Layout):
+        self.path = layout.state / "merge.json"
+
+    def pending(self) -> Optional[dict]:
+        return _load(self.path, None)
+
+    def begin(self, local: str, remote: str) -> None:
+        _save(self.path, {"local": local, "remote": remote})
+
+    def finish(self) -> None:
+        if self.path.exists():
+            self.path.unlink()
 
 
 # ---------------------------------------------------------------- journal
@@ -377,6 +398,37 @@ class Held:
         entries.append(entry)
         _save(self.path, entries)
         return entry
+
+    def save_more(self, held_id: str, data: Dict[str, bytes], copies: List[dict]) -> None:
+        """Add saved edits to an entry; each record in `copies` is one of its `copies`."""
+        entries = self.all()
+        entry = next(entry for entry in entries if entry["id"] == held_id)
+        for name, blob in data.items():
+            path = self.dir / held_id / name
+            atomic_write(path, blob)
+            entry["files"][name] = str(path)
+        entry["copies"] = entry.get("copies", []) + copies
+        _save(self.path, entries)
+
+    def snapshot(self, key: str) -> Optional[Tuple[dict, Dict[str, bytes]]]:
+        """The entry held for `key` with its saved files, for put_back; None when there is none."""
+        entry = self.by_key(key)
+        if entry is None:
+            return None
+        blobs = {name: self.blob(entry, name) for name in entry.get("files", {})}
+        return entry, {name: blob for name, blob in blobs.items() if blob is not None}
+
+    def put_back(self, key: str, before: Optional[Tuple[dict, Dict[str, bytes]]]) -> None:
+        """Take back an `add` of `key`: remove the entry it made, or restore the one it replaced."""
+        if before is None:
+            added = self.by_key(key)
+            if added is not None:
+                self.remove(added["id"])
+            return
+        entry, blobs = before
+        for name, blob in blobs.items():
+            atomic_write(Path(entry["files"][name]), blob)
+        _save(self.path, [other for other in self.all() if other.get("key") != key] + [entry])
 
     def blob(self, entry: dict, name: str) -> Optional[bytes]:
         path = entry.get("files", {}).get(name)

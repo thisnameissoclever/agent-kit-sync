@@ -53,7 +53,7 @@ def cmd_sync(args, layout: Layout) -> int:
         request_rerun(layout)
         if not args.background:
             say("Another agent-kit-sync run is in progress; it will run again when it finishes.")
-        return 0
+        return 1 if getattr(args, "must_run", False) else 0   # A caller that goes on only after a sync.
     except Exception as error:  # Every failure must reach the user, not only the log.
         import traceback
         from .state import Alerts
@@ -105,7 +105,7 @@ def _one_run(args, layout: Layout) -> int:
             alerts.close("tool-update")
             _offline_count(layout, reset=True)
         if outcome == "offline" and network and _offline_count(layout) >= 20:
-            alerts.raise_("tool-update", f"agent-kit-sync has not reached its own repository in 20 runs, so it is not updating. {detail[-200:]}", "agent-kit-sync doctor")
+            alerts.raise_("tool-update", f"agent-kit-sync could not check its own repository in 20 runs, so it is not updating. {detail[-200:]}", "agent-kit-sync doctor")
     before = {alert["id"] for alert in alerts.open()}
     engine = Engine(layout)
     engine.throttle_fetch = bool(getattr(args, "quiet_wait", False))
@@ -210,8 +210,12 @@ def cmd_status(args, layout: Layout) -> int:
     from .model import ConfigError, policy_lines
     engine = Engine(layout)
     say(f"agent-kit-sync {VERSION} on {engine.machine.name}; apps: {', '.join(engine.machine.apps) or 'none'}")
-    head = gitops.head(layout.config) if (layout.config / ".git").exists() else None
-    say(f"Config repo commit: {head[:12] if head else 'none'}")
+    head, unread = None, None
+    try:
+        head = gitops.head(layout.config) if (layout.config / ".git").exists() else None
+    except gitops.GitReadError as error:
+        unread = error  # The rest of the status still shows; the command fails.
+    say(f"Config repo commit: {head[:12] if head else 'could not be read' if unread else 'none'}")
     say("Policy, with where each row comes from:")
     for line in policy_lines(engine.machine) + engine.machine.policy_notes:
         say(line)
@@ -265,10 +269,11 @@ def cmd_status(args, layout: Layout) -> int:
             say(f"  {path}")
         if len(unsynced) > 30:
             say(f"  ... and {len(unsynced) - 30} more")
+    if unread:
+        say(f"Problem: agent-kit-sync could not read the config repo's history: {unread}")
     if config_error:
         say(f"Problem: agent-kit-sync cannot read the config repo, so nothing installs until it is corrected: {config_error}")
-        return 1
-    return 0
+    return 1 if unread or config_error else 0
 
 
 def _unsynced(engine) -> List[str]:
@@ -303,6 +308,8 @@ def cmd_held(args, layout: Layout) -> int:
     if args.action == "resolve":
         from .resolve import resolve
         return resolve(layout, args.id, args.choice)
+    if args.action == "show":
+        return _show_held(held, args.id)
     entries = held.all()
     if args.json:
         say(json.dumps(entries, indent=1))
@@ -314,7 +321,43 @@ def cmd_held(args, layout: Layout) -> int:
         say(f"{entry['id']}  {entry['kind']}")
         say(f"  {entry['summary']}")
         say(f"  Choices: {', '.join(entry['choices'])}  (agent-kit-sync held resolve {entry['id']} CHOICE)")
+        if entry.get("files") or entry.get("copies"):
+            say(f"  What it saves: agent-kit-sync held show {entry['id']}")
     return 0
+
+
+def _show_held(held, held_id: Optional[str]) -> int:
+    """Print one held change with everything it saves: where each saved file is, and what is in it."""
+    entry = held.find(held_id or "")
+    if entry is None:
+        say(f"No held change with the identifier {held_id}. Run agent-kit-sync held to list them.")
+        return 2
+    _show_text(f"{entry['id']}  {entry['kind']}\n{entry['summary']}\nChoices: {', '.join(entry['choices'])}")
+    records = {record["name"]: record for record in entry.get("copies", []) if "name" in record}
+    for name, path in entry.get("files", {}).items():
+        if name in records:
+            what = f"The edited {'block in' if records[name]['block'] else 'copy'} {records[name]['path']}"
+        elif name in entry.get("sources", {}):
+            what = f"{entry['sources'][name]} as approve would write it in the config repo"
+        else:
+            what = name
+        _show_text(f"\n{what}, saved in {path}:")
+        data = held.blob(entry, name)
+        _show_text("(the saved file is missing)" if data is None else data.decode("utf-8", "replace"))
+    for record in entry.get("copies", []):
+        if "name" not in record:
+            _show_text(f"\n{record['path']} was deleted, so there is nothing of it to save.")
+    for rel in entry.get("deleted", []):
+        _show_text(f"\napprove deletes {rel} from the config repo.")
+    if not entry.get("files") and not entry.get("copies"):
+        _show_text("\nThis held change saves no files.")
+    return 0
+
+
+def _show_text(text: str) -> None:
+    """Print text that may hold characters the console cannot show."""
+    encoding = sys.stdout.encoding or "utf-8"
+    say(text.encode(encoding, "replace").decode(encoding, "replace"))
 
 
 # ---------------------------------------------------------------- machine changes
@@ -363,7 +406,11 @@ def cmd_override(args, layout: Layout) -> int:
                 return 2
             entry["file"] = str(Path(args.file).resolve())
         if args.kind == "pin":
-            entry["commit"] = args.commit or gitops.head(layout.config)
+            try:
+                entry["commit"] = args.commit or gitops.head(layout.config)
+            except gitops.GitReadError as error:
+                say(f"agent-kit-sync could not read the config repo's current commit, so no override was saved: {error}")
+                return 1
         overrides[args.target] = entry
     _save_machine(layout, data)
     say(f"Override for {args.target} saved. The next sync applies it.")
@@ -410,8 +457,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("hook")
     p.add_argument("rest", nargs=argparse.REMAINDER)
     sub.add_parser("status", help="Show the last run, alerts, held changes, and unsynced items")
-    p = sub.add_parser("held", help="List held changes, or resolve one")
-    p.add_argument("action", nargs="?", choices=["list", "resolve"], default="list")
+    p = sub.add_parser("held", help="List held changes, show what one saves, or resolve one")
+    p.add_argument("action", nargs="?", choices=["list", "show", "resolve"], default="list")
     p.add_argument("id", nargs="?")
     p.add_argument("choice", nargs="?")
     p.add_argument("--json", action="store_true")
@@ -444,8 +491,10 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("repair", help="Register the dispatcher again with this machine's Python")
     p = sub.add_parser("undo", help="Reverse this machine's most recent run that changed anything")
     p.add_argument("--yes", action="store_true")
-    p = sub.add_parser("uninstall", help="Remove agent-kit-sync's changes from this machine")
-    p.add_argument("--yes", action="store_true")
+    p = sub.add_parser("uninstall", help="Remove agent-kit-sync's changes from this machine, after a last sync")
+    p.add_argument("--yes", action="store_true", help="Confirm the removal")
+    p.add_argument("--without-sync", action="store_true",
+                   help="Remove without the last sync, for a machine that cannot sync; edits not yet synced are not carried back to the config repo")
     p = sub.add_parser("update", help="Show or apply a held tool update")
     p.add_argument("--apply", action="store_true")
     p = sub.add_parser("setup", help="First-time setup steps, run by the setup skill")

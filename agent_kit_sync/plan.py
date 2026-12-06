@@ -12,7 +12,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
-from . import render
+from . import gitops, render
 from .model import Inventory, Item, Machine, Module, module_applies
 from .paths import Layout, antigravity_plugin_dir, os_name
 from .tree import Tree
@@ -89,6 +89,7 @@ class Plan:
     skipped: Dict[str, str] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)   # modules that could not be rendered
+    unread: Dict[str, gitops.GitReadError] = field(default_factory=dict)   # failed modules Git could not read a file of
     cursor_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Cursor
     antigravity_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Antigravity
 
@@ -495,12 +496,15 @@ class Planner:
             before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.cursor_blocks), len(plan.antigravity_blocks))
             try:
                 self._module(plan, module, order)
-            except (render.RenderError, OSError, ValueError, UnicodeDecodeError) as error:
-                # Drop whatever this module planned, so the engine keeps its previous copies.
+            except (render.RenderError, gitops.GitError, OSError, ValueError, UnicodeDecodeError) as error:
+                # Drop whatever this module planned, so the engine keeps its previous copies. A file of a
+                # pinned or held version that Git could not read fails the module with Git's own error.
                 del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.cursor_blocks[before[4]:], plan.antigravity_blocks[before[5]:]
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)
                 plan.skipped[module.name] = f"error: {error}"
+                if isinstance(error, gitops.GitReadError):
+                    plan.unread[module.name] = error
         return plan
 
     def _local_text(self, module: str, item: str) -> Tuple[Optional[str], Optional[str], Optional[bytes]]:

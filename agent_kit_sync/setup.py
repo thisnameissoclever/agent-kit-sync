@@ -78,7 +78,11 @@ def init(args, layout: Layout) -> int:
     private_dir(layout.root)
     for folder in (layout.state, layout.logs, layout.local_modules):
         folder.mkdir(parents=True, exist_ok=True)
-    version = ensure_tool(layout, args.tool_url)
+    try:
+        version = ensure_tool(layout, args.tool_url)
+    except gitops.GitReadError as error:
+        out({"kit_folder": str(layout.root), "error": f"agent-kit-sync could not read the tool repo, so setup stopped before installing the tool: {error}"})
+        return 1
     write_launcher(layout)
     result = {"kit_folder": str(layout.root), "tool_version": version}
     if args.config_url and not layout.config.exists():
@@ -333,7 +337,7 @@ def apply(args, layout: Layout) -> int:
     engine = Engine(layout)
     engine.approve_new = set(answers.get("approve", []))
     engine.replace_existing = set(answers.get("replace_existing", []))
-    result = engine.run(network=gitops.has_remote(layout.config))
+    result = engine.run()  # The run uses the network only when the checkout has a remote.
     write_launcher(layout)
     changed = register(layout, engine.machine, engine.index.hooks)
     # Only now that the dispatcher runs the adopted hooks, remove their old registrations.
