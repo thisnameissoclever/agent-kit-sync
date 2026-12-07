@@ -122,6 +122,7 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
         if app not in APPS:
             raise ConfigError(f"module {name}: unknown app {app!r}")
     seen = set()
+    named: Dict[str, str] = {}   # Lowercase item name: the kind that has it.
     for kind in ITEM_KINDS:
         entries = data.get(kind, [])
         if not isinstance(entries, list):
@@ -134,6 +135,12 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
             if folded in seen:
                 raise ConfigError(f"module {name}: two {kind} named {item.name}")
             seen.add(folded)
+            # The key `module/name` identifies an item in every record (installed version, approval,
+            # held change, alert), so two items of different kinds cannot share a name: each would
+            # read the other's record as a change, and an approval would reach only one of them.
+            other = named.setdefault(item.name.lower(), item.kind)
+            if other != item.kind:
+                raise ConfigError(f"module {name}: a {other} and a {item.kind} are both named {item.name}; every item of a module needs its own name")
             module.items.append(item)
     _check_files(module, tree)
     return module

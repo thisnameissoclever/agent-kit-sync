@@ -470,22 +470,21 @@ class DispatchUnitTests(unittest.TestCase):
             with self.subTest(app=app, event=event, n=len(results)):
                 self.assertIsNone(dispatch.pass_through(app, event, results, [], False))
 
-    def test_a_held_change_alert_waits_until_it_has_been_open_a_while(self):
+    def test_an_alert_that_waits_for_the_user_is_never_delivered(self):
         import tempfile, time
         with tempfile.TemporaryDirectory() as state:
             now = time.time()
             alerts = [
-                {"id": "fresh", "key": "incoming:m/a", "message": "Held.", "command": "agent-kit-sync held", "time": now, "since": now},
-                {"id": "old", "key": "incoming:m/b", "message": "Held long.", "command": "agent-kit-sync held", "time": now, "since": now - 600},
-                {"id": "status", "key": "fetch", "message": "Failed.", "command": "agent-kit-sync status", "time": now, "since": now},
-                {"id": "other-held", "key": "checkout:x", "message": "Set back.", "command": "agent-kit-sync held", "time": now, "since": now},
-                {"id": "legacy", "key": "incoming:m/c", "message": "Old format.", "command": "agent-kit-sync held", "time": now - 600},
+                {"id": "held", "key": "incoming:m/a", "message": "Held.", "command": "agent-kit-sync held", "time": now, "since": now - 600, "waiting": True},
+                {"id": "failed", "key": "fetch", "message": "Failed.", "command": "agent-kit-sync status", "time": now, "since": now},
+                {"id": "no-flag", "key": "tests:m/b", "message": "Tests fail.", "command": "agent-kit-sync test", "time": now, "since": now},
+                {"id": "closed", "key": "push", "message": "Closed.", "command": "agent-kit-sync status", "time": now, "since": now, "closed": now},
             ]
             with open(os.path.join(state, "alerts.json"), "w", encoding="utf-8") as handle:
                 json.dump(alerts, handle)
-            self.assertEqual(sorted(a["id"] for a in dispatch.unseen_alerts(state, "s1")), ["legacy", "old", "other-held", "status"])
-            # At the agent's stop event nothing waits, because no later event may follow.
-            self.assertEqual(sorted(a["id"] for a in dispatch.unseen_alerts(state, "s1", settle=False)), ["fresh", "legacy", "old", "other-held", "status"])
+            self.assertEqual(sorted(a["id"] for a in dispatch.unseen_alerts(state, "s1")), ["failed", "no-flag"])
+            self.assertTrue(dispatch.waits_for_user(alerts[0]))
+            self.assertFalse(any(dispatch.waits_for_user(a) for a in alerts[1:]))
 
     def test_alerts_join_a_lone_hooks_json(self):
         alert = {"id": "1", "message": "Something failed.", "command": "agent-kit-sync status"}

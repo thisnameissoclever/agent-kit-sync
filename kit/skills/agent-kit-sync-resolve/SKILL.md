@@ -1,9 +1,11 @@
 ---
 name: agent-kit-sync-resolve
-description: Handle an agent-kit-sync alert or held change by explaining it to the user, recommending a choice, and applying the answer. Use when an agent-kit-sync alert appears, or when the user asks about held changes, sync conflicts, or why something did not sync.
+description: Handle an agent-kit-sync alert or held change by explaining it to the user, recommending a choice, and applying the answer. Use when an agent-kit-sync alert appears, or when the user asks about held changes or what is waiting for their decision, sync conflicts, or why something did not sync.
 ---
 
 # Resolve agent-kit-sync alerts and held changes
+
+A change that waits for the user's decision, whether a held change or an available update, raises no alert in a session. Do not run these steps for one unless the user asks about it.
 
 1. Run `{{kit.cli}} status` for open alerts, then `{{kit.cli}} held --json` for held changes.
 2. For each held change, read its summary, and run `{{kit.cli}} held show ID` to read any files it saved. Explain to the user, in one or two sentences, what happened and what each choice does. Recommend one choice, using the table below.

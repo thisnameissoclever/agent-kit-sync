@@ -86,6 +86,7 @@ def _recent_edit(layout: Layout, seconds: float) -> bool:
 
 
 def _one_run(args, layout: Layout) -> int:
+    from .dispatch import waits_for_user
     from .engine import Engine
     from .model import load_machine
     from .notify import notify
@@ -100,7 +101,7 @@ def _one_run(args, layout: Layout) -> int:
         if outcome == "failed":
             alerts.raise_("tool-update", f"An agent-kit-sync update failed its self-test, so this machine stays on the version it has. {detail[-200:]}", "agent-kit-sync status")
         elif outcome == "held":
-            alerts.raise_("tool-update", f"agent-kit-sync version {detail} is available. This machine's policy asks before updating.", "agent-kit-sync update --apply")
+            alerts.raise_("tool-update", f"agent-kit-sync version {detail} is available. This machine's policy asks before updating.", "agent-kit-sync update --apply", waiting=True)
         elif outcome in ("updated", "current"):
             alerts.close("tool-update")
             _offline_count(layout, reset=True)
@@ -117,7 +118,7 @@ def _one_run(args, layout: Layout) -> int:
         settle(layout, engine.machine, engine.index.hooks, alerts, bool(changed.get("codex")))
     except ValueError as error:
         alerts.raise_("register", f"agent-kit-sync could not register its hooks: {error}", "agent-kit-sync doctor")
-    fresh = [alert for alert in alerts.open() if alert["id"] not in before]
+    fresh = [alert for alert in alerts.open() if alert["id"] not in before and not waits_for_user(alert)]
     if fresh and not machine.cloud:
         notify("agent-kit-sync", fresh[0]["message"] if len(fresh) == 1 else f"{len(fresh)} problems need your attention. Run agent-kit-sync status.")
     if not args.background:
