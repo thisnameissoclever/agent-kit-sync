@@ -16,8 +16,8 @@ def done(code=0, text=b""):
     return subprocess.CompletedProcess(["x"], code, stdout=text)
 
 
-def timeout():
-    return subprocess.TimeoutExpired(["x"], testing.TEST_SECONDS)
+def timeout(output=None):
+    return subprocess.TimeoutExpired(["x"], testing.TEST_SECONDS, output=output)
 
 
 class LoadRetryTests(unittest.TestCase):
@@ -32,13 +32,13 @@ class LoadRetryTests(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
 
-    def run_with(self, outcomes, loads):
+    def run_with(self, outcomes, loads, **options):
         """Run test_x.py with `outcomes` for each launch and `loads` for each load-average reading."""
         readings = iter(loads)
         reading = mock.Mock(side_effect=lambda: next(readings))
         with mock.patch.object(testing.processes, "run", side_effect=outcomes) as launch, \
                 mock.patch.object(testing, "load_average", reading):
-            result = testing.run_test(self.root, "test_x.py")
+            result = testing.run_test(self.root, "test_x.py", **options)
         return result, launch.call_count
 
     def test_timeout_then_pass_waits_for_the_load_and_passes(self):
@@ -86,6 +86,49 @@ class LoadRetryTests(unittest.TestCase):
         self.assertEqual(launches, 1)
         self.assertIn("AssertionError", detail)
         self.assertEqual(self.sleeps, [])
+
+    def test_assertion_survives_node_stack_and_summary(self):
+        text = ("✖ checks script paths " + "x" * 180 + "\nAssertionError [ERR_ASSERTION]: unexpected result\n"
+                + "    at runCheck\n" * 100 + "  code: 'ERR_ASSERTION'\n}\n")
+        (result, detail), launches = self.run_with([done(1, text.encode("utf-8"))], [])
+        self.assertEqual((result, launches), ("failed", 1))
+        self.assertIn("checks script paths", detail)
+        self.assertIn("unexpected result", detail)
+        self.assertNotIn("at runCheck", detail)
+        (_result, verbose), _launches = self.run_with([done(1, text.encode("utf-8"))], [], include_tail=True)
+        self.assertIn("unexpected result", verbose)
+        self.assertIn("at runCheck", verbose)
+
+    def test_py_assertion_survives_traceback_and_unittest_footer(self):
+        text = b"FAIL: test_paths\nTraceback (most recent call last):\nAssertionError: bad path\nFAILED (failures=1)\n"
+        (result, detail), _launches = self.run_with([done(1, text)], [])
+        self.assertEqual(result, "failed")
+        self.assertEqual(detail, "FAIL: test_paths | AssertionError: bad path")
+
+    def test_tap_retains_inline_or_indented_assertion(self):
+        for diagnostic in ("error: 'unexpected result'", "error: |-\n      unexpected result"):
+            with self.subTest(diagnostic=diagnostic):
+                text = f"TAP version 13\nnot ok 1 - checks paths\n  ---\n    {diagnostic}\n  ...\n# fail 1\n"
+                (result, detail), _launches = self.run_with([done(1, text.encode("utf-8"))], [])
+                self.assertEqual(result, "failed")
+                self.assertIn("checks paths", detail)
+                self.assertIn("unexpected result", detail)
+
+    def test_empty_output_reports_exit_status(self):
+        (result, detail), _launches = self.run_with([done(7)], [])
+        self.assertEqual(result, "failed")
+        self.assertIn("status 7", detail)
+
+    def test_repeat_timeout_reports_last_available_output_and_keeps_its_status(self):
+        (result, detail), launches = self.run_with(
+            [timeout(b"first launch\n"), timeout(b"running path check \xff\n")], [3.0, None])
+        self.assertEqual((result, launches), (testing.TIMED_OUT, 2))
+        self.assertIn("cause is unknown", detail)
+        self.assertIn("Last output from launch 2: running path check \ufffd", detail)
+        self.assertNotIn("first launch", detail)
+        (result, detail), _launches = self.run_with([timeout(b"first launch"), timeout()], [2.0, 1.0])
+        self.assertEqual(result, "failed")
+        self.assertIn("Last output from launch 1: first launch", detail)
 
     def test_wait_ends_at_its_bound_when_the_load_stays_high(self):
         clock = iter(range(0, 100000, 100))  # Each reading of the clock is 100 seconds later.
