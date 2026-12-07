@@ -273,6 +273,20 @@ class SyncTests(TwoMachines):
             keys.append(plan.copies[0].key)
         self.assertNotEqual(keys[0], keys[1])  # A moved projects folder is a new copy, checked for a collision.
 
+    def test_a_folder_in_the_files_place_is_held_as_a_collision_and_left_alone(self):
+        self.config()
+        a = self.machine("a")
+        with a.env():
+            engine = Engine(a.layout)
+            modules = [module for module in engine.load_modules()[1] if module.name == "status"]
+        folder = a.home / "Projects"
+        (folder / "_status/exclusions.md").mkdir(parents=True)
+        plan = Planner(a.layout, engine.machine, modules, lambda module, item: Tree(module.root)).build()
+        with mock.patch.object(engine.held, "add", return_value={"id": "held-1"}), mock.patch.object(engine.alerts, "raise_"):
+            found = engine._collisions({copy.key: copy for copy in plan.copies})
+        self.assertEqual(found, {"kit|status/exclusions"})
+        self.assertTrue((folder / "_status/exclusions.md").is_dir())
+
     def test_a_replacement_approval_covers_only_the_place_it_was_given_for(self):
         self.config()
         a = self.machine("a")

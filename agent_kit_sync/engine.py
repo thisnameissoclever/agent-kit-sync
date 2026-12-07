@@ -3223,14 +3223,15 @@ class Engine:
             if copy.key in self.index.copies or copy.key in self.carried or group in self.replace_existing or approved or (copy.app == "kit" and not copy.fixed_place):
                 continue
             current = read_or_none(copy.path)
-            if current is not None and current != copy.data:
+            not_a_file = copy.fixed_place and current is None and os.path.lexists(copy.path)  # A folder, or a link to nothing, in the file's place.
+            if not_a_file or (current is not None and current != copy.data):
                 found.add(group)
                 if copy.fixed_place:
                     fixed[group] = copy.path
         for group in sorted(found):
             app, item_key = group.split("|", 1)
             if group in fixed:
-                summary = f"{fixed[group]} already exists with different contents that agent-kit-sync did not install, and the config repo has a file for that place. Nothing was overwritten."
+                summary = f"{fixed[group]} already exists and is not the file agent-kit-sync would install there (different contents, or not a file), and the config repo has a file for that place. Nothing was overwritten."
             else:
                 summary = f"{self._app_label(app)} already has a {item_key.split('/', 1)[1]} that agent-kit-sync did not install, and the config repo has one with the same name. Nothing was overwritten."
             entry = self.held.add(f"collision:{group}", "collision", summary, ["config-replaces-local", "local-replaces-config", "merge", "skip"], item_key=item_key, app=app, **({"place": str(fixed[group])} if group in fixed else {}))
