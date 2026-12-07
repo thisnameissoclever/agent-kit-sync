@@ -94,9 +94,10 @@ def wait_for_load(load: Optional[float]) -> Optional[float]:
 def _timed_out_twice(loads: List[Optional[float]]) -> Tuple[str, str]:
     """Classify a test that ran past TEST_SECONDS on both launches.
 
-    A busy machine explains the timeouts, so the result is TIMED_OUT. A machine whose load stayed at or
-    below its core count at both timeouts does not explain them, so the test failed. Where the system reports
-    no load, nothing says why the test was slow, so the result is TIMED_OUT and the detail says that.
+    A busy machine at the second timeout explains it, so the result is TIMED_OUT. A load at or below the
+    core count then does not explain it, even if the machine was busy at the first timeout, so the test
+    failed. Where the system reports no load, nothing says why the test was slow, so the result is
+    TIMED_OUT and the detail says that.
     """
     cores = os.cpu_count() or 1
     seen = [load for load in loads if load is not None]
@@ -104,7 +105,7 @@ def _timed_out_twice(loads: List[Optional[float]]) -> Tuple[str, str]:
     if not seen:
         return TIMED_OUT, f"timed out: {twice}, and this system does not report a load average, so the cause is unknown"
     readings = " and ".join(f"{load:.1f}" for load in seen)
-    if max(seen) > cores:
+    if seen[-1] > cores:
         return TIMED_OUT, f"timed out under load: {twice}; the 1-minute load average was {readings} on {cores} cores"
     return "failed", f"{twice} with a load average of {readings} on {cores} cores, so the load does not explain it"
 

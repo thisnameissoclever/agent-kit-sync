@@ -64,6 +64,13 @@ class LoadRetryTests(unittest.TestCase):
         self.assertNotIn("under load", detail)
         self.assertIn(str(testing.TEST_SECONDS), detail)
 
+    def test_second_timeout_after_the_load_cleared_is_a_failure(self):
+        # Busy at the first timeout (45), quiet while waiting and at the second timeout (3): the load does not explain the hang.
+        (result, detail), launches = self.run_with([timeout(), timeout()], [45.0, 3.0, 3.0])
+        self.assertEqual(result, "failed")
+        self.assertEqual(launches, 2)
+        self.assertNotIn("under load", detail)
+
     def test_nonzero_exit_is_a_failure_and_is_never_rerun(self):
         (result, detail), launches = self.run_with([done(1, b"AssertionError")], [])
         self.assertEqual(result, "failed")
@@ -77,7 +84,7 @@ class LoadRetryTests(unittest.TestCase):
             (result, _detail), launches = self.run_with([timeout(), done(0)], [50.0] * 100)
         self.assertEqual(result, "passed")
         self.assertEqual(launches, 2)
-        self.assertLessEqual(len(self.sleeps), testing.LOAD_WAIT_SECONDS // 100 + 2)
+        self.assertEqual(len(self.sleeps), 2)  # Clock readings 100 and 200 are inside the 300-second bound; 300 ends it.
 
     def test_no_load_average_skips_the_wait_but_still_reruns_once(self):
         # Windows has no os.getloadavg.
