@@ -250,6 +250,7 @@ tests = ["tests/test_no_rm.py"]
 | `runtime` | `python` (default), `node`, or `bash` |
 | `tests` | Test files, run as separate programs; required for every synced hook |
 | `on_failure` | `open`: a crash or timeout is reported and the action continues. `closed`: the action is blocked |
+| `fork` | `true` runs a `python` hook in a forked copy of the dispatcher instead of a fresh interpreter, which saves the interpreter start (often the whole cost of a hook, and the usual cause of a timeout on a busy machine). The hook still gets its own process, environment, folder, input, output, exit code, and timeout (a hung hook is killed), so `os._exit()` and `sys.exit()` behave as before. The hook must use only the standard library, because the dispatcher runs with `-I -S`: no site-packages and no `PYTHONPATH`. It also must not start threads that outlive its work, and on macOS must not use network proxy lookup (`urllib`, `http.client` through a proxy), which can crash after a fork. Without `os.fork` (Windows) or with `AGENT_KIT_SYNC_NO_FORK=1`, the dispatcher starts a subprocess as before. Default `false` |
 
 A hook fails when it exits with a code other than 0 or 2, prints output the dispatcher cannot read, or runs past its timeout. Where an app cannot ask the user to confirm, `ask` becomes `deny` with a reason telling the agent to ask.
 

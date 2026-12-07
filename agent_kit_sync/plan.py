@@ -79,6 +79,7 @@ class HookSpec:
     on_failure: str
     apps: List[str]
     order: int
+    fork: bool = False      # Run in a forked copy of the dispatcher, not a fresh interpreter (python hooks only)
 
 
 @dataclass
@@ -664,7 +665,7 @@ class Planner:
             tools=list(item.data.get("tools", [])), protocol=item.data.get("protocol", "native"),
             args=self._hook_args(module, item), runtime=runtime,
             timeout=int(item.data.get("timeout", 10)), on_failure=item.data.get("on_failure", "open"),
-            apps=list(item.data.get("apps", apps)), order=order,
+            apps=list(item.data.get("apps", apps)), order=order, fork=item.data.get("fork", False) is True,
         ))
         for test in item.data.get("tests", []):
             test_raw = tree.read(test)
