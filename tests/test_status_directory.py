@@ -269,7 +269,7 @@ class DirectoryPreservationTests(unittest.TestCase):
                 errors = blocked.run(network=False).errors
                 self.assertEqual(len(errors), 1)
                 self.assertIn(str(source), errors[0])
-                self.assertIn("on line 2", errors[0])
+                self.assertIn("line 2 of the installed text", errors[0])
                 self.assertIn(str(projects / "_status"), errors[0])
                 self.assertEqual(installed.read_bytes(), original)
                 source.write_text("Read {{kit.projects}}/_status/commitments.md.\n", encoding="utf-8")
@@ -302,6 +302,19 @@ class DirectoryPreservationTests(unittest.TestCase):
             for text in ("C:\\Work\\status\\state\\commitments.md", "c:/work/Status/state", json.dumps({"path": "C:\\Work\\status\\x"})):
                 self.assertTrue(references.find_unsafe(text).retired, text)
             self.assertIsNone(references.find_unsafe("C:\\Work\\_status\\exclusions.md"))
+
+    def test_template_spelling_and_other_letter_cases_of_the_retired_name_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            layout = Layout(root / "kit")
+            projects = root / "Projects"
+            references = StatusReferences(layout, projects, "linux")
+            for text in ("{{kit.projects}}/status/state", "{{ kit.projects }}/status", "{{kit.projects}}\\Status\\x", "{{  kit.projects}}/STATUS.", str(projects / "STATUS/x"), str(projects / "Status")):
+                with self.subTest(text=text):
+                    self.assertTrue(references.find_unsafe(text).retired)
+            for text in ("{{kit.projects}}/_status/state", "{{kit.projects}}/statuses", "{{kit.projects}}/status.md", str(projects / "_status/x")):
+                with self.subTest(text=text):
+                    self.assertIsNone(references.find_unsafe(text))
 
     def test_settings_dump_has_no_line_number(self):
         with tempfile.TemporaryDirectory() as folder:

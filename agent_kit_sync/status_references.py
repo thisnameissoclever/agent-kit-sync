@@ -72,6 +72,9 @@ class StatusReferences:
         self.retired = projects / "status"
         flags = re.I if system == "windows" else 0
         profiles = [(projects, "status", True)]
+        # The retired name is refused in any letter case on every system, and in its template spelling.
+        template = re.compile(r"\{\{\s*kit\.projects\s*\}\}/(?P<name>status)" + COMPONENT_END, re.I)
+        self.patterns.append((template, projects, True))
         try:
             historical = self.receipt.is_file() or self.receipt.exists() or self.receipt.is_symlink()
         except OSError:
@@ -85,7 +88,7 @@ class StatusReferences:
             profiles += [(path.parent, re.escape(path.name), False) for path in sorted(spellings)]
         for parent, component, retired in profiles:
             pattern = re.escape(normalized(parent).rstrip("/")) + "/(?P<name>" + component + ")" + COMPONENT_END
-            self.patterns.append((re.compile(pattern, flags), parent, retired))
+            self.patterns.append((re.compile(pattern, re.I if retired else flags), parent, retired))
 
     def _read_receipt(self):
         try:

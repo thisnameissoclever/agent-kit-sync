@@ -2915,7 +2915,7 @@ class Engine:
             plan.drop_module(module)
             (item, selected, revision), unsafe = affected[module]
             action = "Resolve the held decision or pin, then run agent-kit-sync sync." if revision else "Correct the active source, then run agent-kit-sync sync."
-            where = f", on line {unsafe.line} of the text it installs," if unsafe.line else ""
+            where = f" on line {unsafe.line} of the installed text" if unsafe.line else ""
             if unsafe.retired:
                 problem = f"references {unsafe.path}{where} but every machine keeps its status files in {references.canonical}. Inspect {selected}. The active source must refer to {references.canonical}, never to {references.retired}."
             elif unsafe.unverified:
@@ -3262,6 +3262,10 @@ class Engine:
         removals = []
         for copy_key in stale:
             entry = self.index.copies[copy_key]
+            if entry.get("fixed_place"):
+                # A file kept in the projects folder is the user's data: forget it, whatever the reason (item removed or disabled, uninstall, a changed place), and leave the file.
+                self.index.drop_copy(copy_key)
+                continue
             path = Path(entry["path"])
             current = read_or_none(path)
             expected = self.carried.get(copy_key, entry["hash"]) if copy_key in self.carried else entry["hash"]

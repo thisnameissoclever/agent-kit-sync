@@ -111,6 +111,24 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual((self.projects / "_status").read_bytes(), b"not a folder")
 
 
+class IndexTests(unittest.TestCase):
+    def test_dropping_a_fixed_place_copy_ends_its_replacement_approval(self):
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.state import Index
+        with tempfile.TemporaryDirectory() as folder:
+            layout = Layout(Path(folder) / "kit")
+            layout.state.mkdir(parents=True)
+            index = Index(layout)
+            index.copies["fixed"] = {"app": "kit", "item_key": "status/exclusions", "fixed_place": True}
+            index.copies["plain"] = {"app": "kit", "item_key": "status/other"}
+            index.approvals["replace:kit|status/exclusions"] = "/p/_status/exclusions.md"
+            index.approvals["replace:kit|status/other"] = "1"
+            index.drop_copy("fixed")
+            index.drop_copy("plain")
+            self.assertNotIn("replace:kit|status/exclusions", index.approvals)
+            self.assertIn("replace:kit|status/other", index.approvals)
+
+
 class ResolveTests(unittest.TestCase):
     def test_approving_a_collision_records_the_place_for_a_fixed_place_file_only(self):
         from agent_kit_sync import resolve
@@ -253,6 +271,40 @@ class SyncTests(TwoMachines):
         (root / "module.toml").write_text('[[files]]\nname = "x"\npath = "docs"\nprojects_path = "_status/docs"\n', encoding="utf-8")
         with self.assertRaisesRegex(ConfigError, "is a folder"):
             load_module(root, "status", False)
+
+    def test_projects_path_refuses_the_retired_folder_the_commitments_list_and_empty_paths(self):
+        bad = ("status/x.md", "Status/x.md", "STATUS/a/b.md", "_status/state/commitments.md", "_STATUS/State/Commitments.md", "", ".", "a/./b.md", "a//b.md")
+        for index, where in enumerate(bad):
+            with self.subTest(where=where):
+                root = self.tmp / f"bad-{index}"
+                root.mkdir()
+                (root / "module.toml").write_text(f'[[files]]\nname = "x"\npath = "x.md"\nprojects_path = "{where}"\n', encoding="utf-8")
+                (root / "x.md").write_text("x\n", encoding="utf-8")
+                with self.assertRaises(ConfigError):
+                    load_module(root, "status", False)
+        for index, where in enumerate(("_status/exclusions.md", "statuses/x.md", "_status/state/other.md")):
+            root = self.tmp / f"good-{index}"
+            root.mkdir()
+            (root / "module.toml").write_text(f'[[files]]\nname = "x"\npath = "x.md"\nprojects_path = "{where}"\n', encoding="utf-8")
+            (root / "x.md").write_text("x\n", encoding="utf-8")
+            load_module(root, "status", False)
+
+    def test_a_removed_item_or_a_changed_projects_path_leaves_the_file_and_stops_tracking_it(self):
+        self.config()
+        a = self.machine("a")
+        a.sync()
+        old = a.home / "Projects/_status/exclusions.md"
+        self.assertTrue(old.is_file())
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE.replace('projects_path = "_status/exclusions.md"', 'projects_path = "_status/moved.md"')}, message="Change the place")
+        engine, _report = a.sync()
+        self.assertTrue(old.is_file())
+        self.assertEqual(old.read_text(), "Excluded: example\n")
+        self.assertTrue((a.home / "Projects/_status/moved.md").is_file())
+        self.assertFalse(any(entry["path"] == str(old) for entry in engine.index.copies.values()))
+        self.seed_files({"kit.toml": "format = 1\n"}, message="Remove the module")
+        engine, _report = a.sync()
+        self.assertEqual((a.home / "Projects/_status/moved.md").read_text(), "Excluded: example\n")
+        self.assertFalse(any("_status" in entry["path"] for entry in engine.index.copies.values()))
 
     def test_item_without_a_projects_folder_fails_its_module_only(self):
         self.config()

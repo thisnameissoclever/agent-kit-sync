@@ -163,8 +163,13 @@ def _check_files(module: Module, tree=None) -> None:
             rel = item.data.get("path")
         if item.kind == "file" and "projects_path" in item.data:
             where = item.data["projects_path"]
-            if not safe_rel(where) or "\\" in where or where.endswith("/"):
+            parts = where.split("/") if isinstance(where, str) else []
+            if not safe_rel(where) or "\\" in where or where.endswith("/") or any(part in ("", ".") for part in parts):
                 raise ConfigError(f"module {module.name}: file {item.name} has a projects_path that is not a file path inside the projects folder; write it with forward slashes")
+            if parts[0].lower() == "status":
+                raise ConfigError(f"module {module.name}: file {item.name} has a projects_path inside the retired status folder; every machine uses _status")
+            if where.lower() == "_status/state/commitments.md":
+                raise ConfigError(f"module {module.name}: file {item.name} has a projects_path that is each machine's own commitments list, which never syncs")
             if isinstance(item.data.get("path"), str) and (tree.files(item.data["path"]) if tree is not None else (module.root / item.data["path"]).is_dir()):
                 raise ConfigError(f"module {module.name}: file {item.name} sets projects_path, but {item.data['path']} is a folder; name a single file")
         if item.kind == "setting":
