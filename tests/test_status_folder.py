@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 from pathlib import Path
 from dataclasses import replace
+from types import SimpleNamespace
 
 from support import TwoMachines, remove_tree
 from agent_kit_sync import status_folder
@@ -101,6 +102,16 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(len(result.errors), 1)
         self.assertIn("_status", result.errors[0])
         self.assertEqual((self.projects / "_status").read_bytes(), b"not a folder")
+
+
+class ResolveTests(unittest.TestCase):
+    def test_approving_a_collision_records_the_place_for_a_fixed_place_file_only(self):
+        from agent_kit_sync import resolve
+        index = SimpleNamespace(approvals={})
+        resolve._collision(None, None, index, {"app": "kit", "item_key": "status/exclusions", "place": "/p/_status/exclusions.md"}, "config-replaces-local")
+        self.assertEqual(index.approvals["replace:kit|status/exclusions"], "/p/_status/exclusions.md")
+        resolve._collision(None, None, index, {"app": "claude", "item_key": "writing/helper"}, "config-replaces-local")
+        self.assertEqual(index.approvals["replace:claude|writing/helper"], "1")
 
 
 class SyncTests(TwoMachines):
@@ -230,8 +241,35 @@ class SyncTests(TwoMachines):
             plan = Planner(a.layout, machine, modules, lambda module, item: Tree(module.root)).build()
             self.assertEqual(plan.failed, ["status"])
             self.assertIn("projects folder", plan.errors[0])
-        plan = Planner(a.layout, replace(engine.machine, projects=a.home), modules, lambda module, item: Tree(module.root)).build()
-        self.assertEqual((plan.failed, [copy.path for copy in plan.copies]), ([], [a.home / "_status/exclusions.md"]))
+        keys = []
+        for name in ("One", "Two"):
+            (a.home / name).mkdir()
+            plan = Planner(a.layout, replace(engine.machine, projects=a.home / name), modules, lambda module, item: Tree(module.root)).build()
+            self.assertEqual((plan.failed, [copy.path for copy in plan.copies]), ([], [a.home / name / "_status/exclusions.md"]))
+            keys.append(plan.copies[0].key)
+        self.assertNotEqual(keys[0], keys[1])  # A moved projects folder is a new copy, checked for a collision.
+
+    def test_a_replacement_approval_covers_only_the_place_it_was_given_for(self):
+        self.config()
+        a = self.machine("a")
+        with a.env():
+            engine = Engine(a.layout)
+            modules = [module for module in engine.load_modules()[1] if module.name == "status"]
+        folder = a.home / "Projects"
+        folder.mkdir()
+        (folder / "_status").mkdir()
+        (folder / "_status/exclusions.md").write_text("My own list\n", encoding="utf-8")
+        plan = Planner(a.layout, engine.machine, modules, lambda module, item: Tree(module.root)).build()
+        wanted = {copy.key: copy for copy in plan.copies}
+        group = "kit|status/exclusions"
+        for approved, expect_held in ((str(folder / "_status/exclusions.md"), False), (str(a.home / "Elsewhere/_status/exclusions.md"), True), ("1", True)):
+            with self.subTest(approved=approved):
+                engine.index.approvals["replace:" + group] = approved
+                with mock.patch.object(engine.held, "add", return_value={"id": "held-1"}) as add, mock.patch.object(engine.alerts, "raise_"):
+                    found = engine._collisions(wanted)
+                self.assertEqual(found, {group} if expect_held else set())
+                if expect_held:
+                    self.assertEqual(add.call_args.kwargs["place"], str(folder / "_status/exclusions.md"))
 
 
 if __name__ == "__main__":

@@ -3212,7 +3212,10 @@ class Engine:
         for copy in wanted.values():
             group = f"{copy.app}|{copy.module}/{copy.item}"
             # Files under installed/ belong to the tool; a file at a fixed place in the user's projects folder does not.
-            if copy.key in self.index.copies or copy.key in self.carried or group in self.replace_existing or self.index.approvals.get("replace:" + group) or (copy.app == "kit" and not copy.fixed_place):
+            approved = self.index.approvals.get("replace:" + group)
+            if copy.fixed_place:
+                approved = approved == str(copy.path)  # An approval covers the place it was given for, not a later one.
+            if copy.key in self.index.copies or copy.key in self.carried or group in self.replace_existing or approved or (copy.app == "kit" and not copy.fixed_place):
                 continue
             current = read_or_none(copy.path)
             if current is not None and current != copy.data:
@@ -3225,7 +3228,7 @@ class Engine:
                 summary = f"{fixed[group]} already exists with different contents that agent-kit-sync did not install, and the config repo has a file for that place. Nothing was overwritten."
             else:
                 summary = f"{self._app_label(app)} already has a {item_key.split('/', 1)[1]} that agent-kit-sync did not install, and the config repo has one with the same name. Nothing was overwritten."
-            entry = self.held.add(f"collision:{group}", "collision", summary, ["config-replaces-local", "local-replaces-config", "merge", "skip"], item_key=item_key, app=app)
+            entry = self.held.add(f"collision:{group}", "collision", summary, ["config-replaces-local", "local-replaces-config", "merge", "skip"], item_key=item_key, app=app, **({"place": str(fixed[group])} if group in fixed else {}))
             if entry["id"] not in self.report.held:
                 self.report.held.append(entry["id"])
             self.alerts.raise_(f"collision:{group}", f"agent-kit-sync did not overwrite {fixed[group]}, because a different file is already there." if group in fixed else f"agent-kit-sync did not overwrite {item_key} in {self._app_label(app)}, because a different one is already there.", "agent-kit-sync held")
