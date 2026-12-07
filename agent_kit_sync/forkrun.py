@@ -56,7 +56,11 @@ def _exit_code(error: SystemExit) -> int:
 
 
 def _stdin_errors(env: dict) -> str:
-    """Python's own choice for sys.stdin and sys.stdout: surrogateescape in the C locale or UTF-8 mode, else strict."""
+    """Python's own choice for sys.stdin and sys.stdout: the handler after the colon in PYTHONIOENCODING, else
+    surrogateescape in the C locale or UTF-8 mode, else strict."""
+    named = env.get("PYTHONIOENCODING", "").partition(":")[2]
+    if named:
+        return named
     if env.get("PYTHONUTF8") == "1":
         return "surrogateescape"
     return getattr(sys.__stdin__, "errors", None) or "strict"
@@ -186,7 +190,9 @@ def run(path: str, args: list, data: bytes, env: dict, cwd, timeout) -> subproce
         selector.register(out_r, selectors.EVENT_READ)
         selector.register(err_r, selectors.EVENT_READ)
         open_reads = 2
-        while open_reads or in_w is not None and data:
+        # Keep sending input until it is all sent, the child closes its end (EPIPE), or the deadline passes,
+        # even after both outputs end.
+        while open_reads or in_w is not None:
             left = deadline - time.monotonic()
             if left <= 0:
                 raise subprocess.TimeoutExpired(cmd, timeout)
@@ -211,12 +217,6 @@ def run(path: str, args: list, data: bytes, env: dict, cwd, timeout) -> subproce
                     else:
                         selector.unregister(fd)
                         open_reads -= 1
-            if not open_reads and in_w is not None:
-                # The child closed its output and never read all its input.
-                selector.unregister(in_w)
-                os.close(in_w)
-                in_w = None
-                break
         code = _reap(pid, deadline)
         if code is None:
             raise subprocess.TimeoutExpired(cmd, timeout)

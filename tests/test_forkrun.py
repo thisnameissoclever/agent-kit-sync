@@ -251,6 +251,26 @@ class UnderTheRealDispatcherTests(ForkTestCase):
         self.assertEqual(forked, plain)
         self.assertEqual(forked[0], 0)
 
+    def test_an_errors_handler_in_pythonioencoding_applies_to_stdin_and_stdout(self):
+        body = "import sys\ndata = sys.stdin.read()\nsys.stdout.write(data + '\\u20ac')\n"
+        for setting in ("ascii:replace", "utf-8:replace", "utf-8:surrogateescape", "ascii:backslashreplace", "ascii:ignore"):
+            with self.subTest(setting=setting):
+                forked, plain = self.both(body, data=b"a\xffb", env={"PYTHONIOENCODING": setting})
+                self.assertEqual(forked, plain)
+
+    def test_a_hook_that_closes_its_outputs_still_receives_all_its_input(self):
+        body = """
+            import os, sys
+            os.close(1)
+            os.close(2)
+            data = sys.stdin.buffer.read()
+            sys.exit(len(data) % 251 + 1)
+        """
+        size = 1_000_003
+        forked, plain = self.both(body, data=b"q" * size)
+        self.assertEqual(forked, plain)
+        self.assertEqual(forked[0], size % 251 + 1)
+
     def test_child_setup_failure_names_the_cause_on_stderr(self):
         forked, _plain = self.both("print(1)\n", env={"PYTHONIOENCODING": "no-such-codec"})
         self.assertEqual(forked[0], 70)
