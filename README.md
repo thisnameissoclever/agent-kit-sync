@@ -145,6 +145,8 @@ Every check runs on your machine. Nothing uses a hosted service.
 
 An edit that fails is held on this machine and never committed. The blocklist is a plain text file with one term per line; edit it any time.
 
+A hook test that runs past 180 seconds is run once more after the machine's 1-minute load average falls to its core count; the wait ends after 5 minutes, and Windows reports no load average, so it runs again at once. A test that exits nonzero is a failure and is run once. When the second run also times out while the load was above the core count, the result is `timed out under load`, with the load seen. When the load was at or below the core count, the test failed. Where no load is reported, the result is `timed out` and says the cause is unknown. A timed-out test never counts as a pass: the hook stays uninstalled or at its earlier version until its tests finish. `agent-kit-sync test` exits 0 when every test passes, 1 when any test failed, and 3 when none failed and some timed out.
+
 The portability check reports only patterns it knows, and the tests run only on the machine running them, so a hook is tested on Windows only when a Windows machine installs it. That machine runs the tests before it installs a new or changed hook, and keeps the hook off with an alert when they fail there. The tests see only the files the machine installs for the hook's module, so a hook that needs a file held for approval, disabled, or not listed in `module.toml` fails them. When any item of a module changes, every hook of the module is tested again, and a new version of the module that breaks a working hook is not installed until it is fixed. A module that belongs on fewer systems can say so with `requires = { os = ["macos"] }`; it then installs only there, and the portability check looks only for problems there. A line the check reports that is safe, because it only names a program or only runs on one system, can carry the comment `agent-kit-sync: portable because REASON`; `agent-kit-sync test` lists every such line.
 
 ## Add something to sync
@@ -419,7 +421,7 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 | `override` | Set or remove an override |
 | `which PATH` | Show which item an installed file came from |
 | `remember`, `forget` | Manage shared memory |
-| `test [MODULE]` | Run module tests without pushing |
+| `test [MODULE]` | Run module tests without pushing; exits 3 when tests only timed out under load |
 | `doctor` | Check this machine's setup |
 | `repair` | Register the dispatcher with this machine's Python |
 | `undo` | Reverse the most recent run |

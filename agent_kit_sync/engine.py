@@ -1850,8 +1850,9 @@ class Engine:
                 if problem is None:
                     for rel in item.data["tests"]:
                         result, detail = run_test(module.root, rel)
-                        if result == "failed":
-                            problem = f"{item.key}: {rel} failed: {detail.strip().splitlines()[-1] if detail.strip() else 'failed'}"
+                        if result != "passed":
+                            verb = "failed" if result == "failed" else "timed out"
+                            problem = f"{item.key}: {rel} {verb}: {detail.strip().splitlines()[-1] if detail.strip() else verb}"
                             break
                 if problem is None:
                     continue
