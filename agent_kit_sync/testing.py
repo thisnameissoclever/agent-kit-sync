@@ -15,7 +15,7 @@ from typing import List, Optional, Tuple
 TEST_SECONDS = 180
 LOAD_WAIT_SECONDS = 300     # The longest a timed-out test waits for the machine's load to fall before it runs again.
 LOAD_POLL_SECONDS = 5
-TIMED_OUT = "timed-out"     # A test that ran past TEST_SECONDS twice, which is neither a pass nor a failure of the hook.
+TIMED_OUT = "timed-out"     # A test that ran past TEST_SECONDS twice while the load was high or unknown.
 EXIT_TIMED_OUT = 3          # What `agent-kit-sync test` exits with when no test failed and some timed out.
 HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 
@@ -100,14 +100,14 @@ def _timed_out_twice(loads: List[Optional[float]]) -> Tuple[str, str]:
     TIMED_OUT and the detail says that.
     """
     cores = os.cpu_count() or 1
-    seen = [load for load in loads if load is not None]
     twice = f"took longer than {TEST_SECONDS} seconds on both launches"
-    if not seen:
-        return TIMED_OUT, f"timed out: {twice}, and this system does not report a load average, so the cause is unknown"
-    readings = " and ".join(f"{load:.1f}" for load in seen)
-    if seen[-1] > cores:
-        return TIMED_OUT, f"timed out under load: {twice}; the 1-minute load average was {readings} on {cores} cores"
-    return "failed", f"{twice} with a load average of {readings} on {cores} cores, so the load does not explain it"
+    last = loads[-1]
+    if last is None:
+        return TIMED_OUT, f"timed out: {twice}, and the system gave no load average at the second timeout, so the cause is unknown"
+    seen = " and ".join(f"{load:.1f}" for load in loads if load is not None)
+    if last > cores:
+        return TIMED_OUT, f"timed out under load: {twice}; the 1-minute load average was {seen} on {cores} cores"
+    return "failed", f"{twice}, and the 1-minute load average was {last:.1f} on {cores} cores at the second timeout, so the load does not explain it"
 
 
 class Stage:

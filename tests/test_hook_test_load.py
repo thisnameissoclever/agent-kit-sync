@@ -71,6 +71,15 @@ class LoadRetryTests(unittest.TestCase):
         self.assertEqual(launches, 2)
         self.assertNotIn("under load", detail)
 
+    def test_second_timeout_with_no_reading_is_timed_out_with_the_cause_unknown(self):
+        # A reading at the first timeout (3.0, quiet) and none at the second must not decide the second.
+        (result, detail), _launches = self.run_with([timeout(), timeout()], [3.0, None])
+        self.assertEqual(result, testing.TIMED_OUT)
+        self.assertIn("cause is unknown", detail)
+        (result, detail), _launches = self.run_with([timeout(), timeout()], [45.0, 8.0, None])
+        self.assertEqual(result, testing.TIMED_OUT)
+        self.assertNotIn("under load", detail)
+
     def test_nonzero_exit_is_a_failure_and_is_never_rerun(self):
         (result, detail), launches = self.run_with([done(1, b"AssertionError")], [])
         self.assertEqual(result, "failed")
