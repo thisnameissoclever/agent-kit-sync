@@ -55,11 +55,22 @@ def _exit_code(error: SystemExit) -> int:
     return 1
 
 
+def _stdin_errors(env: dict) -> str:
+    """Python's own choice for sys.stdin and sys.stdout: surrogateescape in the C locale or UTF-8 mode, else strict."""
+    if env.get("PYTHONUTF8") == "1":
+        return "surrogateescape"
+    return getattr(sys.__stdin__, "errors", None) or "strict"
+
+
+def _quit(code=None):
+    raise SystemExit(code)
+
+
 def _child(path: str, args: list, env: dict, cwd, fds: tuple, close: tuple) -> None:
     """Runs in the forked child and never returns."""
     code = 70
+    stdin_r, stdout_w, stderr_w = fds
     try:
-        stdin_r, stdout_w, stderr_w = fds
         os.dup2(stdin_r, 0)
         os.dup2(stdout_w, 1)
         os.dup2(stderr_w, 2)
@@ -73,9 +84,13 @@ def _child(path: str, args: list, env: dict, cwd, fds: tuple, close: tuple) -> N
         os.environ.update(env)
         if cwd:
             os.chdir(cwd)
-        sys.stdin = open(0, "r", encoding=_encoding(env, sys.__stdin__), closefd=False)
-        sys.stdout = open(1, "w", encoding=_encoding(env, sys.__stdout__), closefd=False)
-        sys.stderr = open(2, "w", encoding=_encoding(env, sys.__stderr__), errors="backslashreplace", buffering=1, closefd=False)
+        errors = _stdin_errors(env)
+        sys.stdin = sys.__stdin__ = open(0, "r", encoding=_encoding(env, sys.__stdin__), errors=errors, newline="\n", closefd=False)
+        sys.stdout = sys.__stdout__ = open(1, "w", encoding=_encoding(env, sys.__stdout__), errors=errors, newline="\n", closefd=False)
+        sys.stderr = sys.__stderr__ = open(2, "w", encoding=_encoding(env, sys.__stderr__), errors="backslashreplace", buffering=1, newline="\n", closefd=False)
+        # The site module adds exit and quit, and the dispatcher runs with -S.
+        import builtins
+        builtins.exit = builtins.quit = _quit
         sys.argv = [path] + list(args)
         sys.path.insert(0, os.path.dirname(os.path.abspath(path)))
         import runpy
@@ -98,8 +113,16 @@ def _child(path: str, args: list, env: dict, cwd, fds: tuple, close: tuple) -> N
                 stream.flush()
             except BaseException:
                 code = code or 1
-    except BaseException:
-        pass
+    except BaseException as error:
+        code = code or 70
+        # A failure while setting up the child: say so on the stderr pipe, which may not be fd 2 yet.
+        text = f"agent-kit-sync could not start the forked hook: {type(error).__name__}: {error}\n".encode("utf-8", "replace")
+        for fd in (2, stderr_w):
+            try:
+                os.write(fd, text)
+                break
+            except BaseException:
+                continue
     finally:
         os._exit(code)
 
@@ -113,7 +136,10 @@ def _decode_status(status: int) -> int:
 def _reap(pid: int, deadline: float):
     """Wait for the child until the deadline; None when it is still running."""
     while True:
-        done, status = os.waitpid(pid, os.WNOHANG)
+        try:
+            done, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return 0  # SIGCHLD is ignored, so the child was reaped on exit; subprocess reports 0 here too.
         if done:
             return _decode_status(status)
         if time.monotonic() >= deadline:

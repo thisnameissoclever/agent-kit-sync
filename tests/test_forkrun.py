@@ -176,6 +176,99 @@ class RunTests(ForkTestCase):
             self.assertTrue(forkrun.available())
 
 
+DRIVER = """
+import json, os, signal, subprocess, sys
+sys.path.insert(0, {root!r})
+from agent_kit_sync import forkrun
+spec = json.loads(sys.stdin.buffer.read().decode())
+if spec.get("ignore_sigchld"):
+    signal.signal(signal.SIGCHLD, signal.SIG_IGN)
+data = bytes.fromhex(spec["data"])
+env = dict(os.environ, **spec["env"])
+try:
+    done = forkrun.run(spec["hook"], [], data, env, spec["cwd"], 10)
+    forked = [done.returncode, done.stdout.hex(), done.stderr.hex()]
+except Exception as error:
+    forked = ["exception", repr(error)]
+print(json.dumps(forked))
+"""
+
+
+@unittest.skipUnless(POSIX, "needs os.fork")
+class UnderTheRealDispatcherTests(ForkTestCase):
+    """Run forkrun in `python -I -S`, as the dispatcher does, and compare with a plain `python hook.py`."""
+
+    def both(self, body, data=b"", env=None, cwd=None, ignore_sigchld=False):
+        hook = self.hook(body)
+        extra = env or {}
+        spec = json.dumps({"hook": hook, "data": data.hex(), "env": extra, "cwd": cwd, "ignore_sigchld": ignore_sigchld}).encode()
+        driver = self.folder / "driver.py"
+        driver.write_text(DRIVER.format(root=str(ROOT)), encoding="utf-8")
+        run_env = dict(self.env, **extra)
+        outer = subprocess.run([sys.executable, "-I", "-S", str(driver)], input=spec, capture_output=True, env=run_env, timeout=60)
+        self.assertEqual(outer.returncode, 0, outer.stderr)
+        forked = json.loads(outer.stdout)
+        plain = subprocess.run([sys.executable, hook], input=data, capture_output=True, env=run_env, cwd=cwd, timeout=60)
+        return forked, [plain.returncode, plain.stdout.hex(), plain.stderr.hex()]
+
+    def test_exit_and_quit_work_without_the_site_module(self):
+        for call in ("exit(0)", "exit(3)", "quit(4)", "exit('bye')", "exit()"):
+            with self.subTest(call=call):
+                forked, plain = self.both(call + "\n")
+                self.assertEqual(forked, plain)
+
+    def test_stdin_keeps_carriage_returns_and_invalid_bytes_like_python(self):
+        body = "import sys\ndata = sys.stdin.read()\nprint(ascii(data), sys.stdin.errors)\n"
+        data = b"a\r\nb\rc\xff\xfe\n"
+        for env in ({}, {"LC_ALL": "C"}, {"LC_ALL": "en_US.UTF-8"}, {"PYTHONUTF8": "1"}):
+            with self.subTest(env=env):
+                forked, plain = self.both(body, data=data, env=env)
+                # A strict locale makes both runs crash on the bad byte; the traceback text differs by design.
+                self.assertEqual(forked[:2], plain[:2])
+                if plain[0] == 0:
+                    self.assertEqual(forked, plain)
+
+    def test_output_with_invalid_surrogates_and_carriage_returns_matches(self):
+        body = "import sys\nsys.stdout.write('a\\r\\nb')\nsys.stdout.flush()\nsys.stdout.write(sys.stdin.read())\n"
+        for env in ({}, {"LC_ALL": "C"}):
+            with self.subTest(env=env):
+                forked, plain = self.both(body, data=b"x\xffy\r\n", env=env)
+                self.assertEqual(forked, plain)
+
+    def test_output_through_the_dunder_streams_is_kept(self):
+        body = """
+            import sys
+            sys.__stdout__.write("out")
+            sys.__stderr__.write("err")
+            sys.stdout.write("+more")
+        """
+        forked, plain = self.both(body)
+        self.assertEqual(forked, plain)
+        self.assertEqual(bytes.fromhex(forked[1]), b"out+more")
+
+    def test_ignored_sigchld_still_reports_the_exit_as_subprocess_does(self):
+        forked, plain = self.both("print('hi')\n", ignore_sigchld=True)
+        self.assertEqual(forked, plain)
+        self.assertEqual(forked[0], 0)
+
+    def test_child_setup_failure_names_the_cause_on_stderr(self):
+        forked, _plain = self.both("print(1)\n", env={"PYTHONIOENCODING": "no-such-codec"})
+        self.assertEqual(forked[0], 70)
+        self.assertIn(b"could not start the forked hook", bytes.fromhex(forked[2]))
+        self.assertIn(b"no-such-codec", bytes.fromhex(forked[2]))
+
+    def test_denied_working_folder_names_the_cause_on_stderr(self):
+        locked = self.folder / "locked"
+        locked.mkdir()
+        locked.chmod(0)
+        self.addCleanup(locked.chmod, 0o700)
+        if os.access(locked, os.X_OK):
+            self.skipTest("folder permissions are not enforced here")
+        result = forkrun.run(self.hook("print(1)\n"), [], b"", self.env, str(locked), 10)
+        self.assertEqual(result.returncode, 70)
+        self.assertIn(b"PermissionError", result.stderr)
+
+
 class RunOneTests(ForkTestCase):
     def hook_entry(self, body: str, **extra) -> dict:
         entry = {"module": "m", "name": "h", "protocol": "native", "runtime": "python", "path": self.hook(body), "timeout": 5}
