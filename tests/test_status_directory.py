@@ -67,7 +67,7 @@ class DirectoryPreservationTests(unittest.TestCase):
         for name in ("José", "é", "🐱"):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
                 engine, projects, layout = self.reference_fixture(Path(folder).resolve() / name, {"version": 2, "state": "complete", "staged": {}, "retired": []})
-                for suffix, blocked in (("_status/data", True), ("_status.backup/data", False)):
+                for suffix, blocked in (("Projects_status/data", True), ("Projects_status.backup/data", False)):
                     value = str(projects / suffix).replace("/", "\\")
                     packets = [("config.json", json.dumps({"path": value})), ("config.toml", toml.dumps({"path": value}))]
                     packets.append(("nested.json", json.dumps({"paths": [{"path": value}]})))
@@ -85,7 +85,7 @@ class DirectoryPreservationTests(unittest.TestCase):
                         plan = Plan(copies=[copy])
                         engine._preserve_migrated_references(plan)
                         self.assertEqual(bool(plan.failed), blocked)
-                other = str(projects.parent.parent / "u00e9/Projects/_status/data").replace("/", "\\")
+                other = str(projects.parent.parent / "u00e9/Projects/Projects_status/data").replace("/", "\\")
                 for data in (other.encode(), json.dumps({"path": other}).encode()):
                     copy = SimpleNamespace(module="rules", item="rule", app="kit", kind="file", source_rel="config.json", data=data)
                     plan = Plan(copies=[copy])
@@ -117,7 +117,7 @@ class DirectoryPreservationTests(unittest.TestCase):
             engine._preserve_migrated_references(plan)
             self.assertEqual(plan.failed, [])
 
-    def test_pending_destination_is_held_but_existing_original_references_are_allowed(self):
+    def test_retired_folder_is_refused_but_existing_original_references_are_allowed(self):
         with tempfile.TemporaryDirectory() as folder:
             engine, projects, layout = self.reference_fixture(Path(folder).resolve(), {"version": 2, "state": "pending", "staged": {}, "retired": []})
             old = projects / "_status"
@@ -136,7 +136,7 @@ class DirectoryPreservationTests(unittest.TestCase):
             self.assertEqual(receipt.read_bytes(), before)
             self.assertEqual((old / "data").read_bytes(), b"complete original")
 
-    def test_invalid_and_oversized_receipts_hold_unverified_canonical_references(self):
+    def test_invalid_and_oversized_receipts_still_refuse_the_retired_folder(self):
         with tempfile.TemporaryDirectory() as folder:
             engine, projects, layout = self.reference_fixture(Path(folder).resolve(), {})
             receipt = layout.state / "status-directory-migration.json"
@@ -148,7 +148,7 @@ class DirectoryPreservationTests(unittest.TestCase):
                     self.assertEqual(plan.failed, ["rules"])
                     self.assertEqual(receipt.read_bytes(), payload)
 
-    def test_unreadable_or_contradictory_receipt_keeps_canonical_updates_held(self):
+    def test_unreadable_or_contradictory_receipt_still_refuses_the_retired_folder(self):
         with tempfile.TemporaryDirectory() as folder:
             engine, projects, layout = self.reference_fixture(Path(folder).resolve(), {"version": 2, "state": "complete", "canonical": "/different", "staged": {}, "retired": []})
             plan = Plan(cursor_blocks=[("rules", "rule", str(projects / "status/data"))])
@@ -165,7 +165,7 @@ class DirectoryPreservationTests(unittest.TestCase):
         engine = Engine.__new__(Engine)
         engine.layout = Layout(Path("/kit"))
         engine.machine = SimpleNamespace(projects=Path("//server/share/Projects"), os="windows")
-        target = str(engine.machine.projects / "_status/data").replace("/", "\\")
+        target = str(engine.machine.projects / "Projects_status/data").replace("/", "\\")
         for text in (target, json.dumps(target)):
             plan = Plan(cursor_blocks=[("rules", "rule", text)])
             receipt = json.dumps({"version": 2, "state": "complete", "canonical": str(engine.machine.projects / "status"), "staged": {}, "retired": []}).encode()
@@ -190,7 +190,7 @@ class DirectoryPreservationTests(unittest.TestCase):
                 engine = Engine.__new__(Engine)
                 engine.layout = layout
                 engine.machine = SimpleNamespace(projects=projects, os="linux", overrides={"rules/rule": {"kind": kind, "file": "overrides/local.md"}})
-                plan = Plan(cursor_blocks=[("rules", "rule", str(projects / "_status" / "data"))])
+                plan = Plan(cursor_blocks=[("rules", "rule", str(projects / "Projects_status" / "data"))])
                 engine._preserve_migrated_references(plan, [module], {"rules/rule": SimpleNamespace(commit="older-revision")})
                 self.assertEqual(plan.failed, ["rules"])
                 message = plan.errors[0]
@@ -213,7 +213,7 @@ class DirectoryPreservationTests(unittest.TestCase):
             engine.machine = SimpleNamespace(projects=projects, os="linux")
             for suffix, blocked in (("]", True), (">", True), ("", True), ("/data", True), ("-other/data", False), ("_extra/data", False), (".backup/data", False), (".", True), (". ", True)):
                 with self.subTest(suffix=suffix):
-                    plan = Plan(cursor_blocks=[("rules", "rule", str(projects / "_status") + suffix)])
+                    plan = Plan(cursor_blocks=[("rules", "rule", str(projects / "Projects_status") + suffix)])
                     engine._preserve_migrated_references(plan)
                     self.assertEqual(bool(plan.failed), blocked)
 
@@ -228,7 +228,7 @@ class DirectoryPreservationTests(unittest.TestCase):
             engine = Engine.__new__(Engine)
             engine.layout = layout
             engine.machine = SimpleNamespace(projects=projects, os="windows")
-            target = str(projects / "_status" / "data").replace("/", "\\")
+            target = str(projects / (projects.name + "_status") / "data").replace("/", "\\")
             plans = [Plan(copies=[SimpleNamespace(module="rules", item="rule", app="kit", kind="file", data=target.encode(), source_rel="rule.md")]),
                      Plan(cursor_blocks=[("rules", "rule", target)]),
                      Plan(antigravity_blocks=[("rules", "rule", target)]),
@@ -240,42 +240,93 @@ class DirectoryPreservationTests(unittest.TestCase):
                     self.assertIn("rules", plan.failed)
                     self.assertTrue(plan.errors)
 
-    def test_previously_migrated_machine_keeps_working_references_until_source_is_corrected(self):
-        with tempfile.TemporaryDirectory(prefix="aks-migrated-") as folder:
+    def kit_with_rule(self, home, rule_text, projects):
+        layout = Layout(home / "kit")
+        module = layout.config / "modules/rules"
+        module.mkdir(parents=True)
+        (home / ".codex").mkdir()
+        layout.machine_file.write_text(toml.dumps({"name": "fixture", "apps": ["codex"], "projects": str(projects), "python": sys.executable}), encoding="utf-8")
+        (layout.config / "kit.toml").write_text('format = 2\n[[modules]]\nname = "rules"\n', encoding="utf-8")
+        (module / "module.toml").write_text('[[sections]]\nname = "rule"\nfile = "rule.md"\n', encoding="utf-8")
+        source = module / "rule.md"
+        source.write_text(rule_text, encoding="utf-8")
+        return layout, source
+
+    def test_reference_to_retired_status_folder_is_refused_with_file_and_line(self):
+        with tempfile.TemporaryDirectory(prefix="aks-retired-") as folder:
             home = Path(folder).resolve()
             projects = home / "Projects"
             active = projects / "status"
             active.mkdir(parents=True)
             (active / "commitments.md").write_bytes(b"existing data")
-            layout = Layout(home / "kit")
-            module = layout.config / "modules/rules"
-            module.mkdir(parents=True)
-            (home / ".codex").mkdir()
-            layout.machine_file.write_text(toml.dumps({"name": "fixture", "apps": ["codex"], "projects": str(projects), "python": sys.executable}), encoding="utf-8")
-            (layout.config / "kit.toml").write_text('format = 2\n[[modules]]\nname = "rules"\n', encoding="utf-8")
-            (module / "module.toml").write_text('[[sections]]\nname = "rule"\nfile = "rule.md"\n', encoding="utf-8")
-            source = module / "rule.md"
-            source.write_text('Read {{kit.projects}}/status/commitments.md.\n', encoding="utf-8")
+            layout, source = self.kit_with_rule(home, "Second line.\nRead {{kit.projects}}/_status/commitments.md.\n", projects)
             with as_home(home), mock.patch.object(Engine, "commit_local"):
-                first = Engine(layout)
-                self.assertEqual(first.run(network=False).errors, [])
+                self.assertEqual(Engine(layout).run(network=False).errors, [])
                 installed = home / ".codex/AGENTS.md"
                 original = installed.read_bytes()
-                receipt = layout.state / "status-directory-migration.json"
-                receipt.write_text(json.dumps({"version": 2, "state": "complete", "posix_move": {"phase": "complete", "canonical": str(active), "data_location": str(active)}}), encoding="utf-8")
-                source.write_text('Read {{kit.projects}}/_status/commitments.md.\n', encoding="utf-8")
+                source.write_text("Intro.\nRead {{kit.projects}}/status/commitments.md.\n", encoding="utf-8")
                 blocked = Engine(layout)
                 errors = blocked.run(network=False).errors
-                self.assertTrue(errors)
+                self.assertEqual(len(errors), 1)
                 self.assertIn(str(source), errors[0])
+                self.assertIn("line 2 of the installed text", errors[0])
                 self.assertIn(str(projects / "_status"), errors[0])
                 self.assertEqual(installed.read_bytes(), original)
-                self.assertFalse((projects / "_status").exists())
-                source.write_text('Read {{kit.projects}}/status/commitments.md.\n', encoding="utf-8")
+                source.write_text("Read {{kit.projects}}/_status/commitments.md.\n", encoding="utf-8")
                 recovered = Engine(layout)
                 self.assertEqual(recovered.run(network=False).errors, [])
                 self.assertNotIn("module:rules", [a["key"] for a in recovered.alerts.open()])
             self.assertEqual((active / "commitments.md").read_bytes(), b"existing data")
+
+    def test_retired_folder_is_refused_without_a_migration_receipt_and_with_one_that_says_complete(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            layout = Layout(root / "kit")
+            layout.state.mkdir(parents=True)
+            projects = root / "Projects"
+            target = str(projects / "status/state/commitments.md")
+            self.assertIsNotNone(StatusReferences(layout, projects, "linux").find_unsafe(target))
+            record = {"version": 2, "state": "complete", "canonical": str(projects / "status"), "staged": {}, "retired": []}
+            (layout.state / "status-directory-migration.json").write_text(json.dumps(record), encoding="utf-8")
+            found = StatusReferences(layout, projects, "linux").find_unsafe("a\n" + target)
+            self.assertTrue(found.retired)
+            self.assertEqual(found.line, 2)
+            for allowed in (str(projects / "_status/exclusions.md"), str(projects / "statuses/x"), str(projects / "status.md")):
+                self.assertIsNone(StatusReferences(layout, projects, "linux").find_unsafe(allowed))
+
+    def test_retired_folder_reference_matches_windows_spellings(self):
+        with tempfile.TemporaryDirectory() as folder:
+            layout = Layout(Path(folder) / "kit")
+            projects = Path("C:/Work")
+            references = StatusReferences(layout, projects, "windows")
+            for text in ("C:\\Work\\status\\state\\commitments.md", "c:/work/Status/state", json.dumps({"path": "C:\\Work\\status\\x"})):
+                self.assertTrue(references.find_unsafe(text).retired, text)
+            self.assertIsNone(references.find_unsafe("C:\\Work\\_status\\exclusions.md"))
+
+    def test_template_spelling_and_other_letter_cases_of_the_retired_name_are_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            layout = Layout(root / "kit")
+            projects = root / "Projects"
+            references = StatusReferences(layout, projects, "linux")
+            for text in ("{{kit.projects}}/status/state", "{{ kit.projects }}/status", "{{kit.projects}}\\Status\\x", "{{  kit.projects}}/STATUS.", str(projects / "STATUS/x"), str(projects / "Status")):
+                with self.subTest(text=text):
+                    self.assertTrue(references.find_unsafe(text).retired)
+            for text in ("{{kit.projects}}/_status/state", "{{kit.projects}}/statuses", "{{kit.projects}}/status.md", str(projects / "_status/x")):
+                with self.subTest(text=text):
+                    self.assertIsNone(references.find_unsafe(text))
+
+    def test_settings_dump_has_no_line_number(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            projects = root / "Projects"
+            engine = Engine.__new__(Engine)
+            engine.layout = Layout(root / "kit")
+            engine.machine = SimpleNamespace(projects=projects, os="linux")
+            plan = Plan(settings=[SimpleNamespace(item_key="rules/path", app="codex", value=str(projects / "status/x"))])
+            engine._preserve_migrated_references(plan)
+            self.assertEqual(plan.failed, ["rules"])
+            self.assertNotIn("on line", plan.errors[0])
 
     def test_sync_ignores_old_migration_flag_and_preserves_existing_data(self):
         with tempfile.TemporaryDirectory(prefix="aks-preserve-") as folder:

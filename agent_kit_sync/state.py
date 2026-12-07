@@ -97,7 +97,10 @@ class Index:
         self.copies[copy_key] = entry
 
     def drop_copy(self, copy_key: str) -> None:
-        self.copies.pop(copy_key, None)
+        entry = self.copies.pop(copy_key, None)
+        if entry and entry.get("fixed_place"):
+            # An approval to replace a file at that place ends with the copy, so a different file there later is held.
+            self.drop_approval(f"replace:{entry['app']}|{entry['item_key']}")
         path = self.rendered_path(copy_key)
         if path.exists():
             path.unlink()

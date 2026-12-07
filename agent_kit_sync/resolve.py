@@ -456,7 +456,7 @@ def _keep_saved(layout, entry) -> Optional[Path]:
 def _collision(layout, machine, index, entry, choice):
     group = f"{entry['app']}|{entry['item_key']}"
     if choice == "config-replaces-local":
-        index.approvals["replace:" + group] = "1"
+        index.approvals["replace:" + group] = entry.get("place", "1")  # A file kept at a fixed place is approved for that place only.
         return f"The config repo's {entry['item_key']} replaces the one already in that app, after a backup."
     if choice == "skip":
         data = toml.load_file(layout.machine_file)
