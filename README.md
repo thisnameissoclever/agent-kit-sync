@@ -372,7 +372,7 @@ Each sync fetches this repository's main branch. A new version is installed besi
 
 ## When something goes wrong
 
-A change that waits for your decision, such as a held change or an available update that this machine's policy asks about, is quiet. It raises no desktop notification and puts no line in any session or in any agent's context. It waits in `agent-kit-sync status` and `agent-kit-sync held` until you ask an agent to look at it. An edit in the config repo checkout that failed the checks and was set back is not quiet, because the edit did not take effect; the agent then follows the bundled `agent-kit-sync-resolve` skill.
+A change that waits for your decision, such as a held change or an available update that this machine's policy asks about, is quiet. It raises no desktop notification and puts no line in any session or in any agent's context. It waits in `agent-kit-sync status` and `agent-kit-sync held` until you ask an agent to look at it, and the agent then follows the bundled `agent-kit-sync-resolve` skill. An edit in the config repo checkout that failed the checks and was set back is not quiet, because the edit did not take effect: it is reported like any other problem.
 
 An alert about something broken, such as a failed sync, a hook that fails its tests, or an unfinished merge in the config repo checkout, appears in three places at once: a desktop notification, one line shown to you in each open session, and one line telling the agent which command shows it. The agent then follows the same skill.
 
