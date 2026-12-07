@@ -1,0 +1,195 @@
+"""Sync creates the projects folder's `_status` folders, and a files item can keep one file there."""
+
+import tempfile
+import unittest
+from pathlib import Path
+from dataclasses import replace
+
+from support import TwoMachines, remove_tree
+from agent_kit_sync import status_folder
+from agent_kit_sync.model import ConfigError, load_module
+from agent_kit_sync.engine import Engine
+from agent_kit_sync.plan import Planner
+from agent_kit_sync.tree import Tree
+
+EXCLUSIONS_MODULE = """
+    [[files]]
+    name = "exclusions"
+    path = "exclusions.md"
+    projects_path = "_status/exclusions.md"
+"""
+
+
+class ProvisionTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aks-status-"))
+        self.addCleanup(remove_tree, self.tmp)
+        self.projects = self.tmp / "Projects"
+        self.projects.mkdir()
+
+    def test_creates_both_folders_and_a_starter_commitments_file(self):
+        result = status_folder.provision(self.projects)
+        self.assertEqual(result.errors, [])
+        self.assertTrue((self.projects / "_status/state").is_dir())
+        text = (self.projects / "_status/state/commitments.md").read_text(encoding="utf-8")
+        self.assertIn("this machine's company-commitments list", text)
+        self.assertIn("not been gathered yet", text)
+        self.assertIn("open-loops sweep", text)
+        self.assertEqual(len(result.created), 3)
+        self.assertEqual(status_folder.provision(self.projects).created, [])
+
+    def test_never_overwrites_commitments_or_other_files(self):
+        state = self.projects / "_status/state"
+        state.mkdir(parents=True)
+        (state / "commitments.md").write_bytes(b"real list\r\n")
+        (self.projects / "_status/exclusions.md").write_bytes(b"mine")
+        result = status_folder.provision(self.projects)
+        self.assertEqual(result.created, [])
+        self.assertEqual((state / "commitments.md").read_bytes(), b"real list\r\n")
+        self.assertEqual((self.projects / "_status/exclusions.md").read_bytes(), b"mine")
+
+    def test_creates_a_missing_projects_folder_only_inside_an_existing_parent(self):
+        fresh = self.tmp / "New"
+        result = status_folder.provision(fresh)
+        self.assertEqual(result.errors, [])
+        self.assertTrue((fresh / "_status/state/commitments.md").is_file())
+        missing = self.tmp / "NotMounted" / "Projects"
+        result = status_folder.provision(missing)
+        self.assertEqual((result.created, result.errors), ([], []))
+        self.assertFalse(missing.parent.exists())
+        self.assertEqual(status_folder.provision(None).created, [])
+
+    def test_leaves_the_retired_status_folder_alone_and_reports_it(self):
+        old = self.projects / "status"
+        (old / "state").mkdir(parents=True)
+        (old / "state/commitments.md").write_bytes(b"old data")
+        before = sorted(str(path.relative_to(old)) for path in old.rglob("*"))
+        result = status_folder.provision(self.projects)
+        self.assertEqual(result.retired_name_found, [old])
+        self.assertEqual(sorted(str(path.relative_to(old)) for path in old.rglob("*")), before)
+        self.assertEqual((old / "state/commitments.md").read_bytes(), b"old data")
+        self.assertTrue((self.projects / "_status/state/commitments.md").is_file())
+
+    def test_reports_a_file_where_a_folder_belongs(self):
+        (self.projects / "_status").write_bytes(b"not a folder")
+        result = status_folder.provision(self.projects)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("_status", result.errors[0])
+        self.assertEqual((self.projects / "_status").read_bytes(), b"not a folder")
+
+
+class SyncTests(TwoMachines):
+    def config(self, exclusions="Excluded: example\n"):
+        self.seed_files({
+            "kit.toml": 'format = 1\n\n[[modules]]\nname = "status"\n',
+            "modules/status/module.toml": EXCLUSIONS_MODULE,
+            "modules/status/exclusions.md": exclusions,
+        })
+
+    def test_sync_creates_the_folders_and_installs_the_exclusions_file(self):
+        self.config()
+        a = self.machine("a")
+        _engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        projects = a.home / "Projects"
+        self.assertEqual((projects / "_status/exclusions.md").read_text(), "Excluded: example\n")
+        self.assertTrue((projects / "_status/state/commitments.md").is_file())
+        self.assertFalse((a.layout.installed / "status").exists())
+
+    def test_sync_without_a_projects_folder_on_disk_creates_nothing(self):
+        self.seed_files({"kit.toml": 'format = 1\n', })
+        a = self.machine("a")
+        data = a.machine_data()
+        data["projects"] = str(a.home / "Missing" / "Projects")
+        data["worktrees"] = str(a.home / "Missing" / "Projects" / "_worktrees")
+        a.write_machine(data)
+        a.sync()
+        self.assertFalse((a.home / "Missing").exists())
+
+    def test_retired_status_folder_raises_an_alert_naming_both_paths_and_is_untouched(self):
+        self.config()
+        a = self.machine("a")
+        old = a.home / "Projects" / "status"
+        old.mkdir(parents=True)
+        (old / "keep.md").write_text("data")
+        engine, _report = a.sync()
+        alerts = [alert for alert in engine.alerts.open() if alert["key"] == "status-folder-retired"]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn(str(old), alerts[0]["message"])
+        self.assertIn(str(a.home / "Projects" / "_status"), alerts[0]["message"])
+        self.assertEqual((old / "keep.md").read_text(), "data")
+        self.assertEqual(sorted(path.name for path in old.iterdir()), ["keep.md"])
+        old_copy = old.with_name("moved")
+        (old / "keep.md").unlink()
+        old.rename(old_copy)
+        engine, _report = a.sync()
+        self.assertNotIn("status-folder-retired", [alert["key"] for alert in engine.alerts.open()])
+
+    def test_existing_exclusions_file_that_differs_is_not_silently_replaced(self):
+        self.config()
+        a = self.machine("a")
+        target = a.home / "Projects" / "_status" / "exclusions.md"
+        a.write(target, "My own list\n")
+        a.sync()
+        self.assertEqual(target.read_text(), "My own list\n")
+
+    def test_local_edit_is_carried_back_and_reaches_the_other_machine(self):
+        self.config()
+        a = self.machine("a")
+        a.sync()
+        target = a.home / "Projects" / "_status" / "exclusions.md"
+        a.write(target, "Excluded: example\nExcluded: another\n")
+        a.sync()
+        self.assertEqual((a.layout.config / "modules/status/exclusions.md").read_text(), "Excluded: example\nExcluded: another\n")
+        b = self.machine("b")
+        b.sync()
+        self.assertEqual((b.home / "Projects/_status/exclusions.md").read_text(), "Excluded: example\nExcluded: another\n")
+        self.assertFalse((b.layout.installed / "status").exists())
+
+    def test_conflicting_edits_on_two_machines_hold_this_machines_version(self):
+        self.config()
+        a = self.machine("a")
+        b = self.machine("b")
+        a.sync()
+        b.sync()
+        a.write(a.home / "Projects/_status/exclusions.md", "Excluded: from a\n")
+        a.sync()
+        b.write(b.home / "Projects/_status/exclusions.md", "Excluded: from b\n")
+        engine, _report = b.sync()
+        entries = [entry for entry in engine.held.all() if entry["kind"] == "merge-conflict"]
+        self.assertEqual(len(entries), 1)
+        self.assertEqual(engine.held.blob(entries[0], "ours"), b"Excluded: from b\n")  # This machine's edit is kept, with a choice to restore it.
+
+    def test_projects_path_must_stay_inside_the_projects_folder_and_name_a_file(self):
+        for where in ("../escape.md", "/abs.md", "C:/abs.md", "folder/"):
+            with self.subTest(where=where):
+                root = self.tmp / ("module-" + where.replace("/", "_").replace(":", "_"))
+                root.mkdir()
+                (root / "module.toml").write_text(f'[[files]]\nname = "x"\npath = "x.md"\nprojects_path = "{where}"\n', encoding="utf-8")
+                (root / "x.md").write_text("x\n", encoding="utf-8")
+                with self.assertRaises(ConfigError):
+                    load_module(root, "status", False)
+        root = self.tmp / "module-folder"
+        (root / "docs").mkdir(parents=True)
+        (root / "docs/a.md").write_text("a\n", encoding="utf-8")
+        (root / "module.toml").write_text('[[files]]\nname = "x"\npath = "docs"\nprojects_path = "_status/docs"\n', encoding="utf-8")
+        with self.assertRaisesRegex(ConfigError, "is a folder"):
+            load_module(root, "status", False)
+
+    def test_item_without_a_projects_folder_fails_its_module_only(self):
+        self.config()
+        a = self.machine("a")
+        with a.env():
+            engine = Engine(a.layout)
+            modules = [module for module in engine.load_modules()[1] if module.name == "status"]
+        for projects in (None, a.home / "NoSuchFolder"):
+            machine = replace(engine.machine, projects=projects)
+            plan = Planner(a.layout, machine, modules, lambda module, item: Tree(module.root)).build()
+            self.assertEqual(plan.failed, ["status"])
+            self.assertIn("projects folder", plan.errors[0])
+        plan = Planner(a.layout, replace(engine.machine, projects=a.home), modules, lambda module, item: Tree(module.root)).build()
+        self.assertEqual((plan.failed, [copy.path for copy in plan.copies]), ([], [a.home / "_status/exclusions.md"]))
+
+
+if __name__ == "__main__":
+    unittest.main()

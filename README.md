@@ -19,6 +19,7 @@ A hook is a program an agent app runs automatically at set moments, such as befo
 - [Hooks](#hooks)
 - [Agent settings](#agent-settings)
 - [Per-machine changes](#per-machine-changes)
+- [The status folder](#the-status-folder)
 - [Shared memory](#shared-memory)
 - [Updates to agent-kit-sync itself](#updates-to-agent-kit-sync-itself)
 - [When something goes wrong](#when-something-goes-wrong)
@@ -183,6 +184,17 @@ A hook in this file runs every shell command in a read-only sandbox.
 
 The listed apps' copies show the block with a comment line at each edge, `<!-- agent-kit-sync only claude cursor -->` and `<!-- agent-kit-sync end only -->`, and the other apps' copies leave the whole block out. A line added in a copy between the comment lines stays in the block; a line added outside them reaches every app. An edit that changes a comment line, or moves a line from one side of one to the other, is held; make that change in the module's file. A block cannot sit in a subagent definition's header; write a field for one app with that app's name in front, such as `claude.tools`.
 
+A files item normally installs under the kit folder's `installed/MODULE/`. Give it `projects_path` to keep one file at a fixed place inside this machine's projects folder instead, for a data file that rules and hooks read from there:
+
+```toml
+[[files]]
+name = "exclusions"
+path = "exclusions.md"
+projects_path = "_status/exclusions.md"
+```
+
+`path` must be a single file, and `projects_path` must be a file path inside the projects folder (no `..`, no drive letter, no leading slash). The file follows the same rules as any synced file: an edit made on this machine is carried back to the config repo, and a change from another machine that conflicts with a local edit is held with this machine's version saved. A file that already exists at that place with different contents, and that agent-kit-sync did not write, is left as it is and held as a collision; the choices are the usual ones for a collision (`config-replaces-local` backs the existing file up first). The module fails with an error, and keeps what it installed earlier, while this machine's projects folder does not exist.
+
 These files never sync: `.DS_Store`, `Thumbs.db`, `desktop.ini`, `__pycache__`, `*.pyc`, `.pytest_cache`, `node_modules`, `.git`, and editor backups. A module can add patterns with `ignore = [...]`. An item that waits for approval or is pinned keeps the files its own version of `module.toml` listed, so a change to `ignore` reaches it only with the rest of its change.
 
 Before adding a hook or script, have an agent follow the bundled `portable-scripts` skill. It finds anything that works on only one machine or operating system, reports a verdict for macOS, Windows, and Linux, and offers a rewrite with tests. Add a hook with its tests: `agent-kit-sync add hooks/guard.py --module MODULE --events pre_tool_use --tests tests/test_guard.py`.
@@ -316,7 +328,7 @@ An edit to the `[policy]` table in a machine's config repo checkout is committed
 
 The machine file also sets this machine's projects folder and worktrees folder. When it sets no projects folder, agent-kit-sync uses a folder in the home folder named by `defaults.projects_folder_name` in `kit.toml`, or `Projects` when that is not set. When it sets no worktrees folder, agent-kit-sync uses a folder inside the projects folder named by `defaults.worktrees_folder_name`, or `_worktrees` when that is not set (`.worktrees` on Windows). `agent-kit-sync doctor` shows each folder it uses this way.
 
-The worktrees name is a child directory: with projects in `D:\Projects`, the Windows default is `D:\Projects\.worktrees`. Setup reuses existing directories and creates missing required subdirectories after you approve the parent folder. For example, a module that refers to `{{kit.projects}}/status/state/commitments.md` needs a `status` directory under the projects folder, with a `state` child. Setup creates those directories; their absence is not a reason to disable the module. Existing contents are preserved. Creating directories does not restore the referenced data files; setup uses a documented initializer where one exists and reports any actual feature limitation separately.
+The worktrees name is a child directory: with projects in `D:\Projects`, the Windows default is `D:\Projects\.worktrees`. Setup reuses existing directories and creates missing required subdirectories after you approve the parent folder.
 
 Declining a new item disables it on this machine. Later syncs leave disabled modules and items out of incoming approval requests and close any earlier incoming request for them. Saved local edits still wait for their own decision. Enabling a previously declined item asks for approval again before its first installation when `new_items = "ask"`.
 
@@ -331,6 +343,19 @@ An override changes one module or item on this machine only:
 | `agent-kit-sync override MODULE/ITEM pin` | Stays at the current version until you remove the pin |
 
 A local module has the same layout as any module, lives in `~/.agent-kit-sync/local/modules/`, and never syncs. Use it for anything about one employer or one machine.
+
+## The status folder
+
+Every machine keeps its status files in `_status` inside the projects folder, with the same name on every operating system. Rules and hooks in a config repo can point at `{{kit.projects}}/_status/exclusions.md` and `{{kit.projects}}/_status/state/commitments.md`. Each sync does this before it installs anything:
+
+- It creates `_status` and `_status/state` when they are missing, and creates the projects folder itself when it is missing and its parent folder exists. It never moves, renames, merges, or deletes an existing folder.
+- It creates `_status/state/commitments.md` when that file is missing. The starter file says it is this machine's company-commitments list, that it has not been gathered yet, and that the open-loops sweep fills it. An existing file is never touched, and the list's contents never sync, because each machine gathers its own.
+- When a folder named `status` also exists in the projects folder, it leaves that folder alone and raises the alert `status-folder-retired`, which names `status` and `_status`. Ask the user whether `status` holds files to copy into `_status`, then let the user remove it.
+- When it cannot create a folder or file, it raises the alert `status-folder-create` with the error.
+
+A config repo can also keep the exclusions list itself in sync with a files item that sets `projects_path = "_status/exclusions.md"`; see "Add something to sync".
+
+Sync refuses any config item whose installed text refers to `{{kit.projects}}/status/` (the retired name), so one machine's edit cannot rename the folder for the others. The module that holds the reference keeps what it installed earlier, and the error names the source file and the line within the text it installs. This check is always on. A machine that still has a `state/status-directory-migration.json` receipt from an earlier version also refuses references to the source folders that receipt records while those folders are missing.
 
 ## Shared memory
 

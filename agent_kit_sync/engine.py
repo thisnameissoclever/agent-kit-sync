@@ -7,7 +7,7 @@ import json
 import os
 import shutil
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as replace_fields
 from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -429,6 +429,7 @@ class Engine:
         modules = self._load_or_alert()
         if modules is None:
             return self._finish()
+        self._provision_status_folders()
         if not self.install(modules, incoming=False):
             return self._finish()  # Its report says everything stays as installed, so nothing later installs.
         if remote:
@@ -2839,6 +2840,21 @@ class Engine:
 
     # ------------------------------------------------------------ installing
 
+    def _provision_status_folders(self) -> None:
+        """Create the projects folder's `_status` folders and starter file; alert about a `status` folder and about failures."""
+        from . import status_folder
+        found = status_folder.provision(self.machine.projects)
+        if found.errors:
+            self.alerts.raise_("status-folder-create", f"agent-kit-sync could not create its status folder under the projects folder: {'; '.join(found.errors)}. Rules that read {status_folder.STATUS_NAME}/exclusions.md and {status_folder.STATUS_NAME}/state/commitments.md will find nothing until it exists.", "agent-kit-sync sync")
+        else:
+            self.alerts.close("status-folder-create")
+        if found.retired_name_found:
+            retired = found.retired_name_found[0]
+            current = retired.parent / status_folder.STATUS_NAME
+            self.alerts.raise_("status-folder-retired", f"Both {retired} and {current} exist under the projects folder. Every machine keeps its status files in {current}, and agent-kit-sync never moves, renames, merges, or deletes {retired}. Ask the user whether {retired} holds files to copy into {current}, then let the user remove it.", "agent-kit-sync status")
+        else:
+            self.alerts.close("status-folder-retired")
+
     def _preserve_migrated_references(self, plan: Plan, modules=(), trees=None) -> None:
         from .status_references import StatusReferences
         projects = self.machine.projects
@@ -2880,22 +2896,27 @@ class Engine:
             texts.append((module, text, origin(module, item, "antigravity", relative, True)))
         for write in plan.settings:
             module, item = write.item_key.split("/", 1)
-            texts.append((module, json.dumps(write.value, ensure_ascii=False), origin(module, item, write.app, "module.toml")))
+            texts.append((module, json.dumps(write.value, ensure_ascii=False), origin(module, item, write.app, "module.toml"), False))
         for hook in plan.hooks:
-            texts.append((hook.module, json.dumps(hook.args, ensure_ascii=False), origin(hook.module, hook.name, "hooks", "module.toml")))
+            texts.append((hook.module, json.dumps(hook.args, ensure_ascii=False), origin(hook.module, hook.name, "hooks", "module.toml"), False))
         affected = {}
-        for module, text, details in texts:
+        for module, text, details, *dumped in texts:
             unsafe = references.find_unsafe(text)
+            if unsafe is not None and dumped:
+                unsafe = replace_fields(unsafe, line=None)  # The text is a dump of a setting or hook argument, so it has no source line.
             if unsafe is not None:
                 affected.setdefault(module, (details, unsafe))
         for module in sorted(affected):
             plan.drop_module(module)
             (item, selected, revision), unsafe = affected[module]
             action = "Resolve the held decision or pin, then run agent-kit-sync sync." if revision else "Correct the active source, then run agent-kit-sync sync."
-            if unsafe.unverified or not references.complete:
-                problem = f"references unverified prior migration data at {unsafe.path}. Inspect receipt {references.receipt} for the recorded source directories, compare their files with {projects / 'status'}, and inspect source candidates {selected}. Point the active source at the directory containing the required files."
+            where = f", on line {unsafe.line} of the text it installs," if unsafe.line else ""
+            if unsafe.retired:
+                problem = f"references {unsafe.path}{where} but every machine keeps its status files in {references.canonical}. Inspect {selected}. The active source must refer to {references.canonical}, never to {references.retired}."
+            elif unsafe.unverified:
+                problem = f"references {unsafe.path}{where} and agent-kit-sync could not check that it exists. Inspect receipt {references.receipt} for the recorded source directories, and inspect source candidates {selected}."
             else:
-                problem = f"references missing directory {unsafe.path}. Inspect {selected}. The active source must refer to {projects / 'status'}."
+                problem = f"references missing directory {unsafe.path}{where}. Inspect receipt {references.receipt} for the recorded source directories, and inspect {selected}. The active source must refer to {references.canonical}."
             plan.errors.append(f"module {module}: {item} {problem} {action} Existing installed configuration is preserved.")
 
     def install(self, modules: List[Module], incoming: bool) -> bool:
@@ -3187,19 +3208,27 @@ class Engine:
     def _collisions(self, wanted: Dict[str, Copy]) -> Set[str]:
         """App items whose destination holds a file the tool did not write."""
         found: Set[str] = set()
+        fixed: Dict[str, Path] = {}
         for copy in wanted.values():
             group = f"{copy.app}|{copy.module}/{copy.item}"
-            if copy.key in self.index.copies or copy.key in self.carried or group in self.replace_existing or self.index.approvals.get("replace:" + group) or copy.app == "kit":
+            # Files under installed/ belong to the tool; a file at a fixed place in the user's projects folder does not.
+            if copy.key in self.index.copies or copy.key in self.carried or group in self.replace_existing or self.index.approvals.get("replace:" + group) or (copy.app == "kit" and not copy.fixed_place):
                 continue
             current = read_or_none(copy.path)
             if current is not None and current != copy.data:
                 found.add(group)
+                if copy.fixed_place:
+                    fixed[group] = copy.path
         for group in sorted(found):
             app, item_key = group.split("|", 1)
-            entry = self.held.add(f"collision:{group}", "collision", f"{self._app_label(app)} already has a {item_key.split('/', 1)[1]} that agent-kit-sync did not install, and the config repo has one with the same name. Nothing was overwritten.", ["config-replaces-local", "local-replaces-config", "merge", "skip"], item_key=item_key, app=app)
+            if group in fixed:
+                summary = f"{fixed[group]} already exists with different contents that agent-kit-sync did not install, and the config repo has a file for that place. Nothing was overwritten."
+            else:
+                summary = f"{self._app_label(app)} already has a {item_key.split('/', 1)[1]} that agent-kit-sync did not install, and the config repo has one with the same name. Nothing was overwritten."
+            entry = self.held.add(f"collision:{group}", "collision", summary, ["config-replaces-local", "local-replaces-config", "merge", "skip"], item_key=item_key, app=app)
             if entry["id"] not in self.report.held:
                 self.report.held.append(entry["id"])
-            self.alerts.raise_(f"collision:{group}", f"agent-kit-sync did not overwrite {item_key} in {self._app_label(app)}, because a different one is already there.", "agent-kit-sync held")
+            self.alerts.raise_(f"collision:{group}", f"agent-kit-sync did not overwrite {fixed[group]}, because a different file is already there." if group in fixed else f"agent-kit-sync did not overwrite {item_key} in {self._app_label(app)}, because a different one is already there.", "agent-kit-sync held")
         return found
 
     def _backup_unmanaged(self, copy: Copy, current: Optional[bytes], entry: Optional[dict]) -> Optional[Path]:

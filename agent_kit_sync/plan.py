@@ -40,6 +40,7 @@ class Copy:
     render_kind: str         # copy, text, agent-md, agent-codex
     code: bool
     local: bool              # from a local module, which never syncs
+    fixed_place: bool = False  # a file kept at a fixed place under the projects folder, not under installed/
 
 
 @dataclass
@@ -679,6 +680,11 @@ class Planner:
         entries = tree.files(rel, module.ignore)
         targets = [(f"{rel}/{sub}", sub, executable) for sub, executable in entries] if entries else [(rel, PurePosixPath(rel).name, tree.executable(rel))]
         base = self.layout.installed_module(module.name)
+        if "projects_path" in item.data:
+            # One file kept at a fixed place under the projects folder, not under installed/.
+            if self.machine.projects is None or not self.machine.projects.is_dir():
+                raise ValueError(f"file {item.name} installs under the projects folder, and this machine's projects folder ({self.machine.projects}) does not exist")
+            targets = [(rel, PurePosixPath(rel).name, tree.executable(rel))]
         templates = set(item_templates(item))
         for source_rel, _sub, executable in targets:
             raw = tree.read(source_rel)
@@ -694,8 +700,10 @@ class Planner:
             data, local = self._overridden(module, item, data, len(targets) == 1)
             plan.copies.append(Copy(
                 key=f"kit|{item.key}|{source_rel}", app="kit", module=module.name, item=item.name, kind="file",
-                path=base / Path(*PurePosixPath(source_rel).parts), source_rel=source_rel, data=data,
+                path=self.machine.projects / Path(*PurePosixPath(item.data["projects_path"]).parts) if "projects_path" in item.data else base / Path(*PurePosixPath(source_rel).parts),
+                source_rel=source_rel, data=data,
                 executable=executable, render_kind=("override-" + local + "-" + kind) if local else kind, code=is_code_path(source_rel, "file", raw, executable), local=module.local,
+                fixed_place="projects_path" in item.data,
             ))
 
     def _setting(self, plan: Plan, module: Module, item: Item) -> None:
