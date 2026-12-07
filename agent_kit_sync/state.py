@@ -377,16 +377,6 @@ class Alerts:
         if changed:
             _save(self.path, alerts)
 
-    def unseen(self, session: str) -> List[dict]:
-        if not session:
-            return []
-        seen_path = self.seen_dir / (session.replace("/", "_")[:120] + ".json")
-        seen = set(_load(seen_path, []))
-        fresh = [alert for alert in self.open() if alert["id"] not in seen]
-        if fresh:
-            _save(seen_path, sorted(seen | {alert["id"] for alert in fresh}))
-        return fresh
-
 
 # ---------------------------------------------------------------- held changes
 

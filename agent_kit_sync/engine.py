@@ -1612,7 +1612,7 @@ class Engine:
             if current is not None:
                 self._hold_checkout_file(path, f"The entries for {', '.join(names)} in {path} failed the checks, so they were set back: " + "; ".join(str(p) for p in problems[:3]), current, fixed)
             atomic_write(target, fixed)
-            self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit the entries for {', '.join(names)} in {path}, because they failed the checks: " + "; ".join(str(p) for p in problems[:3]) + ". They were set back to the last synced version.", "agent-kit-sync status", waiting=True)
+            self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit the entries for {', '.join(names)} in {path}, because they failed the checks: " + "; ".join(str(p) for p in problems[:3]) + ". They were set back to the last synced version.", "agent-kit-sync status")
         for path, problems in failed:
             # Save the failing file as a held change, then put it back to its last commit so it never blocks a later merge.
             data = read_or_none(self.checkout / path)
@@ -1633,7 +1633,7 @@ class Engine:
                 # The whole rename goes back, so the removal of the earlier file is never committed alone.
                 gitops.run(self.checkout, "checkout", "-q", "HEAD", "--", renamed_from)
                 paths.remove(renamed_from)
-            self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit {path} in the config repo, because it failed the checks: " + "; ".join(str(p) for p in problems[:3]) + ". It was set back to the last synced version." + undone, "agent-kit-sync status", waiting=True)
+            self.alerts.raise_(f"checkout:{path}", f"agent-kit-sync did not commit {path} in the config repo, because it failed the checks: " + "; ".join(str(p) for p in problems[:3]) + ". It was set back to the last synced version." + undone, "agent-kit-sync status")
         for path in paths:
             if path not in manifest_fixes:
                 self.alerts.close(f"checkout:{path}")

@@ -174,7 +174,7 @@ name = "review"
 dir = "skills/review"
 ```
 
-Every item of a module needs its own name, even when the items are of different kinds: a section and a hook cannot both be called `orchestrator-mode`. Every record of an item, such as its installed version, your approval, and a held change, is kept under `MODULE/NAME`, so a shared name would make the two items read each other's records as changes. A module that shares a name is not installed or updated, and the sync reports it as an error until one item is renamed.
+Every item of a module needs its own name, even when the items are of different kinds: a section and a hook cannot both be called `orchestrator-mode`. Every record of an item, such as its installed version, your approval, and a held change, is kept under `MODULE/NAME`, so a shared name would make the two items read each other's records as changes. A module that shares a name stops the sync with a `config` alert: installed items stay as they are, but nothing installs or is pushed until one item is renamed.
 
 Text in sections and subagent definitions can use placeholders, which become this machine's values: `{{kit.home}}`, `{{kit.projects}}`, `{{kit.worktrees}}`, `{{kit.module}}`, `{{kit.app}}`, `{{kit.os}}`, and `{{kit.cli}}`. `{{kit.hook MODULE/HOOK}}` becomes the command that runs one synced hook, for a hook that belongs inside a subagent definition. In a skill, placeholders are replaced only in the files listed under `templates`. A support file, which installs under the kit folder's `installed/MODULE/` for hooks and agents to read, works the same way: list its templates relative to its folder, or write `templates = true` when its `path` is a single file. `{{kit.app}}` has no value in a support file, because one copy serves every app. Write `{{kit.literal home}}` to show a placeholder literally.
 
@@ -372,7 +372,7 @@ Each sync fetches this repository's main branch. A new version is installed besi
 
 ## When something goes wrong
 
-A change that waits for your decision, such as a held change or an available update that this machine's policy asks about, is quiet. It raises no desktop notification and puts no line in any session or in any agent's context. It waits in `agent-kit-sync status` and `agent-kit-sync held` until you ask an agent to look at it; the agent then follows the bundled `agent-kit-sync-resolve` skill.
+A change that waits for your decision, such as a held change or an available update that this machine's policy asks about, is quiet. It raises no desktop notification and puts no line in any session or in any agent's context. It waits in `agent-kit-sync status` and `agent-kit-sync held` until you ask an agent to look at it. An edit in the config repo checkout that failed the checks and was set back is not quiet, because the edit did not take effect; the agent then follows the bundled `agent-kit-sync-resolve` skill.
 
 An alert about something broken, such as a failed sync, a hook that fails its tests, or an unfinished merge in the config repo checkout, appears in three places at once: a desktop notification, one line shown to you in each open session, and one line telling the agent which command shows it. The agent then follows the same skill.
 
