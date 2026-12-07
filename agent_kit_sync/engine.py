@@ -846,7 +846,7 @@ class Engine:
         entry = self.held.add(f"edit-conflict:{block_key}:{record['name']}", "edit-conflict", summary, ["discard"] if removed else ["discard", "use-this"],
                               {record["name"]: found}, item_key=item_key, copies=[record], unrecorded=True, removed=removed)
         self.report.held.append(entry["id"])
-        self.alerts.raise_(f"edit-conflict:{item_key}", f"agent-kit-sync saved text of {item_key} that it could not tell from an edit. {summary}", "agent-kit-sync held")
+        self.alerts.raise_(f"edit-conflict:{item_key}", f"agent-kit-sync saved text of {item_key} that it could not tell from an edit. {summary}", "agent-kit-sync held", waiting=True)
 
     def _rule_folders(self) -> Dict[str, Path]:
         """The folders of Cursor's and Antigravity's rule files, for the apps this machine has."""
@@ -931,7 +931,7 @@ class Engine:
             messages.extend(f"agent-kit-sync held the deletion of {item_key}. {summary}" for item_key, summary in partial.items())
         elif partial:
             messages.append(f"agent-kit-sync held the deletion of {len(partial)} sections whose copy in one app on this machine is missing while another app's copy may still have them: {', '.join(sorted(partial))}.")
-        self.alerts.raise_("deletions", " ".join(messages), "agent-kit-sync held")
+        self.alerts.raise_("deletions", " ".join(messages), "agent-kit-sync held", waiting=True)
         return [change for change in changes if change.item_key not in guarded and change.item_key not in partial]
 
     def _partial_section_deletions(self, changes: List[LocalChange], modules: Dict[str, Module], present: Dict[str, Set[str]],
@@ -1160,7 +1160,7 @@ class Engine:
         key = f"edit-conflict:{change.copy_key}:{records[0].get('name', 'deleted')}"
         entry = self.held.add(key, "edit-conflict", summary, choices, data, item_key=item.key, copies=records)
         self.report.held.append(entry["id"])
-        self.alerts.raise_(f"edit-conflict:{item.key}", f"agent-kit-sync kept one of two differing changes to copies of {item.key}. {summary}", "agent-kit-sync held")
+        self.alerts.raise_(f"edit-conflict:{item.key}", f"agent-kit-sync kept one of two differing changes to copies of {item.key}. {summary}", "agent-kit-sync held", waiting=True)
 
     def _verify_render(self, module: Module, item: Item, change: LocalChange, new_files: Dict[str, Optional[bytes]]) -> None:
         """Raise RenderError unless rendering the carried-back source reproduces the edited copy exactly."""
@@ -1523,7 +1523,7 @@ class Engine:
         self.index.items.setdefault(item.key, {})["frozen"] = entry["id"]
         self.report.held.append(entry["id"])
         what = "the deletion of" if deletes_item else "an edit to"
-        self.alerts.raise_(f"held:{item.key}", f"agent-kit-sync held {what} {item.key}. {summary}", "agent-kit-sync held")
+        self.alerts.raise_(f"held:{item.key}", f"agent-kit-sync held {what} {item.key}. {summary}", "agent-kit-sync held", waiting=True)
 
     def _hold_setting(self, module: Module, item: Item, change: LocalChange) -> None:
         entry = self.index.settings[change.copy_key]
@@ -1537,7 +1537,7 @@ class Engine:
             ["keep-and-sync", "restore", "always-restore"], {"value": change.new}, item_key=item.key, setting_key=change.copy_key)
         entry["held"] = held["id"]
         self.report.held.append(held["id"])
-        self.alerts.raise_(f"setting:{change.copy_key}", f"agent-kit-sync held a change to the setting {entry['key']}, which another program changed.", "agent-kit-sync held")
+        self.alerts.raise_(f"setting:{change.copy_key}", f"agent-kit-sync held a change to the setting {entry['key']}, which another program changed.", "agent-kit-sync held", waiting=True)
 
     def _delete_item(self, module: Module, item: Item) -> None:
         array = item.kind + "s"
@@ -2842,7 +2842,7 @@ class Engine:
         action = {"new-item": f"installs {item_key}, a new item from your config repo", "removal": f"removes {item_key}, which was deleted from your config repo"}.get(kind, f"installs a change to {item_key} from your config repo")
         if extra.get("module_fields"):
             action = f"changes where module {item_key} installs, as your config repo now says"
-        self.alerts.raise_(f"incoming:{item_key}", f"agent-kit-sync is waiting for your approval before it {action}. Ask your agent to resolve it, or run `agent-kit-sync held` to see it and the choices.", "agent-kit-sync held")
+        self.alerts.raise_(f"incoming:{item_key}", f"agent-kit-sync is waiting for your approval before it {action}. Ask your agent to resolve it, or run `agent-kit-sync held` to see it and the choices.", "agent-kit-sync held", waiting=True)
 
     # ------------------------------------------------------------ installing
 
@@ -3238,7 +3238,7 @@ class Engine:
             entry = self.held.add(f"collision:{group}", "collision", summary, ["config-replaces-local", "local-replaces-config", "merge", "skip"], item_key=item_key, app=app, **({"place": str(fixed[group])} if group in fixed else {}))
             if entry["id"] not in self.report.held:
                 self.report.held.append(entry["id"])
-            self.alerts.raise_(f"collision:{group}", f"agent-kit-sync did not overwrite {fixed[group]}, because a different file is already there." if group in fixed else f"agent-kit-sync did not overwrite {item_key} in {self._app_label(app)}, because a different one is already there.", "agent-kit-sync held")
+            self.alerts.raise_(f"collision:{group}", f"agent-kit-sync did not overwrite {fixed[group]}, because a different file is already there." if group in fixed else f"agent-kit-sync did not overwrite {item_key} in {self._app_label(app)}, because a different one is already there.", "agent-kit-sync held", waiting=True)
         return found
 
     def _backup_unmanaged(self, copy: Copy, current: Optional[bytes], entry: Optional[dict]) -> Optional[Path]:

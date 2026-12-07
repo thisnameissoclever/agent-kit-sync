@@ -6,4 +6,4 @@ agent-kit-sync syncs skills, subagent definitions, hooks, these instruction sect
 - Deleting an installed copy deletes it everywhere. A block missing from one file does not by itself delete a section while another copy on this machine has it, may have it, or was edited in the same sync; a rule file removed on its own is written again. To remove something from this machine only, run `{{kit.cli}} disable MODULE/ITEM`.
 - Before creating a skill, hook, or subagent definition, ask the user whether to sync it, then follow the agent-kit-sync-add skill.
 - For a rule that should apply on every project and machine, run `{{kit.cli}} remember "RULE"` instead of saving it in project memory.
-- When an agent-kit-sync alert appears, follow the agent-kit-sync-resolve skill.
+- When an agent-kit-sync alert appears, or the user asks about held changes, follow the agent-kit-sync-resolve skill. A change that waits for the user's decision raises no alert in a session, so do not look for held changes unless the user asks.

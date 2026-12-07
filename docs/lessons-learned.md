@@ -1,5 +1,19 @@
 # Lessons learned
 
+## 2026-12-07: Give every item of a module its own name
+
+1. **What happened:** On one machine, `agent-kit-sync held resolve ID apply` printed "Approved" for the incoming hook `model-tiers/orchestrator-mode`, and the next sync held it again under a new identifier, at every sync. Its tests passed, and 12 other hooks approved the same way installed. The module also had a section named `orchestrator-mode`.
+2. **Root cause:** The key `module/name` identifies an item in the installed-version record, the approval record, held changes, and alerts, and nothing made it unique across kinds. Only two items of one kind could not share a name. `held resolve apply` took the first item with that key, the section, and approved the section's fingerprint, so the hook never matched an approval. The section and the hook also overwrote each other's installed fingerprint at every sync, so each read the other's record as a change. In the live state, `approvals["model-tiers/orchestrator-mode"]` held the section's fingerprint and the installed record held neither item's current one.
+3. **Prevention:** Reject a module in which two items of any kind have the same name, case ignored, and say which kinds collide; the sync stops with a `config` alert until one is renamed. Keep a record of an item under a key that one item owns. A check that two things match must compare the same two things: an approval is useful only if the item it was recorded for is the item that is later checked.
+4. **How to verify:** Run `python -m unittest -v test_item_names` from `tests`. It loads a module with a section and a hook of one name and expects an error, syncs a machine that asks before installing and expects an error with no held change in three syncs in a row, and loads the same module with the hook renamed. To see the old behavior, remove the check in `model.load_module`: a machine that approves every held change gets a new held change at every sync.
+
+## 2026-12-07: Keep a change that waits for the user quiet
+
+1. **What happened:** Every change held for approval raised an alert that became a desktop notification, a line in every open session, and an agent instruction to ask the user about it. Every running agent on every machine stopped its work to ask, for changes the user had not asked about and could decide later.
+2. **Root cause:** One alert path served two different things: something broken, which the user must hear about at once, and something waiting for a decision, which can wait. The path had no way to tell them apart, and a delay for held changes only postponed the interruption.
+3. **Prevention:** The code that raises an alert says whether it only waits for the user (`waiting=True`), and delivery checks that one flag in one place (`dispatch.waits_for_user`). A new kind of held change raises its alert with the flag. Such an alert still shows in `status` and `held`.
+4. **How to verify:** Run `python -m unittest -v test_quiet_held_alerts test_hooks.DispatchUnitTests` from `tests`. They hold a change of each kind and check the flag, check that the dispatcher delivers none of them while delivering a failure, and check that a sync notifies for a failed hook registration and not for a held change or an available update.
+
 ## 2026-12-06: Key a record by the file it describes
 
 1. **What happened:** A machine that saw two folders for one app, such as a second `CODEX_HOME`, committed "Sync edits from <machine>" more than 300 times, alternating between two contents of one section. No change was held and no error was raised, and old text could overwrite newer text in the config repo.

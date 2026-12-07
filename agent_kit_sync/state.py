@@ -332,7 +332,10 @@ def new_id() -> str:
 
 
 class Alerts:
-    """Problems the user must see. Each session is shown each alert once."""
+    """Problems the user must see. Each session is shown each alert once.
+
+    An alert raised with `waiting=True` only reports a change that waits for the user's decision.
+    It shows in `status` and `held`, but no notification, session line, or agent context carries it."""
 
     def __init__(self, layout: Layout):
         self.path = layout.state / "alerts.json"
@@ -344,17 +347,22 @@ class Alerts:
     def open(self) -> List[dict]:
         return [alert for alert in self.all() if not alert.get("closed")]
 
-    def raise_(self, key: str, message: str, command: str = "", detail: str = "") -> dict:
+    def raise_(self, key: str, message: str, command: str = "", detail: str = "", waiting: bool = False) -> dict:
         """Raise an alert, or refresh the existing open alert with the same key."""
         alerts = self.all()
         for alert in alerts:
             if alert.get("key") == key and not alert.get("closed"):
                 alert.setdefault("since", alert.get("time", time.time()))
                 alert.update(message=message, command=command, detail=detail, time=time.time())
+                alert.pop("waiting", None)
+                if waiting:
+                    alert["waiting"] = True
                 _save(self.path, alerts)
                 return alert
         now = time.time()
         alert = {"id": new_id(), "key": key, "message": message, "command": command, "detail": detail, "time": now, "since": now}
+        if waiting:
+            alert["waiting"] = True
         alerts.append(alert)
         _save(self.path, alerts)
         return alert
@@ -368,16 +376,6 @@ class Alerts:
                 changed = True
         if changed:
             _save(self.path, alerts)
-
-    def unseen(self, session: str) -> List[dict]:
-        if not session:
-            return []
-        seen_path = self.seen_dir / (session.replace("/", "_")[:120] + ".json")
-        seen = set(_load(seen_path, []))
-        fresh = [alert for alert in self.open() if alert["id"] not in seen]
-        if fresh:
-            _save(seen_path, sorted(seen | {alert["id"] for alert in fresh}))
-        return fresh
 
 
 # ---------------------------------------------------------------- held changes
