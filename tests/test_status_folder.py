@@ -96,6 +96,13 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(status_folder.provision(self.projects).errors, [])
         self.assertTrue((self.projects / "_status/state/commitments.md").is_file())
 
+    def test_reports_a_commitments_path_that_is_not_a_file(self):
+        (self.projects / "_status/state/commitments.md").mkdir(parents=True)
+        result = status_folder.provision(self.projects)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("commitments.md", result.errors[0])
+        self.assertTrue((self.projects / "_status/state/commitments.md").is_dir())
+
     def test_reports_a_file_where_a_folder_belongs(self):
         (self.projects / "_status").write_bytes(b"not a folder")
         result = status_folder.provision(self.projects)
@@ -187,6 +194,23 @@ class SyncTests(TwoMachines):
         self.assertIn("collision", [entry["kind"] for entry in engine.held.all()])
         self.assertFalse(installed.exists())
 
+    def test_a_moved_projects_folder_is_not_taken_for_a_deleted_file(self):
+        self.config()
+        a = self.machine("a")
+        a.sync()
+        projects = a.home / "Projects"
+        projects.rename(a.home / "ProjectsMoved")
+        engine, _report = a.sync()
+        self.assertEqual((a.layout.config / "modules/status/exclusions.md").read_text(), "Excluded: example\n")
+        self.assertTrue((a.layout.config / "modules/status/module.toml").is_file())
+        self.assertEqual([entry for entry in engine.held.all() if entry["kind"] == "deletion"], [])
+        self.assertEqual((projects / "_status/exclusions.md").read_text(), "Excluded: example\n")
+        self.assertEqual(self.remote_text("modules/status/exclusions.md"), "Excluded: example\n")
+
+    def remote_text(self, path):
+        from support import git
+        return git(self.remote, "show", "main:" + path)
+
     def test_local_edit_is_carried_back_and_reaches_the_other_machine(self):
         self.config()
         a = self.machine("a")
@@ -215,7 +239,7 @@ class SyncTests(TwoMachines):
         self.assertEqual(engine.held.blob(entries[0], "ours"), b"Excluded: from b\n")  # This machine's edit is kept, with a choice to restore it.
 
     def test_projects_path_must_stay_inside_the_projects_folder_and_name_a_file(self):
-        for where in ("../escape.md", "/abs.md", "C:/abs.md", "folder/"):
+        for where in ("../escape.md", "/abs.md", "C:/abs.md", "folder/", "_status\\\\exclusions.md"):
             with self.subTest(where=where):
                 root = self.tmp / ("module-" + where.replace("/", "_").replace(":", "_"))
                 root.mkdir()

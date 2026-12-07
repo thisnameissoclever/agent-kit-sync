@@ -696,6 +696,11 @@ class Engine:
             path = Path(entry["path"])
             current = read_or_none(path)
             module, item = item_key.split("/", 1)
+            if current is None and entry.get("fixed_place") and not path.parent.is_dir():
+                # Its folder is gone (a moved or unmounted projects folder), so nobody deleted the file. Forget the copy:
+                # the plan then writes the file again where the projects folder is now, checking for a collision there.
+                self.index.drop_copy(copy_key)
+                continue
             if current is None:
                 if not self._disabled_here(item_key):  # Install removes a disabled item's copies; a missing one is no deletion.
                     changes.append(LocalChange("delete", item_key, module, item, entry["app"], copy_key, path))
@@ -3203,7 +3208,7 @@ class Engine:
     def _copy_entry(self, copy: Copy) -> dict:
         return {"path": str(copy.path), "app": copy.app, "item_key": f"{copy.module}/{copy.item}", "kind": copy.kind,
                 "source_rel": copy.source_rel, "render_kind": copy.render_kind, "hash": sha256(copy.data),
-                "executable": copy.executable, "local": copy.local, "sig": None}
+                "executable": copy.executable, "local": copy.local, "sig": None, **({"fixed_place": True} if copy.fixed_place else {})}
 
     def _collisions(self, wanted: Dict[str, Copy]) -> Set[str]:
         """App items whose destination holds a file the tool did not write."""

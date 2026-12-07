@@ -67,25 +67,28 @@ def provision(projects) -> Provisioned:
             result.errors.append(f"{folder}: {error}")
             return result
     commitments = state / "commitments.md"
-    if not os.path.lexists(commitments):
+    if os.path.lexists(commitments):
+        if not commitments.is_file():
+            result.errors.append(f"{commitments} exists but is not a readable file (a folder or a link to nothing?); agent-kit-sync left it as it is")
+        return result
+    try:
+        # Exclusive create: a file that appears between the check and the write is never replaced.
+        descriptor = os.open(commitments, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    except FileExistsError:
+        return result
+    except OSError as error:
+        result.errors.append(f"{commitments}: {error}")
+        return result
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(STARTER_COMMITMENTS)
+    except OSError as error:
+        # This call made the file, so a partial one is removed; the next sync then writes it again.
         try:
-            # Exclusive create: a file that appears between the check and the write is never replaced.
-            descriptor = os.open(commitments, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
-        except FileExistsError:
-            return result
-        except OSError as error:
-            result.errors.append(f"{commitments}: {error}")
-            return result
-        try:
-            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-                handle.write(STARTER_COMMITMENTS)
-        except OSError as error:
-            # This call made the file, so a partial one is removed; the next sync then writes it again.
-            try:
-                os.unlink(commitments)
-            except OSError:
-                pass
-            result.errors.append(f"{commitments}: {error}")
-            return result
-        result.created.append(commitments)
+            os.unlink(commitments)
+        except OSError:
+            pass
+        result.errors.append(f"{commitments}: {error}")
+        return result
+    result.created.append(commitments)
     return result

@@ -163,8 +163,8 @@ def _check_files(module: Module, tree=None) -> None:
             rel = item.data.get("path")
         if item.kind == "file" and "projects_path" in item.data:
             where = item.data["projects_path"]
-            if not safe_rel(where) or where.replace("\\", "/").endswith("/"):
-                raise ConfigError(f"module {module.name}: file {item.name} has a projects_path that is not a file path inside the projects folder")
+            if not safe_rel(where) or "\\" in where or where.endswith("/"):
+                raise ConfigError(f"module {module.name}: file {item.name} has a projects_path that is not a file path inside the projects folder; write it with forward slashes")
             if isinstance(item.data.get("path"), str) and (tree.files(item.data["path"]) if tree is not None else (module.root / item.data["path"]).is_dir()):
                 raise ConfigError(f"module {module.name}: file {item.name} sets projects_path, but {item.data['path']} is a folder; name a single file")
         if item.kind == "setting":
