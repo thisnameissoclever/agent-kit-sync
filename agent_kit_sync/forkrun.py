@@ -56,11 +56,17 @@ def _exit_code(error: SystemExit) -> int:
 
 
 def _stdin_errors(env: dict) -> str:
-    """Python's own choice for sys.stdin and sys.stdout: the handler after the colon in PYTHONIOENCODING, else
-    surrogateescape in the C locale or UTF-8 mode, else strict."""
-    named = env.get("PYTHONIOENCODING", "").partition(":")[2]
-    if named:
-        return named
+    """Python's own choice for sys.stdin and sys.stdout.
+
+    The handler after the colon in PYTHONIOENCODING wins. When PYTHONIOENCODING names an encoding with no
+    handler, CPython uses strict. Only when it names no encoding does the choice fall back to surrogateescape
+    (UTF-8 mode, or the C locale as the dispatcher sees it) or else strict.
+    """
+    encoding, _colon, handler = env.get("PYTHONIOENCODING", "").partition(":")
+    if handler:
+        return handler
+    if encoding:
+        return "strict"
     if env.get("PYTHONUTF8") == "1":
         return "surrogateescape"
     return getattr(sys.__stdin__, "errors", None) or "strict"

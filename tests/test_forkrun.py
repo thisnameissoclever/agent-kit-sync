@@ -258,6 +258,18 @@ class UnderTheRealDispatcherTests(ForkTestCase):
                 forked, plain = self.both(body, data=b"a\xffb", env={"PYTHONIOENCODING": setting})
                 self.assertEqual(forked, plain)
 
+    def test_an_encoding_without_a_handler_in_pythonioencoding_means_strict(self):
+        body = "import sys\ndata = sys.stdin.read()\nsys.stdout.write(ascii(data) + sys.stdin.errors + sys.stdout.errors)\n"
+        for setting in ("utf-8", "latin-1", "utf-8:"):
+            for extra in ({}, {"PYTHONUTF8": "1"}, {"LC_ALL": "C"}):
+                with self.subTest(setting=setting, extra=extra):
+                    forked, plain = self.both(body, data=b"a\xffb", env=dict(extra, PYTHONIOENCODING=setting))
+                    # utf-8 crashes on the bad byte in both runs; the traceback text differs by design.
+                    self.assertEqual(forked[:2], plain[:2])
+                    if plain[0] == 0:
+                        self.assertEqual(forked, plain)
+                        self.assertIn(b"strictstrict", bytes.fromhex(forked[1]))
+
     def test_a_hook_that_closes_its_outputs_still_receives_all_its_input(self):
         body = """
             import os, sys
