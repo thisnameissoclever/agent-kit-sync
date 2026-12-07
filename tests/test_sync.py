@@ -1424,6 +1424,21 @@ class HookStagingTests(TwoMachines):
         self.assertNotIn("from helper", self.installed(a, "guard.py").read_text())
         self.assertTrue([alert for alert in engine.alerts.open() if alert["key"] == "tests:guards/guard"])
 
+    def test_test_command_exits_with_its_own_status_when_a_test_only_timed_out(self):
+        self.base()
+        a = self.machine("a")
+        a.sync()
+        from unittest import mock
+        from agent_kit_sync import testing
+        import contextlib, io
+        for outcome, expected, label in (("passed", 0, "passed: guards/"), (testing.TIMED_OUT, testing.EXIT_TIMED_OUT, "timed out: guards/"), ("failed", 1, "failed: guards/")):
+            out = io.StringIO()
+            with a.env(), contextlib.redirect_stdout(out), mock.patch.object(testing, "run_test", return_value=(outcome, "timed out under load: 45")):
+                code = testing.run_module_tests(a.layout, "guards")
+            self.assertEqual(code, expected, out.getvalue())
+            self.assertIn(label, out.getvalue())
+        self.assertNotEqual(testing.EXIT_TIMED_OUT, 1)
+
     def test_test_command_and_push_check_use_only_declared_files(self):
         self.base()
         a = self.machine("a")

@@ -8,10 +8,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 TEST_SECONDS = 180
+LOAD_WAIT_SECONDS = 300     # The longest a timed-out test waits for the machine's load to fall before it runs again.
+LOAD_POLL_SECONDS = 5
+TIMED_OUT = "timed-out"     # A test that ran past TEST_SECONDS twice while the load was high or unknown.
+EXIT_TIMED_OUT = 3          # What `agent-kit-sync test` exits with when no test failed and some timed out.
 HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
 
 
@@ -33,10 +38,12 @@ def runner(path: Path) -> Optional[List[str]]:
 
 
 def run_test(module_root: Path, rel: str) -> Tuple[str, str]:
-    """Return (result, detail), where result is passed or failed.
+    """Return (result, detail), where result is passed, failed, or TIMED_OUT.
 
     A test that cannot run here, because this machine lacks its runtime, fails: an unchecked
-    hook must not count as a checked one.
+    hook must not count as a checked one. A test that runs past TEST_SECONDS is run once more after the
+    machine's load falls; a nonzero exit is never run again. A test that times out twice while the load
+    is high or unknown is TIMED_OUT, which never counts as a pass.
     """
     path = module_root / rel
     if not path.is_file():
@@ -48,13 +55,59 @@ def run_test(module_root: Path, rel: str) -> Tuple[str, str]:
         if path.suffix == ".sh":
             return "failed", "did not run: this machine has no bash"
         return "failed", f"did not run: agent-kit-sync runs tests written in Python (.py), JavaScript (.mjs, .js, .cjs), or bash (.sh), not {path.suffix or 'a file with no suffix'}"
-    with tempfile.TemporaryDirectory(prefix="aks-test-home-") as home:
-        try:
-            result = processes.run(cmd, cwd=str(path.parent), env=isolated_env(Path(home)), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_SECONDS)
-        except subprocess.TimeoutExpired:
-            return "failed", f"took longer than {TEST_SECONDS} seconds"
-    out = result.stdout.decode("utf-8", "replace")
-    return ("passed" if result.returncode == 0 else "failed"), out[-1500:]
+    loads: List[Optional[float]] = []
+    for attempt in (1, 2):
+        with tempfile.TemporaryDirectory(prefix="aks-test-home-") as home:
+            try:
+                result = processes.run(cmd, cwd=str(path.parent), env=isolated_env(Path(home)), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_SECONDS)
+            except subprocess.TimeoutExpired:
+                loads.append(load_average())
+                if attempt == 1:
+                    wait_for_load(loads[0])
+                continue
+        out = result.stdout.decode("utf-8", "replace")
+        return ("passed" if result.returncode == 0 else "failed"), out[-1500:]
+    return _timed_out_twice(loads)
+
+
+def load_average() -> Optional[float]:
+    """The machine's 1-minute load average, or None where the system does not report one (Windows)."""
+    try:
+        return os.getloadavg()[0]
+    except (AttributeError, OSError):
+        return None
+
+
+def wait_for_load(load: Optional[float]) -> Optional[float]:
+    """Wait until the 1-minute load average is at or below the core count, or LOAD_WAIT_SECONDS pass.
+
+    `load` is the reading just taken. Returns without waiting when it is already low or unknown.
+    """
+    cores = os.cpu_count() or 1
+    deadline = time.monotonic() + LOAD_WAIT_SECONDS
+    while load is not None and load > cores and time.monotonic() < deadline:
+        time.sleep(LOAD_POLL_SECONDS)
+        load = load_average()
+    return load
+
+
+def _timed_out_twice(loads: List[Optional[float]]) -> Tuple[str, str]:
+    """Classify a test that ran past TEST_SECONDS on both launches.
+
+    A busy machine at the second timeout explains it, so the result is TIMED_OUT. A load at or below the
+    core count then does not explain it, even if the machine was busy at the first timeout, so the test
+    failed. Where the system gives no reading at the second timeout, nothing says why the test was slow, so
+    the result is TIMED_OUT and the detail says that.
+    """
+    cores = os.cpu_count() or 1
+    twice = f"took longer than {TEST_SECONDS} seconds on both launches"
+    last = loads[-1]
+    if last is None:
+        return TIMED_OUT, f"timed out: {twice}, and the system gave no load average at the second timeout, so the cause is unknown"
+    seen = " and ".join(f"{load:.1f}" for load in loads if load is not None)
+    if last > cores:
+        return TIMED_OUT, f"timed out under load: {twice}; the 1-minute load average was {seen} on {cores} cores"
+    return "failed", f"{twice}, and the 1-minute load average was {last:.1f} on {cores} cores at the second timeout, so the load does not explain it"
 
 
 class Stage:
@@ -141,8 +194,8 @@ def run_staged_tests(layout, machine, module, modules, item, tree_for, prefix="a
         _stage_own_tests(stage, module, item, tree_for)
         for rel in item.data.get("tests", []):
             result, detail = run_test(stage, rel)
-            if result == "failed":
-                return f"{rel}: {detail.strip().splitlines()[-1] if detail.strip() else 'failed'}"
+            if result != "passed":
+                return f"{rel}: {detail.strip().splitlines()[-1] if detail.strip() else result}"
     return None
 
 
@@ -169,6 +222,7 @@ def run_module_tests(layout, only: Optional[str] = None) -> int:
         return 1
     held_items = {e.get("item_key") for e in Held(layout).all() if e["kind"] in ("new-item", "incoming")}
     failures = 0
+    timeouts = 0
     for module in modules:
         if only and module.name != only:
             continue
@@ -213,10 +267,15 @@ def run_module_tests(layout, only: Optional[str] = None) -> int:
                 _stage_own_tests(stage, module, item, tree_for)
                 for rel in item.data.get("tests", []):
                     result, detail = run_test(stage, rel)
-                    sys.stdout.write(f"{result}: {module.name}/{rel}\n")
-                    if result == "failed":
-                        failures += 1
+                    sys.stdout.write(f"{'timed out' if result == TIMED_OUT else result}: {module.name}/{rel}\n")
+                    if result != "passed":
+                        if result == TIMED_OUT:
+                            timeouts += 1
+                        else:
+                            failures += 1
                         sys.stdout.write("  " + detail.strip().replace("\n", "\n  ") + "\n")
     label = checks.SYSTEM_LABELS.get(os_name(), os_name())
     sys.stdout.write(f"Tests ran on {label} only. Every other machine runs a hook's tests again before it installs a new or changed version, and keeps the hook off with an alert if they fail there.\n")
-    return 1 if failures else 0
+    if failures:
+        return 1
+    return EXIT_TIMED_OUT if timeouts else 0
