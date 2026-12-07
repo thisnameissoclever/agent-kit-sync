@@ -29,6 +29,14 @@ HOOK_MODULE = """
     on_failure = "open"
 
     [[hooks]]
+    name = "z-forked"
+    file = "hooks/forked.py"
+    tests = ["tests/test_pass.py"]
+    events = ["session_start"]
+    protocol = "native"
+    fork = true
+
+    [[hooks]]
     name = "kit-ctx"
     file = "hooks/kit_ctx.py"
     tests = ["tests/test_pass.py"]
@@ -56,6 +64,12 @@ KIT_CTX = """
     import json, sys
     data = json.load(sys.stdin)
     print(json.dumps({"decision": "allow", "agent_context": "app=" + data["app"]}))
+"""
+
+# Prints sys.flags.isolated: 1 in a forked copy of the dispatcher (which runs with -I), 0 in a fresh interpreter.
+FORKED = """
+    import sys
+    print("isolated=%d" % sys.flags.isolated)
 """
 
 CRASH = """
@@ -524,6 +538,7 @@ class InstalledToolTests(TwoMachines):
             "modules/guards/hooks/no_rm.py": NO_RM,
             "modules/guards/hooks/kit_ctx.py": KIT_CTX,
             "modules/guards/hooks/crash.py": CRASH,
+            "modules/guards/hooks/forked.py": FORKED,
             "modules/guards/tests/test_pass.py": "import sys\nsys.exit(0)\n",
         })
         self.a = self.machine("a")
@@ -597,6 +612,18 @@ class InstalledToolTests(TwoMachines):
         payload = json.dumps({"session_id": "s3", "prompt": "hi"}).encode()
         out = json.loads(self.cli("hook", "claude", "user_prompt", stdin=payload).stdout)
         self.assertEqual(out["decision"], "block")
+
+    def test_a_hook_that_opts_in_runs_forked_through_the_launcher(self):
+        self.install()
+        index = json.loads((self.a.layout.state / "index.json").read_text(encoding="utf-8"))
+        by_name = {h["name"]: h for h in index["hooks"]}
+        self.assertIs(by_name["z-forked"]["fork"], True)
+        self.assertNotIn("fork", by_name["no-rm"])
+        payload = json.dumps({"session_id": "f1", "hook_event_name": "SessionStart"}).encode()
+        for setting, expected in (({}, "isolated=1" if hasattr(os, "fork") and os.name != "nt" else "isolated=0"), ({"AGENT_KIT_SYNC_NO_FORK": "1"}, "isolated=0")):
+            with self.subTest(setting=setting):
+                out = json.loads(self.cli("hook", "claude", "session_start", stdin=payload, extra_env=setting).stdout)
+                self.assertIn(expected, out["hookSpecificOutput"]["additionalContext"].split())
 
     @unittest.skipUnless(os.name == "nt" and powershell_program() and bash_program(), "Windows with Git Bash and PowerShell only")
     def test_windows_entries_run_in_claude_code_and_cursor(self):
@@ -672,7 +699,7 @@ class InstalledToolTests(TwoMachines):
         self.install()
         result = self.cli("status")
         self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertIn("hooks: 3", result.stdout.decode())
+        self.assertIn("hooks: 4", result.stdout.decode())
         result = self.cli("doctor")
         self.assertIn("Codex has not approved", result.stdout.decode())
 

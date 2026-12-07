@@ -5,7 +5,7 @@ the index directly. Everything slow, such as a sync run, happens in a detached p
 """
 
 from __future__ import annotations
-from . import processes
+from . import forkrun, processes
 
 import json
 import os
@@ -125,8 +125,18 @@ def run_one(hook: dict, app: str, event: str, raw: bytes, payload: dict, env: di
     if not os.path.isfile(path):
         # Python exits 2 when its script is missing, which would read as the hook blocking the action.
         return {"hook": hook, "code": None, "stdout": b"", "stderr": f"its file {path} is missing".encode("utf-8"), "seconds": 0.0}
+    cwd = payload.get("cwd") or None
     try:
-        result = processes.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=hook.get("timeout", 10), env=env, cwd=payload.get("cwd") or None)
+        result = None
+        if hook.get("fork") is True and runtime == "python" and forkrun.available() and (cwd is None or os.path.isdir(cwd)):
+            # A forked copy of this process skips the interpreter start; a failed fork, or a missing
+            # folder (whose error text the subprocess path words), takes the subprocess path below.
+            try:
+                result = forkrun.run(path, args, data, env, cwd, hook.get("timeout", 10))
+            except forkrun.ForkUnavailable:
+                result = None
+        if result is None:
+            result = processes.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=hook.get("timeout", 10), env=env, cwd=cwd)
         return {"hook": hook, "code": result.returncode, "stdout": result.stdout, "stderr": result.stderr, "seconds": time.monotonic() - started}
     except subprocess.TimeoutExpired:
         return {"hook": hook, "code": None, "stdout": b"", "stderr": b"timed out", "timeout": True, "seconds": time.monotonic() - started}
