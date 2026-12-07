@@ -1851,8 +1851,8 @@ class Engine:
                     for rel in item.data["tests"]:
                         result, detail = run_test(module.root, rel)
                         if result != "passed":
-                            last = detail.strip().splitlines()[-1] if detail.strip() else result
-                            problem = f"{item.key}: {rel} failed: {last}" if result == "failed" else f"{item.key}: {rel}: {last}"
+                            detail = detail.strip() or result
+                            problem = f"{item.key}: {rel} failed: {detail}" if result == "failed" else f"{item.key}: {rel}: {detail}"
                             break
                 if problem is None:
                     continue
@@ -2453,7 +2453,7 @@ class Engine:
                 if item.key in self._retest:
                     failures[item.key] = failure
         for name, failure in held_back.items():
-            self.alerts.raise_(f"tests:{name}", f"agent-kit-sync kept module {name} at the version this machine has, because with the new version of the module an installed hook of it fails its tests here. The next sync tries again. {failure[:300]}", "agent-kit-sync test")
+            self.alerts.raise_(f"tests:{name}", f"agent-kit-sync kept module {name} at the version this machine has, because with the new version of the module an installed hook of it fails its tests here. The next sync tries again. {failure}", "agent-kit-sync test")
         for alert in self.alerts.open():
             key = alert.get("key", "")
             if key.startswith("tests:") and "/" not in key and key[len("tests:"):] not in set(held_back) | self.unread:
@@ -2470,14 +2470,14 @@ class Engine:
                 if module.name in held_back:
                     self.alerts.close(f"tests:{item.key}")  # The module alert says why.
                 else:
-                    self.alerts.raise_(f"tests:{item.key}", f"The installed hook {item.key} fails its tests on this machine with the files it has now. {failure[:300]}", "agent-kit-sync test")
+                    self.alerts.raise_(f"tests:{item.key}", f"The installed hook {item.key} fails its tests on this machine with the files it has now. {failure}", "agent-kit-sync test")
                 continue
             left_out = sorted(i.key for i in module.items if i.key != item.key and not any(k.key == i.key for k in effective.items))
             note = f" This machine does not install these items from its module yet: {', '.join(left_out)}." if left_out else ""
             if old_commit is None:
-                message = f"agent-kit-sync did not install the new hook {item.key} on this machine, because it failed its tests here.{note} {failure[:300]}"
+                message = f"agent-kit-sync did not install the new hook {item.key} on this machine, because it failed its tests here.{note} {failure}"
             else:
-                message = f"An incoming change to {item.key} failed its tests on this machine, so this machine keeps the earlier version.{note} {failure[:300]}"
+                message = f"An incoming change to {item.key} failed its tests on this machine, so this machine keeps the earlier version.{note} {failure}"
             self.alerts.raise_(f"tests:{item.key}", message, "agent-kit-sync test")
 
     def _installed_tests_pass(self, module: Module, item: Item) -> bool:

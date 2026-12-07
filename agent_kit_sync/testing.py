@@ -4,6 +4,7 @@ from __future__ import annotations
 from . import processes
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -18,6 +19,32 @@ LOAD_POLL_SECONDS = 5
 TIMED_OUT = "timed-out"     # A test that ran past TEST_SECONDS twice while the load was high or unknown.
 EXIT_TIMED_OUT = 3          # What `agent-kit-sync test` exits with when no test failed and some timed out.
 HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+TEST_DETAIL_LINE_CHARS = 116
+
+
+def _output_excerpt(output: Optional[bytes], *, progress: bool = False) -> str:
+    lines = [line.strip() for line in (output or b"").decode("utf-8", "replace").splitlines()]
+    if progress:
+        selected = [line for line in lines if line and any(c.isalnum() for c in line)][-2:]
+    else:
+        # Prefer test names and assertions over stack frames, runtimes, and summary counters.
+        headings = re.compile(r"^(?:not ok\b|✖\s|[✕×]\s|FAIL:|ERROR:|(?:\w+\.)*\w*(?:Error|Exception)(?: \[\w+\])?\s*:)")
+        selected = []
+        for i, line in enumerate(lines):
+            if headings.match(line):
+                selected.append(line)
+            elif line.startswith("error: "):
+                message = line.removeprefix("error: ")
+                if message in ("|", "|-", "|+", ">", ">-", ">+"):
+                    message = next((part for part in lines[i + 1:] if part), "")
+                if message:
+                    selected.append(message)
+            if len(selected) == 3:
+                break
+        if not selected:
+            selected = [line for line in lines if any(c.isalnum() for c in line)][-2:]
+    return " | ".join(line if len(line) <= TEST_DETAIL_LINE_CHARS else line[:TEST_DETAIL_LINE_CHARS - 3] + "..."
+                      for line in selected)
 
 
 def isolated_env(home: Path) -> dict:
@@ -37,7 +64,7 @@ def runner(path: Path) -> Optional[List[str]]:
     return None
 
 
-def run_test(module_root: Path, rel: str) -> Tuple[str, str]:
+def run_test(module_root: Path, rel: str, *, include_tail: bool = False) -> Tuple[str, str]:
     """Return (result, detail), where result is passed, failed, or TIMED_OUT.
 
     A test that cannot run here, because this machine lacks its runtime, fails: an unchecked
@@ -56,18 +83,29 @@ def run_test(module_root: Path, rel: str) -> Tuple[str, str]:
             return "failed", "did not run: this machine has no bash"
         return "failed", f"did not run: agent-kit-sync runs tests written in Python (.py), JavaScript (.mjs, .js, .cjs), or bash (.sh), not {path.suffix or 'a file with no suffix'}"
     loads: List[Optional[float]] = []
+    last_progress = ""
     for attempt in (1, 2):
         with tempfile.TemporaryDirectory(prefix="aks-test-home-") as home:
             try:
                 result = processes.run(cmd, cwd=str(path.parent), env=isolated_env(Path(home)), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=TEST_SECONDS)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as error:
+                progress = _output_excerpt(error.output, progress=True)
+                if progress:
+                    last_progress = f"Last output from launch {attempt}: {progress}"
                 loads.append(load_average())
                 if attempt == 1:
                     wait_for_load(loads[0])
                 continue
-        out = result.stdout.decode("utf-8", "replace")
-        return ("passed" if result.returncode == 0 else "failed"), out[-1500:]
-    return _timed_out_twice(loads)
+        if result.returncode == 0:
+            return "passed", result.stdout.decode("utf-8", "replace")[-1500:]
+        excerpt = _output_excerpt(result.stdout) or f"test exited with status {result.returncode} without diagnostic output"
+        if include_tail:
+            tail = result.stdout[-1500:].decode("utf-8", "replace").strip()
+            if tail and tail != excerpt:
+                excerpt += "\n" + tail
+        return "failed", excerpt
+    status, detail = _timed_out_twice(loads)
+    return status, f"{detail}. {last_progress or 'No test output was captured.'}"
 
 
 def load_average() -> Optional[float]:
@@ -195,7 +233,7 @@ def run_staged_tests(layout, machine, module, modules, item, tree_for, prefix="a
         for rel in item.data.get("tests", []):
             result, detail = run_test(stage, rel)
             if result != "passed":
-                return f"{rel}: {detail.strip().splitlines()[-1] if detail.strip() else result}"
+                return f"{rel}: {detail.strip() or result}"
     return None
 
 
@@ -266,7 +304,7 @@ def run_module_tests(layout, only: Optional[str] = None) -> int:
                     continue
                 _stage_own_tests(stage, module, item, tree_for)
                 for rel in item.data.get("tests", []):
-                    result, detail = run_test(stage, rel)
+                    result, detail = run_test(stage, rel, include_tail=True)
                     sys.stdout.write(f"{'timed out' if result == TIMED_OUT else result}: {module.name}/{rel}\n")
                     if result != "passed":
                         if result == TIMED_OUT:
