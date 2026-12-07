@@ -42,8 +42,8 @@ def run_test(module_root: Path, rel: str) -> Tuple[str, str]:
 
     A test that cannot run here, because this machine lacks its runtime, fails: an unchecked
     hook must not count as a checked one. A test that runs past TEST_SECONDS is run once more after the
-    machine's load falls; a nonzero exit is never run again. A test that times out twice on a busy machine
-    is TIMED_OUT, which never counts as a pass.
+    machine's load falls; a nonzero exit is never run again. A test that times out twice while the load
+    is high or unknown is TIMED_OUT, which never counts as a pass.
     """
     path = module_root / rel
     if not path.is_file():
@@ -96,8 +96,8 @@ def _timed_out_twice(loads: List[Optional[float]]) -> Tuple[str, str]:
 
     A busy machine at the second timeout explains it, so the result is TIMED_OUT. A load at or below the
     core count then does not explain it, even if the machine was busy at the first timeout, so the test
-    failed. Where the system reports no load, nothing says why the test was slow, so the result is
-    TIMED_OUT and the detail says that.
+    failed. Where the system gives no reading at the second timeout, nothing says why the test was slow, so
+    the result is TIMED_OUT and the detail says that.
     """
     cores = os.cpu_count() or 1
     twice = f"took longer than {TEST_SECONDS} seconds on both launches"
