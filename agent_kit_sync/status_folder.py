@@ -31,7 +31,7 @@ class Provisioned:
 def provision(projects) -> Provisioned:
     """Make `<projects>/_status/state` and a starter `commitments.md`, leaving anything present as it is.
 
-    Creates a missing projects folder only when its parent exists. Reports `<projects>/status` when it exists and leaves it alone.
+    Creates a missing projects folder only when its parent exists, and reports an error otherwise. Reports `<projects>/status` when it exists and leaves it alone.
     """
     result = Provisioned()
     if projects is None:
@@ -42,6 +42,7 @@ def provision(projects) -> Provisioned:
             # Create only the projects folder itself, and only inside a parent that exists, so an
             # unmounted drive or volume is never filled with a new tree.
             if not projects.parent.is_dir():
+                result.errors.append(f"{projects} does not exist, and neither does its parent folder (an unmounted drive or volume?), so nothing was created")
                 return result
             projects.mkdir()
             result.created.append(projects)
@@ -75,7 +76,16 @@ def provision(projects) -> Provisioned:
         except OSError as error:
             result.errors.append(f"{commitments}: {error}")
             return result
-        with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(STARTER_COMMITMENTS)
+        try:
+            with os.fdopen(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(STARTER_COMMITMENTS)
+        except OSError as error:
+            # This call made the file, so a partial one is removed; the next sync then writes it again.
+            try:
+                os.unlink(commitments)
+            except OSError:
+                pass
+            result.errors.append(f"{commitments}: {error}")
+            return result
         result.created.append(commitments)
     return result

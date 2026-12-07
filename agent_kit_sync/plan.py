@@ -699,7 +699,7 @@ class Planner:
                 data = raw
             data, local = self._overridden(module, item, data, len(targets) == 1)
             plan.copies.append(Copy(
-                key=f"kit|{item.key}|{source_rel}", app="kit", module=module.name, item=item.name, kind="file",
+                key=f"kit|{item.key}|" + ("projects:" + item.data["projects_path"] if "projects_path" in item.data else source_rel), app="kit", module=module.name, item=item.name, kind="file",
                 path=self.machine.projects / Path(*PurePosixPath(item.data["projects_path"]).parts) if "projects_path" in item.data else base / Path(*PurePosixPath(source_rel).parts),
                 source_rel=source_rel, data=data,
                 executable=executable, render_kind=("override-" + local + "-" + kind) if local else kind, code=is_code_path(source_rel, "file", raw, executable), local=module.local,

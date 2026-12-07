@@ -1,7 +1,9 @@
 """Sync creates the projects folder's `_status` folders, and a files item can keep one file there."""
 
+import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from dataclasses import replace
 
@@ -55,7 +57,9 @@ class ProvisionTests(unittest.TestCase):
         self.assertTrue((fresh / "_status/state/commitments.md").is_file())
         missing = self.tmp / "NotMounted" / "Projects"
         result = status_folder.provision(missing)
-        self.assertEqual((result.created, result.errors), ([], []))
+        self.assertEqual(result.created, [])
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn(str(missing), result.errors[0])
         self.assertFalse(missing.parent.exists())
         self.assertEqual(status_folder.provision(None).created, [])
 
@@ -68,6 +72,27 @@ class ProvisionTests(unittest.TestCase):
         self.assertEqual(result.retired_name_found, [old])
         self.assertEqual(sorted(str(path.relative_to(old)) for path in old.rglob("*")), before)
         self.assertEqual((old / "state/commitments.md").read_bytes(), b"old data")
+        self.assertTrue((self.projects / "_status/state/commitments.md").is_file())
+
+    def test_a_failed_starter_write_is_reported_and_leaves_no_partial_file(self):
+        real_fdopen = os.fdopen
+
+        class FullDisk:
+            def __init__(self, handle):
+                self.handle = handle
+            def __enter__(self):
+                return self
+            def __exit__(self, *details):
+                self.handle.close()
+            def write(self, text):
+                raise OSError("No space left on device")
+
+        with mock.patch("agent_kit_sync.status_folder.os.fdopen", lambda *args, **kwargs: FullDisk(real_fdopen(*args, **kwargs))):
+            result = status_folder.provision(self.projects)
+        self.assertEqual(len(result.errors), 1)
+        self.assertIn("commitments.md", result.errors[0])
+        self.assertFalse((self.projects / "_status/state/commitments.md").exists())
+        self.assertEqual(status_folder.provision(self.projects).errors, [])
         self.assertTrue((self.projects / "_status/state/commitments.md").is_file())
 
     def test_reports_a_file_where_a_folder_belongs(self):
@@ -132,6 +157,24 @@ class SyncTests(TwoMachines):
         a.write(target, "My own list\n")
         a.sync()
         self.assertEqual(target.read_text(), "My own list\n")
+
+    def test_adding_projects_path_to_an_installed_item_checks_the_new_place_for_a_collision(self):
+        self.seed_files({
+            "kit.toml": 'format = 1\n\n[[modules]]\nname = "status"\n',
+            "modules/status/module.toml": '[[files]]\nname = "exclusions"\npath = "exclusions.md"\n',
+            "modules/status/exclusions.md": "Excluded: example\n",
+        })
+        a = self.machine("a")
+        a.sync()
+        installed = a.layout.installed / "status" / "exclusions.md"
+        self.assertTrue(installed.is_file())
+        own = a.home / "Projects/_status/exclusions.md"
+        a.write(own, "My own list\n")
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE}, message="Keep the file in the projects folder")
+        engine, _report = a.sync()
+        self.assertEqual(own.read_text(), "My own list\n")
+        self.assertIn("collision", [entry["kind"] for entry in engine.held.all()])
+        self.assertFalse(installed.exists())
 
     def test_local_edit_is_carried_back_and_reaches_the_other_machine(self):
         self.config()
