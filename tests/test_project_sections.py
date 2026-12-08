@@ -1,0 +1,682 @@
+"""Sections meant for named repositories are read from `[[project_sections]]` and installed as private copies.
+
+A scoped section installs nothing into any instruction file, rule file, or checkout. It installs one copy per registering
+profile and rendering app under the kit folder, and only while a repository it names is on the machine. A name whose checkout
+looks lost keeps its copy until the loss is confirmed against what the last sync accepted.
+"""
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+from support import ROOT, TwoMachines, git, remove_tree
+
+from agent_kit_sync import model, processes, project_scope, toml
+from agent_kit_sync.engine import Engine, fields_digest, item_fingerprint, module_fields
+from agent_kit_sync.model import ConfigError, load_module
+from agent_kit_sync.plan import Planner, scoped_routes
+from agent_kit_sync.tree import Tree
+
+KIT = 'format = 2\n[[modules]]\nname = "sample-rules"\n'
+DEFAULT = 'projects = ["sample-app", "sample-backend"]\n'
+EMULATOR = '[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n'
+RELEASE = '[[project_sections]]\nname = "release"\nfile = "sections/release.md"\nprojects = ["sample-backend"]\n'
+PLAIN = '[[sections]]\nname = "plain"\nfile = "sections/plain.md"\n'
+FILES = {
+    "modules/sample-rules/sections/emulator.md": "Shut the emulator down before you finish.\n",
+    "modules/sample-rules/sections/release.md": "Tag the release from the backend repository.\n",
+    "modules/sample-rules/sections/plain.md": "Write plainly.\n",
+}
+ALL_APPLY = {"new_items": "apply", "code_changes": "apply", "other_changes": "apply", "outgoing": "push"}
+APPS = ("claude", "codex")
+
+
+def make_repo(path, *args) -> Path:
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    git(None, "init", "-q", "-b", "main", *args, str(path))
+    git(path, "commit", "-q", "--allow-empty", "-m", "first")
+    return Path(path)
+
+
+def module_text(root: Path, body: str) -> model.Module:
+    folder = root / "module"
+    (folder / "sections").mkdir(parents=True, exist_ok=True)
+    (folder / "sections" / "one.md").write_text("one\n", encoding="utf-8")
+    (folder / "sections" / "two.md").write_text("two\n", encoding="utf-8")
+    (folder / "module.toml").write_text(body, encoding="utf-8")
+    return load_module(folder, "sample-rules", local=True)
+
+
+
+class SchemaTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="aks-schema-"))
+        self.addCleanup(remove_tree, self.tmp)
+
+    def load(self, body):
+        return module_text(self.tmp, body)
+
+    def rejected(self, body, *words):
+        with self.assertRaises(ConfigError) as caught:
+            self.load(body)
+        for word in words:
+            self.assertIn(word, str(caught.exception))
+
+    def test_a_section_takes_the_module_list_or_narrows_it(self):
+        module = self.load(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n'
+                           '[[project_sections]]\nname = "two"\nfile = "sections/two.md"\nprojects = ["sample-backend"]\n')
+        one, two = module.items
+        self.assertEqual((one.kind, one.scoped, one.projects, one.table), ("section", True, None, "project_sections"))
+        self.assertEqual((two.scoped, two.projects), (True, ["sample-backend"]))
+        self.assertEqual(module.projects, ["sample-app", "sample-backend"])
+        planner = Planner.__new__(Planner)
+        self.assertEqual(Planner.projects_of(planner, module, one), ["sample-app", "sample-backend"])
+        self.assertEqual(Planner.projects_of(planner, module, two), ["sample-backend"])
+
+    def test_a_module_without_a_default_gives_each_scoped_section_its_own_list(self):
+        module = self.load('[[sections]]\nname = "one"\nfile = "sections/one.md"\n'
+                           '[[project_sections]]\nname = "two"\nfile = "sections/two.md"\nprojects = ["sample-app"]\n')
+        one, two = module.items
+        self.assertEqual((one.scoped, one.projects, one.table, module.projects), (False, None, "sections", None))
+        self.assertEqual((two.scoped, two.projects), (True, ["sample-app"]))
+        self.rejected('[[project_sections]]\nname = "two"\nfile = "sections/two.md"\n', "names no repositories")
+
+    def test_a_scoped_section_cannot_widen_the_module_list(self):
+        self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/one.md"\nprojects = ["sample-app", "other-app"]\n', "other-app", "narrow")
+
+    def test_ordinary_sections_refuse_a_project_list(self):
+        self.rejected('[[sections]]\nname = "one"\nfile = "sections/one.md"\nprojects = ["sample-app"]\n', "[[project_sections]]", "every project")
+
+    def test_a_module_default_allows_only_scoped_sections(self):
+        self.rejected(DEFAULT + '[[sections]]\nname = "one"\nfile = "sections/one.md"\n', "every item in it must be a [[project_sections]] entry")
+        self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n[[settings]]\napp = "claude"\nkey = "model"\nvalue = "x"\n', "must be a [[project_sections]] entry")
+
+    def test_item_names_stay_unique_across_both_section_tables_and_every_kind(self):
+        self.rejected('[[sections]]\nname = "one"\nfile = "sections/one.md"\n[[project_sections]]\nname = "one"\nfile = "sections/two.md"\nprojects = ["sample-app"]\n', "two sections named one")
+        self.rejected('[[project_sections]]\nname = "one"\nfile = "sections/one.md"\nprojects = ["sample-app"]\n[[skills]]\nname = "one"\ndir = "sections"\n', "both named one")
+
+    def test_project_names_are_literal_distinct_folder_names(self):
+        bad = ('[]', '"sample-app"', '[""]', '["a/b"]', '["a\\\\b"]', '[".."]', '["."]', '["C:"]', '["/abs"]', '["con"]', '["a*"]', '["a?"]', '["a[1]"]',
+               '["trailing "]', '["dot."]', '["sample-app", "sample-app"]', '[1]', '["tab\\there"]', '["nul"]', '["com1"]')
+        for value in bad:
+            with self.subTest(value=value):
+                self.rejected(f'projects = {value}\n[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n', "projects")
+        for value in ('["sample app"]', '["café-backend"]', '["Sample-App", "sample-app"]'):
+            with self.subTest(value=value):
+                module = self.load(f'projects = {value}\n[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n')
+                self.assertEqual(module.projects, toml.loads(f"projects = {value}")["projects"])
+
+    def test_a_scoped_section_needs_its_file(self):
+        self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/missing.md"\n', "missing.md")
+        self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\n', "has no file")
+
+    def test_a_module_with_only_global_items_loads_as_before(self):
+        module = self.load('[[sections]]\nname = "one"\nfile = "sections/one.md"\n[[sections]]\nname = "two"\nfile = "sections/two.md"\n')
+        self.assertEqual([(item.scoped, item.projects, item.table) for item in module.items], [(False, None, "sections")] * 2)
+        self.assertIsNone(module.projects)
+
+    def test_module_fields_and_fingerprints_of_global_items_keep_their_old_values(self):
+        module = self.load('[[sections]]\nname = "one"\nfile = "sections/one.md"\n')
+        self.assertEqual(module_fields(module), {"apps": "default", "requires": {}})
+        old = hashlib.sha256(json.dumps({"apps": "default", "requires": {}}, sort_keys=True).encode("utf-8")).hexdigest()
+        self.assertEqual(fields_digest(module_fields(module)), old)
+        item = module.items[0]
+        tree = Tree(module.root)
+        expected = hashlib.sha256(json.dumps(item.data, sort_keys=True, default=str).encode("utf-8"))
+        for rel in ("sections/one.md",):
+            expected.update(rel.encode("utf-8") + b"\0" + b"one\n" + (b"\1" if tree.executable(rel) else b"\0"))
+        self.assertEqual(item_fingerprint(module, item, tree), expected.hexdigest())
+
+    def test_the_table_and_the_repositories_are_part_of_a_scoped_fingerprint(self):
+        scoped = self.load(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n')
+        narrower = self.load('projects = ["sample-app"]\n[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n')
+        own = self.load('[[project_sections]]\nname = "one"\nfile = "sections/one.md"\nprojects = ["sample-app", "sample-backend"]\n')
+        global_ = self.load('[[sections]]\nname = "one"\nfile = "sections/one.md"\n')
+        tree = Tree(scoped.root)
+        prints = {name: item_fingerprint(m, m.items[0], tree) for name, m in (("scoped", scoped), ("narrower", narrower), ("own", own), ("global", global_))}
+        self.assertEqual(len(set(prints.values())), 4)
+        self.assertNotEqual(prints["scoped"], prints["global"])
+        self.assertNotEqual(prints["scoped"], prints["narrower"])
+        self.assertNotEqual(fields_digest(module_fields(scoped)), fields_digest(module_fields(narrower)))
+        self.assertEqual(module_fields(scoped)["projects"], ["sample-app", "sample-backend"])
+
+
+class OldReaderTests(TwoMachines):
+    """A tool from before the table existed reads the converted configuration and skips the scoped sections."""
+
+    OLD = "d483204"
+
+    def old_tool(self):
+        listed = processes.run(["git", "-C", str(ROOT), "ls-tree", "-r", "--name-only", self.OLD, "agent_kit_sync"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if listed.returncode != 0:
+            self.skipTest(f"commit {self.OLD} is not in this clone, so the earlier tool cannot be read")
+        target = self.tmp / "old-tool"
+        for rel in listed.stdout.decode().split():
+            shown = processes.run(["git", "-C", str(ROOT), "show", f"{self.OLD}:{rel}"], stdout=subprocess.PIPE, check=True)
+            (target / rel).parent.mkdir(parents=True, exist_ok=True)
+            (target / rel).write_bytes(shown.stdout)
+        return target
+
+    def test_the_earlier_tool_loads_the_configuration_and_skips_scoped_sections(self):
+        old = self.old_tool()
+        config = self.tmp / "config"
+        (config / "modules" / "mixed" / "sections").mkdir(parents=True)
+        (config / "modules" / "scoped" / "sections").mkdir(parents=True)
+        (config / "modules" / "mixed" / "sections" / "plain.md").write_text("plain\n", encoding="utf-8")
+        (config / "modules" / "mixed" / "sections" / "only.md").write_text("only\n", encoding="utf-8")
+        (config / "modules" / "scoped" / "sections" / "only.md").write_text("only\n", encoding="utf-8")
+        (config / "kit.toml").write_text('format = 2\n[[modules]]\nname = "mixed"\n[[modules]]\nname = "scoped"\n', encoding="utf-8")
+        (config / "modules" / "mixed" / "module.toml").write_text(PLAIN + '[[project_sections]]\nname = "only"\nfile = "sections/only.md"\nprojects = ["sample-app"]\n', encoding="utf-8")
+        (config / "modules" / "scoped" / "module.toml").write_text('projects = ["sample-app"]\n[[project_sections]]\nname = "only"\nfile = "sections/only.md"\n', encoding="utf-8")
+        script = ("import sys, json\nfrom pathlib import Path\nfrom agent_kit_sync.model import load_inventory\n"
+                  "inventory = load_inventory(Path(sys.argv[1]))\n"
+                  "print(json.dumps({m.name: [(i.kind, i.name) for i in m.items] for m in inventory.modules}))\n")
+        found = processes.run([sys.executable, "-c", script, str(config)], cwd=str(old), env={**os.environ, "PYTHONPATH": str(old)}, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.assertEqual(found.returncode, 0, found.stderr.decode())
+        self.assertEqual(json.loads(found.stdout.decode()), {"mixed": [["section", "plain"]], "scoped": []})
+
+
+class Case(TwoMachines):
+    def start(self, module_toml, extra=None, kit=KIT):
+        self.seed_files({**FILES, **(extra or {}), "kit.toml": kit, "modules/sample-rules/module.toml": module_toml})
+
+    def change(self, module_toml=None, extra=None, message="change the config"):
+        files = dict(extra or {})
+        if module_toml is not None:
+            files["modules/sample-rules/module.toml"] = module_toml
+        self.seed_files(files, message)
+
+    def machine_with(self, name="a", apps=APPS, **kwargs):
+        machine = self.machine(name, apps=apps, policy=ALL_APPLY, **kwargs)
+        machine.path("Projects").mkdir()
+        return machine
+
+    def repo(self, machine, name):
+        return make_repo(machine.path("Projects", name))
+
+    def installed(self, machine):
+        base = machine.layout.project_sections
+        return sorted(p.relative_to(base).as_posix() for p in base.rglob("*.md")) if base.is_dir() else []
+
+    def profile(self, machine, app):
+        from agent_kit_sync.model import load_machine
+        with machine.env():
+            loaded = load_machine(machine.layout)
+        return project_scope.profile_id(app, loaded.app_homes[app])
+
+    def copy_path(self, machine, app, section, profile_app=None):
+        return machine.layout.project_sections / self.profile(machine, profile_app or app) / app / "sample-rules" / f"{section}.md"
+
+    def index(self, machine):
+        return json.loads((machine.layout.state / "index.json").read_text(encoding="utf-8"))
+
+    def alerts(self, engine):
+        return sorted(alert["key"] for alert in engine.alerts.open())
+
+    def assert_nowhere_else(self, machine):
+        """No instruction file, Cursor rule file, or Antigravity rule names a scoped section's text."""
+        for path in machine.home.rglob("*"):
+            if path.is_file() and ".agent-kit-sync" not in path.relative_to(machine.home).parts and "Projects" not in path.relative_to(machine.home).parts:
+                self.assertNotIn("emulator down", path.read_text(encoding="utf-8", errors="replace"), str(path))
+                self.assertNotIn("sample-rules/", path.read_text(encoding="utf-8", errors="replace"), str(path))
+
+    def snapshot(self, repo):
+        """What a checkout holds that a tool could disturb: status, HEAD, the index, and the exclude file."""
+        out = {"status": git(repo, "status", "--porcelain", "--ignored"), "head": git(repo, "rev-parse", "HEAD")}
+        for rel in (".git/index", ".git/info/exclude", ".git/HEAD"):
+            path = Path(repo) / rel
+            out[rel] = path.read_bytes() if path.exists() else None
+        out["entries"] = sorted(p.name for p in Path(repo).iterdir())
+        return out
+
+
+class InstallTests(Case):
+    def test_nothing_installs_while_no_named_repository_is_present(self):
+        self.start(DEFAULT + EMULATOR + RELEASE.replace('projects = ["sample-backend"]\n', ""))
+        a = self.machine_with()
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.installed(a), [])
+        self.assertFalse(a.layout.project_sections.exists())
+        self.assert_nowhere_else(a)
+        self.assertNotIn("scope", self.index(a))
+
+    def test_a_named_repository_installs_one_copy_per_profile_and_app(self):
+        self.start(DEFAULT + EMULATOR + RELEASE)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        claude, codex = self.profile(a, "claude"), self.profile(a, "codex")
+        self.assertNotEqual(claude, codex)
+        self.assertEqual(self.installed(a), [f"{claude}/claude/sample-rules/emulator.md", f"{codex}/codex/sample-rules/emulator.md"])
+        self.assertEqual(self.copy_path(a, "claude", "emulator").read_text(encoding="utf-8"), "Shut the emulator down before you finish.\n")
+        self.assert_nowhere_else(a)   # No instruction file or rule file gains a block.
+        entries = [e for e in self.index(a)["copies"].values() if e["kind"] == "project-section"]
+        self.assertEqual({e["app"] for e in entries}, {"claude", "codex"})
+        self.assertTrue(all(e["scoped"] and e["item_key"] == "sample-rules/emulator" for e in entries))
+        self.assertEqual(self.index(a)["scope"]["projects"].keys(), {"sample-app"})
+        engine, report = a.sync()
+        self.assertEqual((report.installed, report.removed, report.errors), ([], [], []))
+
+    def test_every_eligible_repository_shares_the_copy_and_the_narrower_section_waits_for_its_own(self):
+        self.start(DEFAULT + EMULATOR + RELEASE)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        before = self.copy_path(a, "claude", "emulator").stat().st_mtime_ns
+        self.repo(a, "sample-backend")
+        a.sync()
+        self.assertEqual(self.copy_path(a, "claude", "emulator").stat().st_mtime_ns, before)
+        self.assertEqual(len(self.installed(a)), 4)
+        self.assertTrue(self.copy_path(a, "claude", "release").is_file())
+        self.assertEqual(set(self.index(a)["scope"]["projects"]), {"sample-app", "sample-backend"})
+
+    def test_a_confirmed_loss_retires_the_copy_and_a_returning_checkout_installs_it_again(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        (a.path("Projects") / "notes").mkdir()
+        (a.path("Projects") / "notes" / "keep.txt").write_text("keep\n", encoding="utf-8")
+        a.sync()
+        self.assertEqual(len(self.installed(a)), 2)
+        remove_tree(a.path("Projects", "sample-app"))
+        engine, report = a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertFalse(a.layout.project_sections.exists() and any(a.layout.project_sections.iterdir()), "the emptied folders are pruned")
+        self.assertEqual(self.alerts(engine), [])
+        self.assertNotIn("scope", self.index(a))
+        self.repo(a, "sample-app")
+        a.sync()
+        self.assertEqual(len(self.installed(a)), 2)
+
+    def test_a_worktree_alone_does_not_qualify_and_a_clone_elsewhere_is_ignored(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        main = make_repo(a.path("elsewhere", "sample-app"))
+        git(main, "worktree", "add", "-q", str(a.path("Projects", "sample-app")), "-b", "wt")
+        engine, _report = a.sync()
+        self.assertEqual(self.installed(a), [])
+        decision = {d.key: d for d in Planner(a.layout, engine.machine, engine.load_modules()[1], lambda m, i: Tree(m.root)).build().scoped}["sample-rules/emulator"]
+        self.assertFalse(decision.installed)
+        self.assertIn("linked worktree", decision.reason)
+
+    def test_the_second_machine_without_the_repository_installs_nothing_and_raises_nothing(self):
+        self.start(DEFAULT + EMULATOR)
+        a, b = self.machine_with("a"), self.machine_with("b")
+        self.repo(a, "sample-app")
+        a.sync()
+        engine, report = b.sync()
+        self.assertEqual((self.installed(b), report.held, report.errors, self.alerts(engine)), ([], [], [], []))
+        self.assertEqual(len(self.installed(a)), 2)
+
+    def test_a_source_edit_reaches_every_copy_and_a_disabled_section_retires_them(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        self.change(extra={"modules/sample-rules/sections/emulator.md": "Stop the emulator first.\n"})
+        a.sync()
+        for app in APPS:
+            self.assertEqual(self.copy_path(a, app, "emulator").read_text(encoding="utf-8"), "Stop the emulator first.\n")
+        data = a.machine_data()
+        data["overrides"] = {"sample-rules/emulator": {"kind": "disable"}}
+        a.write_machine(data)
+        engine, report = a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(report.errors, [])
+
+    def test_a_placeholder_and_an_app_variant_render_for_the_app_that_reads_the_copy(self):
+        self.start(DEFAULT + '[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n[project_sections.variants]\ncodex = "sections/emulator-codex.md"\n',
+                   {"modules/sample-rules/sections/emulator.md": "Use {{kit.app}} with {{kit.projects}}.\n",
+                    "modules/sample-rules/sections/emulator-codex.md": "Codex only: {{kit.app}}.\n"})
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        self.assertEqual(self.copy_path(a, "claude", "emulator").read_text(encoding="utf-8"), f"Use claude with {a.path('Projects')}.\n")
+        self.assertEqual(self.copy_path(a, "codex", "emulator").read_text(encoding="utf-8"), "Codex only: codex.\n")
+
+    def test_cursor_reads_the_claude_profile_when_claude_is_present_and_its_own_otherwise(self):
+        self.start(DEFAULT + EMULATOR)
+        both = self.machine_with("both", apps=("claude", "cursor"))
+        only = self.machine_with("only", apps=("cursor",))
+        for machine in (both, only):
+            self.repo(machine, "sample-app")
+            machine.sync()
+        self.assertEqual(self.installed(both), [f"{self.profile(both, 'claude')}/claude/sample-rules/emulator.md", f"{self.profile(both, 'claude')}/cursor/sample-rules/emulator.md"])
+        self.assertEqual(self.installed(only), [f"{self.profile(only, 'cursor')}/cursor/sample-rules/emulator.md"])
+        self.assert_nowhere_else(both)
+
+    def test_the_checkout_and_its_guard_files_stay_as_they_were(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        main = self.repo(a, "sample-app")
+        (main / "notes.txt").write_text("user file\n", encoding="utf-8")
+        (main / "AGENTS.md").write_text("project rules\n", encoding="utf-8")
+        before = self.snapshot(main)
+        a.sync()
+        self.copy_path(a, "claude", "emulator").write_text("edited\n", encoding="utf-8")
+        a.sync()
+        os.remove(self.copy_path(a, "codex", "emulator"))
+        a.sync()
+        remove_tree(a.path("Projects", "other")) if a.path("Projects", "other").exists() else None
+        self.assertEqual(self.snapshot(main), before)
+        self.assertEqual((main / "AGENTS.md").read_text(encoding="utf-8"), "project rules\n")
+
+
+class EditTests(Case):
+    def installed_a(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        return a
+
+    def backups(self, machine):
+        base = machine.layout.state / "backups"
+        return sorted(p for p in base.rglob("*.edited-*")) if base.is_dir() else []
+
+    def test_an_edited_copy_is_saved_and_rebuilt_and_the_config_source_is_untouched(self):
+        a = self.installed_a()
+        path = self.copy_path(a, "claude", "emulator")
+        path.write_text("My own rule.\n", encoding="utf-8")
+        engine, report = a.sync()
+        self.assertEqual(path.read_text(encoding="utf-8"), "Shut the emulator down before you finish.\n")
+        saved = self.backups(a)
+        self.assertEqual([p.read_text(encoding="utf-8") for p in saved], ["My own rule.\n"])
+        self.assertIn("project-section-edited", self.alerts(engine))
+        self.assertEqual(report.edits, [])
+        self.assertEqual((a.layout.config / "modules" / "sample-rules" / "sections" / "emulator.md").read_text(encoding="utf-8"), FILES["modules/sample-rules/sections/emulator.md"])
+        self.assertEqual(git(a.layout.config, "status", "--porcelain"), "")
+        engine, _report = a.sync()
+        self.assertEqual(len(self.backups(a)), 1)
+
+    def test_a_deleted_copy_is_recreated_and_nothing_is_carried_to_the_config(self):
+        a = self.installed_a()
+        os.remove(self.copy_path(a, "claude", "emulator"))
+        engine, report = a.sync()
+        self.assertTrue(self.copy_path(a, "claude", "emulator").is_file())
+        self.assertEqual((report.deletions, report.edits, report.held), ([], [], []))
+        self.assertEqual(git(a.layout.config, "status", "--porcelain"), "")
+        self.assertEqual(git(a.layout.config, "log", "--oneline").count("\n"), git(self.seed, "log", "--oneline").count("\n"))
+
+    def test_an_unmanaged_file_at_the_destination_is_saved_before_the_copy_replaces_it(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        path = self.copy_path(a, "claude", "emulator")
+        path.parent.mkdir(parents=True)
+        path.write_text("someone else's file\n", encoding="utf-8")
+        engine, report = a.sync()
+        self.assertEqual(path.read_text(encoding="utf-8"), "Shut the emulator down before you finish.\n")
+        kept = [p for p in (a.layout.state / "backups").rglob("emulator.md")]
+        self.assertEqual([p.read_text(encoding="utf-8") for p in kept], ["someone else's file\n"])
+        self.assertEqual(report.held, [])
+
+    def test_an_edited_copy_is_saved_when_the_last_repository_goes_away(self):
+        a = self.installed_a()
+        path = self.copy_path(a, "claude", "emulator")
+        path.write_text("Edited before the loss.\n", encoding="utf-8")
+        (a.path("Projects") / "notes").mkdir()   # A projects folder left empty reads as an unmounted volume, which confirms nothing.
+        remove_tree(a.path("Projects", "sample-app"))
+        engine, _report = a.sync()
+        self.assertFalse(path.exists())
+        self.assertEqual([p.read_text(encoding="utf-8") for p in self.backups(a)], ["Edited before the loss.\n"])
+
+
+class LossTests(Case):
+    """A loss counts only when it is confirmed against the checkout the last sync accepted."""
+
+    def installed_a(self, *extra):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        for name in extra:
+            self.repo(a, name)
+        self.repo(a, "sample-app")
+        a.sync()
+        self.assertEqual(len(self.installed(a)), 2)
+        return a
+
+    def assert_kept(self, machine, why):
+        engine, report = machine.sync()
+        self.assertEqual(len(self.installed(machine)), 2, why)
+        self.assertIn("project-scope:sample-app", self.alerts(engine), why)
+        self.assertEqual(report.errors, [])
+        return engine
+
+    def test_an_empty_mount_point_reads_as_unconfirmed_and_a_second_entry_confirms_the_loss(self):
+        a = self.installed_a()
+        remove_tree(a.path("Projects", "sample-app"))
+        engine = self.assert_kept(a, "the projects folder is empty, as an unmounted volume's is")
+        alert = next(x for x in engine.alerts.open() if x["key"] == "project-scope:sample-app")
+        self.assertIn("empty", alert["message"])
+        self.assertEqual(self.index(a)["scope"]["projects"].keys(), {"sample-app"})
+        (a.path("Projects") / "other").mkdir()
+        engine, _report = a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.alerts(engine), [])
+
+    def test_an_empty_folder_where_the_checkout_was_reads_as_unconfirmed(self):
+        a = self.installed_a("neighbor")
+        remove_tree(a.path("Projects", "sample-app"))
+        a.path("Projects", "sample-app").mkdir()
+        self.assert_kept(a, "an empty folder is the mount point of an unmounted volume")
+
+    def test_a_removed_git_entry_with_the_git_folder_still_there_reads_as_unconfirmed(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        separate = a.path("metadata", "app.git")
+        separate.parent.mkdir()
+        make_repo(a.path("Projects", "sample-app"), "--separate-git-dir", str(separate))
+        (a.path("Projects", "sample-app") / "file.txt").write_text("content\n", encoding="utf-8")
+        a.sync()
+        self.assertEqual(len(self.installed(a)), 2)
+        os.remove(a.path("Projects", "sample-app", ".git"))
+        self.assert_kept(a, "the repository data is still where the checkout recorded it")
+        shutil.rmtree(separate)
+        engine, _report = a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.alerts(engine), [])
+
+    def test_a_removed_git_folder_in_a_folder_that_has_other_files_is_a_confirmed_loss(self):
+        a = self.installed_a("neighbor")
+        (a.path("Projects", "sample-app") / "file.txt").write_text("content\n", encoding="utf-8")
+        remove_tree(a.path("Projects", "sample-app", ".git"))
+        engine, _report = a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.alerts(engine), [])
+
+    def test_a_projects_folder_that_cannot_be_read_keeps_the_copy(self):
+        a = self.installed_a("neighbor")
+        real_scandir = os.scandir
+        folder = str(a.path("Projects"))
+
+        def refuse(path, *args, **kwargs):
+            if str(path) == folder:
+                raise PermissionError(13, "Permission denied", folder)
+            return real_scandir(path, *args, **kwargs)
+        remove_tree(a.path("Projects", "sample-app"))
+        with mock.patch.object(os, "scandir", refuse):
+            engine = self.assert_kept(a, "a denied read proves nothing about the checkout")
+        engine, _report = a.sync()
+        self.assertEqual(self.installed(a), [])
+
+    def test_a_projects_folder_that_stopped_being_a_mount_point_keeps_the_copy(self):
+        a = self.installed_a("neighbor")
+        with mock.patch.object(os.path, "ismount", lambda path: str(path) == str(a.path("Projects"))):
+            a.sync()   # The folder is recorded as a mount point.
+        self.assertTrue(self.index(a)["scope"]["mount"])
+        remove_tree(a.path("Projects", "sample-app"))
+        self.assert_kept(a, "a mount point that turned into an ordinary folder is a volume that left")
+
+    def test_a_missing_projects_folder_keeps_the_copy(self):
+        a = self.installed_a()
+        remove_tree(a.path("Projects"))
+        self.assert_kept(a, "an unreadable projects folder says nothing about the checkout")
+        a.path("Projects", "other").mkdir(parents=True)   # Sync recreated the folder, with only its own status folder in it.
+        a.sync()
+        self.assertEqual(self.installed(a), [])
+
+    def test_a_name_never_accepted_before_is_plainly_absent(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        engine, report = a.sync()
+        self.assertEqual((self.installed(a), self.alerts(engine)), ([], []))
+
+    def test_the_record_follows_a_new_projects_folder(self):
+        a = self.installed_a()
+        data = a.machine_data()
+        data["projects"] = str(a.path("Elsewhere"))
+        a.write_machine(data)
+        a.path("Elsewhere").mkdir()
+        engine, _report = a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.alerts(engine), [])
+
+
+class MoveTests(Case):
+    """A section that moves from the global table to the scoped one leaves the instruction files and keeps edits."""
+
+    def test_moving_a_section_removes_its_block_and_keeps_an_edit_made_before_the_move(self):
+        self.start('[[sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n')
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        self.assertIn("Shut the emulator down", a.read(".claude", "CLAUDE.md"))
+        text = a.read(".claude", "CLAUDE.md").replace("Shut the emulator down before you finish.", "Shut the emulator down, then say so.")
+        a.write(a.path(".claude", "CLAUDE.md"), text)
+        self.change(DEFAULT + EMULATOR)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertNotIn("emulator", a.read(".claude", "CLAUDE.md").lower().replace("sample-rules/emulator", "x") if a.path(".claude", "CLAUDE.md").exists() else "")
+        self.assertEqual(self.copy_path(a, "claude", "emulator").read_text(encoding="utf-8"), "Shut the emulator down, then say so.\n")
+        self.assertEqual(self.index(a)["items"]["sample-rules/emulator"].get("fp") is not None, True)
+
+    def test_a_pin_to_the_global_version_does_not_publish_the_section_globally_again(self):
+        self.start('[[sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n')
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        old = git(a.layout.config, "rev-parse", "HEAD").strip()
+        self.change(DEFAULT + EMULATOR)
+        a.sync()
+        data = a.machine_data()
+        data["overrides"] = {"sample-rules/emulator": {"kind": "pin", "commit": old}}
+        a.write_machine(data)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        claude = a.path(".claude", "CLAUDE.md")
+        self.assertFalse(claude.exists() and "Shut the emulator" in claude.read_text(encoding="utf-8"))
+        plan = Planner(a.layout, engine.machine, engine._effective_modules(engine.load_modules()[1], False, engine._current_head())[0], lambda m, i: Tree(m.root), None, {"sample-rules/emulator"}).build()
+        self.assertEqual([b for b in plan.sections if b.item == "emulator"], [])
+        self.assertIn("scopes it", next(d for d in plan.scoped if d.key == "sample-rules/emulator").reason)
+
+    def test_removing_a_scoped_section_from_the_config_retires_its_copies(self):
+        self.start(DEFAULT + EMULATOR + RELEASE)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        self.repo(a, "sample-backend")
+        a.sync()
+        self.assertEqual(len(self.installed(a)), 4)
+        self.change(DEFAULT + EMULATOR, message="drop the release section")
+        a.sync()
+        self.assertEqual(len(self.installed(a)), 2)
+        manifest = (a.layout.config / "modules" / "sample-rules" / "module.toml").read_text(encoding="utf-8")
+        self.assertNotIn("release", manifest)
+
+    def test_deleting_the_manifest_entry_of_a_scoped_section_keeps_the_scoped_table(self):
+        self.start(DEFAULT + EMULATOR + RELEASE)
+        a = self.machine_with()
+        engine = Engine(a.layout)
+        with a.env():
+            _inventory, modules = engine.load_modules()
+        module = modules[0]
+        item = next(i for i in module.items if i.name == "release")
+        with a.env():
+            engine._delete_item(module, item)
+        manifest = (a.layout.config / "modules" / "sample-rules" / "module.toml").read_text(encoding="utf-8")
+        self.assertIn("[[project_sections]]", manifest)
+        self.assertNotIn('"release"', manifest)
+        self.assertFalse((a.layout.config / "modules" / "sample-rules" / "sections" / "release.md").exists())
+
+
+class RemovalTests(Case):
+    def test_uninstall_removes_the_copies_with_and_without_a_last_sync(self):
+        for flag in ([], ["--without-sync"]):
+            with self.subTest(flag=flag):
+                self.tearDown()
+                self.setUp()
+                self.start(DEFAULT + EMULATOR)
+                a = self.machine_with()
+                self.repo(a, "sample-app")
+                a.sync()
+                self.assertEqual(len(self.installed(a)), 2)
+                self.copy_path(a, "codex", "emulator").write_text("edited\n", encoding="utf-8")
+                code = self.run_cli(a, "uninstall", "--yes", *flag)
+                self.assertEqual(code, 0)
+                self.assertEqual(self.installed(a), [])
+                saved = [p.read_text(encoding="utf-8") for p in (a.layout.state / "backups").rglob("*.edited-*")]
+                if flag:
+                    self.assertEqual(saved, ["edited\n"])
+
+    def run_cli(self, machine, *args):
+        import io
+        from contextlib import redirect_stdout
+        from agent_kit_sync.cli import main
+        with machine.env(), redirect_stdout(io.StringIO()):
+            return main(list(args))
+
+    def test_undo_restores_the_copies_a_run_removed(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        remove_tree(a.path("Projects", "sample-app"))
+        (a.path("Projects") / "other").mkdir()
+        a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.run_cli(a, "undo", "--yes"), 0)
+        self.assertEqual(len(self.installed(a)), 2)
+
+
+class ModuleFieldTests(Case):
+    def test_a_change_to_the_module_list_is_judged_like_any_change_to_where_a_module_installs(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        self.assertEqual(self.index(a)["modules"]["sample-rules"]["projects"], ["sample-app", "sample-backend"])
+        self.change('projects = ["sample-backend"]\n' + EMULATOR)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(self.index(a)["modules"]["sample-rules"]["projects"], ["sample-backend"])
+        self.assertEqual(self.installed(a), [])   # sample-app is no longer named.
+        self.repo(a, "sample-backend")
+        a.sync()
+        self.assertEqual(len(self.installed(a)), 2)
+
+
+class RouteTests(unittest.TestCase):
+    def test_routes_follow_the_registering_profile(self):
+        from agent_kit_sync.model import Machine
+        homes = {app: Path(f"/home/{app}-home") for app in ("claude", "codex", "cursor", "antigravity")}
+
+        def machine(apps):
+            return Machine("m", list(apps), homes, [], sys.executable, None, None, {}, {}, {})
+        routes = scoped_routes(machine(("claude", "codex", "cursor", "antigravity")), ["claude", "codex", "cursor", "antigravity"])
+        self.assertEqual([app for _p, app in routes], ["claude", "codex", "cursor", "antigravity"])
+        self.assertEqual(routes[2][0], routes[0][0], "Cursor reads the Claude profile's hook registration")
+        self.assertEqual(scoped_routes(machine(("cursor",)), ["cursor"])[0][0], project_scope.profile_id("cursor", homes["cursor"]))
+        self.assertNotEqual(project_scope.profile_id("claude", "/a"), project_scope.profile_id("claude", "/b"))
+        self.assertEqual(project_scope.profile_id("claude", "/a"), project_scope.profile_id("claude", "/a/"))
+
+
+if __name__ == "__main__":
+    unittest.main()

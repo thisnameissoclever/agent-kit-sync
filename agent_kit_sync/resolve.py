@@ -389,7 +389,7 @@ def _save_later_edits(layout, machine, index, entry, choice) -> None:
     records = entry.get("copies") or []
     found = []   # (record, content, hash of the file or block)
     for key, copy in index.copies.items():
-        current = read_or_none(Path(copy["path"])) if copy["item_key"] == item_key else None
+        current = read_or_none(Path(copy["path"])) if copy["item_key"] == item_key and not copy.get("scoped") else None
         if current is not None and not _as_written(current, copy["hash"], index.rendered(key)):
             found.append(({"key": key, "app": copy["app"], "path": copy["path"], "block": False}, current, sha256(current)))
     own = {(block["app"], block["path"], block["key"]) for block in index.blocks.values()}
