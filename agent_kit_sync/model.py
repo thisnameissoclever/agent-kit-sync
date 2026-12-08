@@ -164,8 +164,10 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
             item = Item(module=name, kind=kind[:-1], name=_item_name(kind, entry), data=entry, scoped=scoped)
             if scoped:
                 item.projects = _section_projects(module, item)
-            elif kind == "sections" and "projects" in entry:
-                raise ConfigError(f"module {name}: section {item.name} sets projects, but a section in [[sections]] installs for every project; write it in [[project_sections]]")
+            elif "projects" in entry:
+                if kind == "sections":
+                    raise ConfigError(f"module {name}: section {item.name} sets projects, but a section in [[sections]] installs for every project; write it in [[project_sections]]")
+                raise ConfigError(f"module {name}: {item.kind} {item.name} sets projects, but only a section can be meant for named repositories; a {item.kind} installs for every project")
             folded = (item.kind, item.name.lower())
             if folded in seen:
                 raise ConfigError(f"module {name}: two {kind} named {item.name}")

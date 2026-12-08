@@ -14,7 +14,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import checks, gitops, project_scope, render, sections, settings, toml, tomledit
 from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
-from .model import ConfigError, ITEM_TABLES, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
+from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
 from .paths import Layout, antigravity_plugin_dir, default_app_home
 from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, values_for
 from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord
@@ -70,6 +70,11 @@ def same_line_breaks(edited: bytes, written: Optional[bytes]) -> bytes:
     if edited.replace(b"\r\n", b"").count(b"\n") or edited.replace(b"\r\n", b"").count(b"\r"):
         return edited  # Mixed line breaks: keep them, so the edit is compared as the user saved it.
     return edited.replace(b"\r\n", b"\n")
+
+
+def _tables_of(table: str) -> Tuple[str, ...]:
+    """The module.toml tables whose entries share names with `table`: a section is in `sections` or `project_sections`, never both."""
+    return ("sections", SCOPED_TABLE) if table in ("sections", SCOPED_TABLE) else (table,)
 
 
 def item_fingerprint(module: Module, item: Item, tree: Tree) -> str:
@@ -2076,7 +2081,8 @@ class Engine:
         for array in ITEM_TABLES:
             try:
                 ours_entries = toml.loads(mine).get(array, [])
-                their_names = {e.get("name") for e in toml.loads(text).get(array, [])}
+                # A section is one name whether it sits in [[sections]] or [[project_sections]], so a move between them is not undone.
+                their_names = {e.get("name") for table in _tables_of(array) for e in toml.loads(text).get(table, [])}
             except toml.TOMLDecodeError:
                 return theirs
             for entry in ours_entries:
@@ -2118,7 +2124,7 @@ class Engine:
             old = source.decode("utf-8")
             try:
                 old_data = toml.loads(old)
-                names = {(a, e.get("name")) for a in ITEM_TABLES for e in toml.loads(text).get(a, [])}
+                names = {(_tables_of(a)[0], e.get("name")) for a in ITEM_TABLES for e in toml.loads(text).get(a, [])}
             except toml.TOMLDecodeError:
                 continue
             for array in tuple(table for table in ITEM_TABLES if table != "settings"):
@@ -2127,11 +2133,11 @@ class Engine:
                     rel = entry.get("file") or entry.get("dir") or entry.get("path")
                     if covering is not None and rel and not (covering + "/").startswith(rel.rstrip("/") + "/"):
                         continue
-                    if name and (array, name) not in names and rel and (self.checkout / "modules" / module / rel).exists():
+                    if name and (_tables_of(array)[0], name) not in names and rel and (self.checkout / "modules" / module / rel).exists():
                         raw = tomledit.entry_text(old, array, name)
                         if raw:
                             text = tomledit.append_entry_text(text, raw)
-                            names.add((array, name))
+                            names.add((_tables_of(array)[0], name))
                             added = True
         if covering is None or added:
             written[manifest_rel] = current
@@ -2600,6 +2606,7 @@ class Engine:
         self.field_accepts = {}  # frozen_fields was reset before _incoming_removals, which can add to it.
         config = {module.name for module in modules if not module.local}
         self.config_modules = config
+        self._note_scoped(modules)   # The policy comparison plans a pinned global version of a now-scoped section as scoped too.
         for entry in self.held.all():
             if entry.get("module_fields") and entry.get("item_key") not in config:
                 self._clear_incoming_approval(entry["item_key"])  # The module left the config repo.
@@ -2951,7 +2958,7 @@ class Engine:
         def tree_for(module: Module, item: Item) -> Tree:
             return trees.get(item.key) or Tree(module.root)
 
-        self._scoped_keys = {item.key for module in modules for item in module.items if item.scoped}
+        self._note_scoped(modules)
         plan = Planner(self.layout, self.machine, effective, tree_for, self.index.scope, self._scoped_keys).build()
         self._preserve_migrated_references(plan, effective, trees)
         self._record_scope(plan)
@@ -3048,6 +3055,10 @@ class Engine:
         self.index.save()
         return True
 
+    def _note_scoped(self, modules: List[Module]) -> None:
+        """Remember which sections the config repo scopes, so a planner never installs an older global version of one globally."""
+        self._scoped_keys = {item.key for module in modules for item in module.items if item.scoped}
+
     def _record_scope(self, plan: Plan) -> None:
         """Keep what this install accepted for the repositories scoped sections name, and say what could not be confirmed.
 
@@ -3055,6 +3066,7 @@ class Engine:
         whose checkout looks lost but whose loss is not confirmed keeps its earlier checkout, and an alert says why.
         """
         self.index.scope = plan.scope.record if plan.scope is not None else {}
+        self._close_edited_notice("project-section-edited")   # The notice of an edited copy stays a day; a new edit raises it again.
         kept = {v.name: v.detail for v in (plan.scope.verdicts if plan.scope is not None else ()) if v.standing == project_scope.KEPT}
         for name, detail in kept.items():
             self.alerts.raise_(f"project-scope:{name}", f"agent-kit-sync could not confirm that the repository {name} is gone, so the instructions meant for it stay installed. {detail}", "agent-kit-sync status")

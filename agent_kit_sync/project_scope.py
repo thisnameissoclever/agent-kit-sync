@@ -630,5 +630,9 @@ def assess(projects_folder, names: Iterable[str], last: Optional[dict] = None) -
         verdicts.append(Verdict(candidate.name, KEPT, f"{candidate.detail}; the checkout accepted at the last sync, {before['root']}, stays in force because {why}", kept))
     held = {v.name: {"root": v.project.root, "common_dir": v.project.common_dir} for v in verdicts if v.eligible and v.project is not None}
     # With no accepted checkout there is nothing a later sync could compare against, so nothing is recorded.
+    if projects_folder is not None and not any(v.standing == KEPT for v in verdicts):
+        # Nothing is in doubt, so the record takes the folder as it is now. A folder that stopped being a mount point and holds
+        # its checkouts again is an ordinary folder from here on, not a standing doubt.
+        mount = os.path.ismount(folder_text)
     record = {"folder": folder_text, "mount": mount, "projects": held} if held else {}
     return Assessment(folder_text, tuple(verdicts), discovery.aliases, record)

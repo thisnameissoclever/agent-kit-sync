@@ -94,6 +94,9 @@ class SchemaTests(unittest.TestCase):
     def test_ordinary_sections_refuse_a_project_list(self):
         self.rejected('[[sections]]\nname = "one"\nfile = "sections/one.md"\nprojects = ["sample-app"]\n', "[[project_sections]]", "every project")
 
+    def test_no_other_kind_of_item_takes_a_project_list(self):
+        self.rejected('[[skills]]\nname = "one"\ndir = "sections"\nprojects = ["sample-app"]\n', "only a section", "skill one")
+
     def test_a_module_default_allows_only_scoped_sections(self):
         self.rejected(DEFAULT + '[[sections]]\nname = "one"\nfile = "sections/one.md"\n', "every item in it must be a [[project_sections]] entry")
         self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n[[settings]]\napp = "claude"\nkey = "model"\nvalue = "x"\n', "must be a [[project_sections]] entry")
@@ -398,6 +401,22 @@ class EditTests(Case):
         engine, _report = a.sync()
         self.assertEqual(len(self.backups(a)), 1)
 
+    def test_the_notice_of_an_edited_copy_closes_after_a_day(self):
+        a = self.installed_a()
+        self.copy_path(a, "claude", "emulator").write_text("My own rule.\n", encoding="utf-8")
+        engine, _report = a.sync()
+        self.assertIn("project-section-edited", self.alerts(engine))
+        engine, _report = a.sync()
+        self.assertIn("project-section-edited", self.alerts(engine))
+        path = a.layout.state / "alerts.json"
+        alerts = json.loads(path.read_text(encoding="utf-8"))
+        for alert in alerts:
+            if alert.get("key") == "project-section-edited":
+                alert["time"] -= 2 * 86400
+        path.write_text(json.dumps(alerts), encoding="utf-8")
+        engine, _report = a.sync()
+        self.assertNotIn("project-section-edited", self.alerts(engine))
+
     def test_a_deleted_copy_is_recreated_and_nothing_is_carried_to_the_config(self):
         a = self.installed_a()
         os.remove(self.copy_path(a, "claude", "emulator"))
@@ -516,6 +535,18 @@ class LossTests(Case):
         remove_tree(a.path("Projects", "sample-app"))
         self.assert_kept(a, "a mount point that turned into an ordinary folder is a volume that left")
 
+    def test_a_folder_that_is_ordinary_again_with_its_checkouts_confirms_a_later_loss(self):
+        a = self.installed_a("neighbor")
+        with mock.patch.object(os.path, "ismount", lambda path: str(path) == str(a.path("Projects"))):
+            a.sync()
+        self.assertTrue(self.index(a)["scope"]["mount"])
+        a.sync()   # Every checkout is there and the folder is ordinary now, so nothing is in doubt.
+        self.assertFalse(self.index(a)["scope"]["mount"])
+        remove_tree(a.path("Projects", "sample-app"))
+        engine, _report = a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.alerts(engine), [])
+
     def test_a_missing_projects_folder_keeps_the_copy(self):
         a = self.installed_a()
         remove_tree(a.path("Projects"))
@@ -550,6 +581,7 @@ class MoveTests(Case):
         self.repo(a, "sample-app")
         a.sync()
         self.assertIn("Shut the emulator down", a.read(".claude", "CLAUDE.md"))
+        self.assertIn("Shut the emulator down", a.read(".codex", "AGENTS.md"))
         text = a.read(".claude", "CLAUDE.md").replace("Shut the emulator down before you finish.", "Shut the emulator down, then say so.")
         a.write(a.path(".claude", "CLAUDE.md"), text)
         self.change(DEFAULT + EMULATOR)
@@ -557,6 +589,8 @@ class MoveTests(Case):
         self.assertEqual(report.errors, [])
         self.assertNotIn("emulator", a.read(".claude", "CLAUDE.md").lower().replace("sample-rules/emulator", "x") if a.path(".claude", "CLAUDE.md").exists() else "")
         self.assertEqual(self.copy_path(a, "claude", "emulator").read_text(encoding="utf-8"), "Shut the emulator down, then say so.\n")
+        self.assertNotIn("emulator down", a.read(".codex", "AGENTS.md") if a.path(".codex", "AGENTS.md").exists() else "")
+        self.assert_nowhere_else(a)
         self.assertEqual(self.index(a)["items"]["sample-rules/emulator"].get("fp") is not None, True)
 
     def test_a_pin_to_the_global_version_does_not_publish_the_section_globally_again(self):
@@ -605,6 +639,19 @@ class MoveTests(Case):
         self.assertIn("[[project_sections]]", manifest)
         self.assertNotIn('"release"', manifest)
         self.assertFalse((a.layout.config / "modules" / "sample-rules" / "sections" / "release.md").exists())
+
+
+class ManifestMergeTests(Case):
+    def test_a_section_moved_between_tables_is_not_added_back_to_the_old_one(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        old = '[[sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n'
+        engine = Engine(a.layout)
+        merged = engine._union_manifest(old.encode("utf-8"), (DEFAULT + EMULATOR).encode("utf-8")).decode("utf-8")
+        self.assertEqual(merged, DEFAULT + EMULATOR)
+        merged = engine._union_manifest((DEFAULT + EMULATOR).encode("utf-8"), old.encode("utf-8")).decode("utf-8")
+        self.assertEqual(merged.count('name = "emulator"'), 1)
+        self.assertNotIn("[[project_sections]]", merged)
 
 
 class RemovalTests(Case):
