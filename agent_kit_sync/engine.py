@@ -331,7 +331,8 @@ class Engine:
         self._carried_from: Dict[str, str] = {}  # items carried back this run: the version installed before the run
         self._own_built: Set[str] = set()      # items whose own version this run recorded
         self._earlier_own_alerts: Set[str] = set()  # own-version alerts open when the run started
-        self._scoped_keys: Set[str] = set()     # keys of the sections the config repo scopes to named repositories
+        self._scoped_keys: Set[str] = set()     # keys of the sections the config repo scopes and this machine has accepted as scoped
+        self._scoped_in_config: Set[str] = set()   # keys of every section the config repo scopes
 
     # ------------------------------------------------------------ loading
 
@@ -3056,8 +3057,13 @@ class Engine:
         return True
 
     def _note_scoped(self, modules: List[Module]) -> None:
-        """Remember which sections the config repo scopes, so a planner never installs an older global version of one globally."""
-        self._scoped_keys = {item.key for module in modules for item in module.items if item.scoped}
+        """Remember which sections the config repo scopes and this machine has accepted as scoped.
+
+        A planner never installs an older global version of one of them globally. A section whose scope this machine has not
+        accepted yet, because the move is held or was declined, keeps its global version until the machine accepts.
+        """
+        self._scoped_in_config = {item.key for module in modules for item in module.items if item.scoped}
+        self._scoped_keys = self._scoped_in_config & set(self.index.scoped_items)
 
     def _record_scope(self, plan: Plan) -> None:
         """Keep what this install accepted for the repositories scoped sections name, and say what could not be confirmed.
@@ -3066,10 +3072,15 @@ class Engine:
         whose checkout looks lost but whose loss is not confirmed keeps its earlier checkout, and an alert says why.
         """
         self.index.scope = plan.scope.record if plan.scope is not None else {}
+        accepted = {d.key for d in plan.scoped if not d.earlier}
+        kept = set(self.index.scoped_items) & self._scoped_in_config
+        if accepted - set(self.index.scoped_items):
+            self.record.data["scoped"] = sorted(accepted - set(self.index.scoped_items))   # `undo` takes these back.
+        self.index.scoped_items = sorted(accepted | kept)
         self._close_edited_notice("project-section-edited")   # The notice of an edited copy stays a day; a new edit raises it again.
         kept = {v.name: v.detail for v in (plan.scope.verdicts if plan.scope is not None else ()) if v.standing == project_scope.KEPT}
         for name, detail in kept.items():
-            self.alerts.raise_(f"project-scope:{name}", f"agent-kit-sync could not confirm that the repository {name} is gone, so the instructions meant for it stay installed. {detail}", "agent-kit-sync status")
+            self.alerts.raise_(f"project-scope:{name}", f"agent-kit-sync could not confirm that the repository {name} is gone, so the instructions meant for it stay installed. {detail}. If it is gone for good, put its folder back, take its name out of the section's projects in the config checkout, or disable the section on this machine.", "agent-kit-sync status")
         for alert in self.alerts.open():
             key = alert.get("key", "")
             if key.startswith("project-scope:") and key[len("project-scope:"):] not in kept:
@@ -3157,6 +3168,22 @@ class Engine:
         self.index.save()
         self.journal.finish()
         self._remove_stale(set(wanted), plan)
+
+    def _other_profile_copy(self, entry: dict, plan: Plan) -> bool:
+        """Whether `entry` is the copy of a section for another app profile than the ones this sync plans, while the section still installs.
+
+        A second `CODEX_HOME` or `CLAUDE_CONFIG_DIR` has its own copies. A sync run with the other settings does not plan them, and
+        removing them would take away what that profile's startup hook reads, so they stay until the section no longer installs.
+        """
+        if not entry.get("scoped"):
+            return False
+        ours = {c.path.relative_to(self.layout.project_sections).parts[0] for c in plan.copies if c.scoped}
+        installing = {f"{c.module}/{c.item}" for c in plan.copies if c.scoped}
+        try:
+            profile = Path(entry["path"]).relative_to(self.layout.project_sections).parts[0]
+        except (ValueError, IndexError):
+            return False
+        return profile not in ours and entry["item_key"] in installing
 
     def _backup_scoped_edit(self, path: Path, current: bytes) -> None:
         """Save an edit of an installed copy of a scoped section before it is rebuilt, and report it.
@@ -3319,7 +3346,8 @@ class Engine:
     def _remove_stale(self, wanted: Set[str], plan: Plan) -> None:
         failed = set(plan.failed)
         stale = [key for key in self.index.copies if key not in wanted and not self.frozen(self.index.copies[key]["item_key"])
-                 and self.index.copies[key]["item_key"].split("/", 1)[0] not in failed]
+                 and self.index.copies[key]["item_key"].split("/", 1)[0] not in failed
+                 and not self._other_profile_copy(self.index.copies[key], plan)]
         removals = []
         for copy_key in stale:
             entry = self.index.copies[copy_key]

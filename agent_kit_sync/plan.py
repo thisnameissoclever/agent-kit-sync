@@ -65,6 +65,7 @@ class ScopedDecision:
     present: List[str]       # the ones that qualify
     installed: bool
     reason: str              # in plain words: what it installs for, or why it installs nowhere
+    earlier: bool = False    # an older global version kept out because the machine accepted the scope; not this section's current version
 
 
 @dataclass
@@ -481,7 +482,8 @@ class Planner:
 
         `scope_last` is the record of the last install's view of the repositories scoped sections name (`Index.scope`), which
         decides whether a checkout that looks lost has been lost. `scoped_keys` holds the keys of the sections the current config
-        repo scopes, so that an older version of one of them, kept by a pin or a held change, is not installed for every project.
+        repo scopes and this machine has accepted as scoped, so that an older version of one of them, kept by a pin, is not
+        installed for every project. A scope the machine has not accepted yet (a held or declined move) keeps the global version.
         """
         self.scope_last = scope_last
         self.scoped_keys = scoped_keys or set()
@@ -631,7 +633,7 @@ class Planner:
             # The config repo scopes this section now, and this is an older version of it, kept by a pin or a held change.
             # Installing it would publish it for every project again.
             plan.scoped.append(ScopedDecision(item.key, module.name, [], [], False,
-                                              "an earlier version of this section installed it for every project, and the config repo now scopes it, so that version stays out while the scope is in force"))
+                                              "an earlier version of this section installed it for every project, and this machine accepted the scope, so that version stays out while the scope is in force", earlier=True))
             return
         prepend, append, replace = self._local_text(module.name, item.name)
         for app in apps:

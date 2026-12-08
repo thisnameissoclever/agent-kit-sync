@@ -545,11 +545,31 @@ def _first_entry(folder: Path, ignore: Tuple[str, ...] = ()) -> Tuple[bool, str]
 
 
 def _git_dir_alive(git_dir: Path) -> Optional[bool]:
-    """Whether `git_dir` is still a shared Git folder: True or False, or None when it cannot be read."""
+    """Whether `git_dir` is still a shared Git folder: True or False, or None when something in it cannot be read.
+
+    False means every part was read and one is missing or invalid, which is a loss. A part that exists but cannot be inspected
+    (a denied read, an unavailable volume) says nothing about the repository, so it gives None.
+    """
+    for child in ("HEAD", "objects", "refs"):
+        try:
+            mode = os.stat(git_dir / child).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except (OSError, ValueError):
+            return None
+        if stat.S_ISREG(mode) != (child == "HEAD") or (child != "HEAD" and not stat.S_ISDIR(mode)):
+            return False
     try:
-        return _is_bare(git_dir)
-    except (_Unreadable, OSError, ValueError):
-        return None
+        _read_small(git_dir / "HEAD", "HEAD")
+    except _TooLarge:
+        return False
+    except _Unreadable:
+        return None   # The file is a regular file by the check above, so this is a denied or unavailable read.
+    try:
+        _check_git_dir(git_dir, shared=False)
+    except _Unreadable:
+        return False   # HEAD was read and is not a branch reference or an object name.
+    return True
 
 
 def _folder_doubt(folder: Path, last: dict, had_projects: bool) -> Tuple[str, bool]:

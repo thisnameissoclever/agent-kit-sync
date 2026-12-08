@@ -702,6 +702,8 @@ def cmd_undo(args, layout: Layout) -> int:
             index.items.setdefault(item_key, {})["force"] = True
         for key in [k for k, e in index.copies.items() if str(real(Path(e["path"]))) in touched or str(Path(e["path"])) in touched]:
             index.drop_copy(key)
+        # A section this run first accepted as scoped is global again, as the restored block shows; a later pin may keep it so.
+        index.scoped_items = [key for key in index.scoped_items if key not in record.get("scoped", [])]
         index.save()
         data = toml.load_file(layout.machine_file)
         for item_key, commit in record.get("incoming", {}).items():

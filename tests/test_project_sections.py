@@ -197,7 +197,8 @@ class Case(TwoMachines):
         self.seed_files(files, message)
 
     def machine_with(self, name="a", apps=APPS, **kwargs):
-        machine = self.machine(name, apps=apps, policy=ALL_APPLY, **kwargs)
+        kwargs.setdefault("policy", ALL_APPLY)
+        machine = self.machine(name, apps=apps, **kwargs)
         machine.path("Projects").mkdir()
         return machine
 
@@ -216,6 +217,13 @@ class Case(TwoMachines):
 
     def copy_path(self, machine, app, section, profile_app=None):
         return machine.layout.project_sections / self.profile(machine, profile_app or app) / app / "sample-rules" / f"{section}.md"
+
+    def run_cli(self, machine, *args):
+        import io
+        from contextlib import redirect_stdout
+        from agent_kit_sync.cli import main
+        with machine.env(), redirect_stdout(io.StringIO()):
+            return main(list(args))
 
     def index(self, machine):
         return json.loads((machine.layout.state / "index.json").read_text(encoding="utf-8"))
@@ -417,6 +425,22 @@ class EditTests(Case):
         engine, _report = a.sync()
         self.assertNotIn("project-section-edited", self.alerts(engine))
 
+    def test_another_profiles_copy_stays_while_the_section_installs(self):
+        a = self.installed_a()
+        first = self.copy_path(a, "codex", "emulator")
+        self.assertTrue(first.is_file())
+        elsewhere = a.path("codex-elsewhere")
+        elsewhere.mkdir()
+        from agent_kit_sync.model import load_machine
+        with a.env():
+            os.environ["CODEX_HOME"] = str(elsewhere)
+            Engine(a.layout).run(network=False)
+            other = project_scope.profile_id("codex", load_machine(a.layout).app_homes["codex"])
+        self.assertNotEqual(other, first.parent.parent.name)
+        self.assertTrue((a.layout.project_sections / other / "codex" / "sample-rules" / "emulator.md").is_file())
+        self.assertTrue(first.is_file(), "a sync with other settings does not take away the first profile's copy")
+        self.assertTrue(self.copy_path(a, "claude", "emulator").is_file())
+
     def test_a_deleted_copy_is_recreated_and_nothing_is_carried_to_the_config(self):
         a = self.installed_a()
         os.remove(self.copy_path(a, "claude", "emulator"))
@@ -504,6 +528,27 @@ class LossTests(Case):
         self.assertEqual(self.installed(a), [])
         self.assertEqual(self.alerts(engine), [])
 
+    def test_a_git_folder_that_cannot_be_inspected_keeps_the_copy(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        separate = a.path("metadata", "app.git")
+        separate.parent.mkdir()
+        make_repo(a.path("Projects", "sample-app"), "--separate-git-dir", str(separate))
+        (a.path("Projects", "sample-app") / "file.txt").write_text("content\n", encoding="utf-8")
+        a.sync()
+        os.remove(a.path("Projects", "sample-app", ".git"))
+        real_stat = os.stat
+        blocked = os.path.join(os.path.realpath(separate), "objects")
+
+        def refuse(path, *args, **kwargs):
+            if os.fspath(path) == blocked:
+                raise PermissionError(13, "Permission denied", blocked)
+            return real_stat(path, *args, **kwargs)
+        with mock.patch.object(os, "stat", refuse):
+            engine = self.assert_kept(a, "a denied read of the Git folder proves nothing about the repository")
+        alert = next(x for x in engine.alerts.open() if x["key"] == "project-scope:sample-app")
+        self.assertIn("cannot be read", alert["message"])
+
     def test_a_removed_git_folder_in_a_folder_that_has_other_files_is_a_confirmed_loss(self):
         a = self.installed_a("neighbor")
         (a.path("Projects", "sample-app") / "file.txt").write_text("content\n", encoding="utf-8")
@@ -534,6 +579,10 @@ class LossTests(Case):
         self.assertTrue(self.index(a)["scope"]["mount"])
         remove_tree(a.path("Projects", "sample-app"))
         self.assert_kept(a, "a mount point that turned into an ordinary folder is a volume that left")
+        with mock.patch.object(os.path, "ismount", lambda path: str(path) == str(a.path("Projects"))):
+            engine, _report = a.sync()   # The volume is mounted again and the checkout is not on it: the loss is confirmed.
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.alerts(engine), [])
 
     def test_a_folder_that_is_ordinary_again_with_its_checkouts_confirms_a_later_loss(self):
         a = self.installed_a("neighbor")
@@ -593,6 +642,34 @@ class MoveTests(Case):
         self.assert_nowhere_else(a)
         self.assertEqual(self.index(a)["items"]["sample-rules/emulator"].get("fp") is not None, True)
 
+    def test_a_held_move_keeps_the_global_block_until_the_machine_accepts_it(self):
+        self.start('[[sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n')
+        a = self.machine_with(policy=dict(ALL_APPLY, other_changes="ask"))
+        self.repo(a, "sample-app")
+        a.sync()
+        self.assertIn("Shut the emulator down", a.read(".claude", "CLAUDE.md"))
+        self.change(DEFAULT + EMULATOR)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn("Shut the emulator down", a.read(".claude", "CLAUDE.md"), "the held move leaves the global version in place")
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.index(a).get("scoped_items", []), [])
+
+    def test_undo_of_the_run_that_scoped_a_section_puts_it_back_in_the_instruction_files(self):
+        self.start('[[sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n')
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        self.change(DEFAULT + EMULATOR)
+        a.sync()
+        self.assertEqual(self.index(a).get("scoped_items"), ["sample-rules/emulator"])
+        self.assertEqual(len(self.installed(a)), 2)
+        self.assertEqual(self.run_cli(a, "undo", "--yes"), 0)
+        self.assertEqual(self.index(a).get("scoped_items", []), [])
+        a.sync()
+        self.assertIn("Shut the emulator down", a.read(".claude", "CLAUDE.md"))
+        self.assertEqual(self.installed(a), [])
+
     def test_a_pin_to_the_global_version_does_not_publish_the_section_globally_again(self):
         self.start('[[sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n')
         a = self.machine_with()
@@ -610,7 +687,7 @@ class MoveTests(Case):
         self.assertFalse(claude.exists() and "Shut the emulator" in claude.read_text(encoding="utf-8"))
         plan = Planner(a.layout, engine.machine, engine._effective_modules(engine.load_modules()[1], False, engine._current_head())[0], lambda m, i: Tree(m.root), None, {"sample-rules/emulator"}).build()
         self.assertEqual([b for b in plan.sections if b.item == "emulator"], [])
-        self.assertIn("scopes it", next(d for d in plan.scoped if d.key == "sample-rules/emulator").reason)
+        self.assertIn("accepted the scope", next(d for d in plan.scoped if d.key == "sample-rules/emulator").reason)
 
     def test_removing_a_scoped_section_from_the_config_retires_its_copies(self):
         self.start(DEFAULT + EMULATOR + RELEASE)
@@ -672,13 +749,6 @@ class RemovalTests(Case):
                 saved = [p.read_text(encoding="utf-8") for p in (a.layout.state / "backups").rglob("*.edited-*")]
                 if flag:
                     self.assertEqual(saved, ["edited\n"])
-
-    def run_cli(self, machine, *args):
-        import io
-        from contextlib import redirect_stdout
-        from agent_kit_sync.cli import main
-        with machine.env(), redirect_stdout(io.StringIO()):
-            return main(list(args))
 
     def test_undo_restores_the_copies_a_run_removed(self):
         self.start(DEFAULT + EMULATOR)
