@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest import mock
 
 from support import ROOT, remove_tree  # noqa: F401  (support puts the repository on sys.path)
-from agent_kit_sync import dispatch, forkrun
+from agent_kit_sync import dispatch, forkrun, processes
 
 POSIX = hasattr(os, "fork") and not sys.platform.startswith("win")
 
@@ -205,10 +205,10 @@ class UnderTheRealDispatcherTests(ForkTestCase):
         driver = self.folder / "driver.py"
         driver.write_text(DRIVER.format(root=str(ROOT)), encoding="utf-8")
         run_env = dict(self.env, **extra)
-        outer = subprocess.run([sys.executable, "-I", "-S", str(driver)], input=spec, capture_output=True, env=run_env, timeout=60)
+        outer = processes.run([sys.executable, "-I", "-S", str(driver)], input=spec, capture_output=True, env=run_env, timeout=60)
         self.assertEqual(outer.returncode, 0, outer.stderr)
         forked = json.loads(outer.stdout)
-        plain = subprocess.run([sys.executable, hook], input=data, capture_output=True, env=run_env, cwd=cwd, timeout=60)
+        plain = processes.run([sys.executable, hook], input=data, capture_output=True, env=run_env, cwd=cwd, timeout=60)
         return forked, [plain.returncode, plain.stdout.hex(), plain.stderr.hex()]
 
     def test_exit_and_quit_work_without_the_site_module(self):
