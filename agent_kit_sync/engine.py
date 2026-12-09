@@ -3108,7 +3108,13 @@ class Engine:
         for copy in plan.copies:
             if self.frozen(f"{copy.module}/{copy.item}"):
                 continue
+            if copy.scoped and not self._inside_scoped_folder(copy.path):
+                # A link in the private folder would send the write to a file elsewhere, such as one in a checkout.
+                self.alerts.raise_("project-section-link", f"agent-kit-sync did not write {copy.path}, because a link makes it resolve outside {self.layout.project_sections}. Remove the link, and the next sync writes the copy.", "agent-kit-sync status")
+                continue
             wanted[copy.key] = copy
+        if not any(c.scoped and not self._inside_scoped_folder(c.path) for c in plan.copies):
+            self.alerts.close("project-section-link")
         collisions = self._collisions(wanted)
         for copy_key in list(wanted):
             if f"{wanted[copy_key].app}|{wanted[copy_key].module}/{wanted[copy_key].item}" in collisions:
@@ -3186,6 +3192,14 @@ class Engine:
         self.journal.finish()
         self._remove_stale(set(wanted), plan)
         self._sweep_scoped_orphans(plan)
+
+    def _inside_scoped_folder(self, path: Path) -> bool:
+        """Whether `path`, with every link in it followed, is still inside the folder of installed copies."""
+        try:
+            real(path).relative_to(real(self.layout.project_sections))
+        except ValueError:
+            return False
+        return True
 
     def _sweep_scoped_orphans(self, plan: Plan) -> None:
         """Remove Markdown files in the installed-copies folder that no index entry names, such as copies an `undo` restored while
@@ -3393,7 +3407,8 @@ class Engine:
         failed = set(plan.failed)
         stale = [key for key in self.index.copies if key not in wanted and not self.frozen(self.index.copies[key]["item_key"])
                  and self.index.copies[key]["item_key"].split("/", 1)[0] not in failed
-                 and not self._other_profile_copy(self.index.copies[key], plan)]
+                 and not self._other_profile_copy(self.index.copies[key], plan)
+                 and not (self.index.copies[key].get("scoped") and not self._inside_scoped_folder(Path(self.index.copies[key]["path"])))]
         removals = []
         for copy_key in stale:
             entry = self.index.copies[copy_key]

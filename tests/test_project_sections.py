@@ -526,6 +526,23 @@ class EditTests(Case):
         self.assertEqual((folder / "notes.txt").read_text(encoding="utf-8"), "notes\n")
         self.assertTrue(self.copy_path(a, "claude", "emulator").is_file())
 
+    @unittest.skipIf(os.name == "nt", "creating a link needs a privilege on Windows")
+    def test_a_link_at_a_copys_place_is_not_written_through(self):
+        a = self.installed_a()
+        path = self.copy_path(a, "claude", "emulator")
+        target = a.path("Projects", "sample-app", "tracked.md")
+        target.write_text("tracked\n", encoding="utf-8")
+        path.unlink()
+        path.symlink_to(target)
+        self.change(extra={"modules/sample-rules/sections/emulator.md": "Changed text.\n"}, message="change the text")
+        engine, _report = a.sync()
+        self.assertEqual(target.read_text(encoding="utf-8"), "tracked\n")
+        self.assertIn("project-section-link", self.alerts(engine))
+        path.unlink()
+        engine, _report = a.sync()
+        self.assertEqual(path.read_text(encoding="utf-8"), "Changed text.\n")
+        self.assertNotIn("project-section-link", self.alerts(engine))
+
     def test_add_refuses_a_name_another_kind_of_item_already_has_and_changes_nothing(self):
         self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n')
         a = self.machine_with()
