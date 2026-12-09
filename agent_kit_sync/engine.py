@@ -13,7 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import checks, gitops, project_scope, render, sections, settings, toml, tomledit
-from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
+from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, inside_without_links, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
 from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
 from .paths import Layout, antigravity_plugin_dir, default_app_home
 from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, values_for
@@ -3199,17 +3199,7 @@ class Engine:
         The kit folder above may be a link, as a dotfile manager makes it, so only the folder of installed copies and what
         lies below it count.
         """
-        base = Path(os.path.abspath(self.layout.project_sections))
-        try:
-            parts = Path(os.path.abspath(path)).relative_to(base).parts
-        except ValueError:
-            return False
-        current = base
-        for part in ("",) + parts:
-            current = current / part if part else current
-            if current.is_symlink():
-                return False
-        return True
+        return inside_without_links(self.layout.project_sections, path)
 
     def _sweep_scoped_orphans(self, plan: Plan) -> None:
         """Remove Markdown files in the installed-copies folder that no index entry names, such as copies an `undo` restored while

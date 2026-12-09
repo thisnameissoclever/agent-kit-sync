@@ -575,6 +575,54 @@ class EditTests(Case):
         self.assertEqual((elsewhere / "stray.md").read_text(encoding="utf-8"), "stray\n")
         self.assertIn("project-section-link", self.alerts(engine))
 
+    def retire_then_undo(self, a, plant):
+        """Retire the copies, let `plant` put a link where undo would restore one, and run undo. Returns what undo said."""
+        (a.path("Projects") / "other").mkdir()
+        remove_tree(a.path("Projects", "sample-app"))
+        a.sync()
+        self.assertEqual(self.installed(a), [])
+        plant()
+        said = []
+        with mock.patch("agent_kit_sync.commands.say", said.append):
+            self.assertEqual(self.run_cli(a, "undo", "--yes"), 0)
+        return said
+
+    @unittest.skipIf(os.name == "nt", "creating a link needs a privilege on Windows")
+    def test_undo_does_not_restore_through_a_link_at_a_copys_place(self):
+        a = self.installed_a()
+        path = self.copy_path(a, "claude", "emulator")
+        outside = a.path("Projects", "sample-backend", "tracked.md")
+        outside.parent.mkdir(parents=True, exist_ok=True)
+        outside.write_text("tracked\n", encoding="utf-8")
+
+        def plant():
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.symlink_to(outside)
+
+        said = self.retire_then_undo(a, plant)
+        self.assertEqual(outside.read_text(encoding="utf-8"), "tracked\n")
+        self.assertTrue(path.is_symlink())
+        self.assertTrue(any(str(path) in line and "Remove the link" in line for line in said), said)
+
+    @unittest.skipIf(os.name == "nt", "creating a link needs a privilege on Windows")
+    def test_undo_does_not_restore_through_a_link_in_a_copys_parent_folder(self):
+        a = self.installed_a()
+        path = self.copy_path(a, "claude", "emulator")
+        parent = a.layout.project_sections / path.relative_to(a.layout.project_sections).parts[0]
+        outside = a.path("elsewhere")
+
+        def plant():
+            outside.mkdir()
+            (outside / "stray.md").write_text("stray\n", encoding="utf-8")
+            if parent.exists():
+                shutil.rmtree(parent)
+            parent.symlink_to(outside)
+
+        said = self.retire_then_undo(a, plant)
+        self.assertEqual(sorted(p.relative_to(outside).as_posix() for p in outside.rglob("*")), ["stray.md"])
+        self.assertEqual((outside / "stray.md").read_text(encoding="utf-8"), "stray\n")
+        self.assertTrue(any(str(path) in line and "Remove the link" in line for line in said), said)
+
     def test_add_refuses_a_name_another_kind_of_item_already_has_and_changes_nothing(self):
         self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n')
         a = self.machine_with()

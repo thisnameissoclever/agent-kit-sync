@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional
 
 from . import VERSION, gitops, sections, toml, tomledit
-from .fsutil import atomic_write, read_or_none, real, sha256
+from .fsutil import atomic_write, inside_without_links, read_or_none, real, sha256
 from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, detect_apps, os_name
 
 SHARED_MEMORY_MODULE = "shared-memory"
@@ -714,6 +714,10 @@ def cmd_undo(args, layout: Layout) -> int:
             path = Path(entry["path"])
             if entry.get("kind") in ("instructions", "settings"):
                 continue  # Shared files: restored key by key and block by block below.
+            if _escapes_scoped_folder(layout, path):
+                # A link in the private folder would send the write or the removal to a file elsewhere, such as one in a checkout.
+                say(f"agent-kit-sync did not restore {path}, because a link makes it resolve outside {layout.project_sections}. Remove the link, then run undo again.")
+                continue
             if entry.get("backup"):
                 # The run put the user's own file back here when it removed the copy. Keep that file,
                 # with any change made to it since, as the backup it came from before reversing.
@@ -751,6 +755,22 @@ def cmd_undo(args, layout: Layout) -> int:
         atomic_write(marker, json.dumps(saved).encode("utf-8"))
     say("Reversed the run. Changes it brought from other machines are pinned on this machine; run agent-kit-sync sync to push the reversal of this machine's own changes.")
     return 0
+
+
+def _escapes_scoped_folder(layout: Layout, path: Path) -> bool:
+    """Whether `path`, a file a run recorded, lies in the folder of installed copies for named repositories but now resolves outside it.
+
+    A run records the resolved path of a file, so the folder of copies is matched under both its own spelling and its parent's
+    resolved spelling, and the check runs on the spelling a sync would write to.
+    """
+    base = Path(os.path.abspath(layout.project_sections))
+    for root in (base, real(base.parent) / base.name):
+        try:
+            relative = Path(os.path.abspath(path)).relative_to(root)
+        except ValueError:
+            continue
+        return not inside_without_links(base, base / relative)
+    return False
 
 
 def _keep_as_backup(path: Path, backup: Path, run_id: str) -> None:

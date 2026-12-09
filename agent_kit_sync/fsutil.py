@@ -35,6 +35,24 @@ def real(path) -> Path:
     return Path(os.path.realpath(path))
 
 
+def inside_without_links(base, path) -> bool:
+    """Whether `path` is inside `base` and no part of it, from `base` down, is a link.
+
+    Links above `base` may exist, as a dotfile manager makes them, so only `base` and what lies below it count.
+    """
+    base = Path(os.path.abspath(base))
+    try:
+        parts = Path(os.path.abspath(path)).relative_to(base).parts
+    except ValueError:
+        return False
+    current = base
+    for part in ("",) + parts:
+        current = current / part if part else current
+        if current.is_symlink():
+            return False
+    return True
+
+
 def is_executable(path) -> bool:
     if WINDOWS:
         return False
