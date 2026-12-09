@@ -1021,6 +1021,35 @@ class ModuleFieldTests(Case):
         self.assertEqual(len(self.installed(a)), 2)
 
 
+    def test_a_held_change_to_the_module_list_keeps_what_was_installed(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with(policy=dict(ALL_APPLY, other_changes="ask", code_changes="ask"))
+        self.repo(a, "sample-app")
+        a.sync()
+        self.assertEqual(len(self.installed(a)), 2)
+        self.change('projects = ["sample-backend"]\n' + EMULATOR)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertTrue(report.held, "narrowing the list is a change to where the module installs, so the policy holds it")
+        self.assertEqual(len(self.installed(a)), 2, "the copies stay while the change is held")
+
+    def test_a_pin_to_an_older_scoped_version_keeps_that_versions_own_repositories(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        old = git(a.layout.config, "rev-parse", "HEAD").strip()
+        self.change('projects = ["sample-backend"]\n' + EMULATOR)
+        a.sync()
+        self.assertEqual(self.installed(a), [], "the current list names only sample-backend")
+        data = a.machine_data()
+        data["overrides"] = {"sample-rules/emulator": {"kind": "pin", "commit": old}}
+        a.write_machine(data)
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(len(self.installed(a)), 2, "the pinned version names sample-app, which is present")
+
+
 class RouteTests(unittest.TestCase):
     def test_routes_follow_the_registering_profile(self):
         from agent_kit_sync.model import Machine

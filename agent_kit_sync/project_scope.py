@@ -622,7 +622,7 @@ def _recorded(entry) -> Optional[dict]:
 def assess(projects_folder, names: Iterable[str], last: Optional[dict] = None) -> Assessment:
     """Discover the configured names and decide what sync accepts, given the record of the last sync (`Assessment.record`).
 
-    A name found as a main checkout is accepted. A name that was accepted at the last sync and now looks lost is still accepted, as `KEPT`, unless the loss is confirmed: reading the files failed, the projects folder or the name's own folder is an empty mount point, a mount point turned into an ordinary folder, or the Git folder recorded for the checkout still holds a repository. A name never accepted before takes what discovery found. A record made for another projects folder is not compared. The check only reads files.
+    A name found as a main checkout is accepted. A name that was accepted at the last sync and now looks lost stays accepted, as `KEPT`, while the loss cannot be confirmed, which is the case when reading the files failed, the projects folder or the name's own folder is an empty mount point, a mount point turned into an ordinary folder, or the Git folder recorded for the checkout still holds a repository. A name never accepted before takes what discovery found. A record made for another projects folder is not compared. The check only reads files.
     """
     names = _distinct(names)
     if projects_folder is None:
