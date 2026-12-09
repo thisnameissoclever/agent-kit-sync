@@ -570,6 +570,24 @@ class EditTests(Case):
         self.assertEqual(manifest.read_bytes(), before)
         self.assertFalse((a.layout.config / "modules" / "sample-rules" / "skills").exists())
 
+    def test_add_refuses_a_taken_name_for_an_agent_a_hook_and_a_file(self):
+        self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n')
+        a = self.machine_with()
+        manifest = a.layout.config / "modules" / "sample-rules" / "module.toml"
+        before = manifest.read_bytes()
+        sources = {"agent": a.path("helper.md"), "hook": a.path("guard.py"), "file": a.path("notes.txt")}
+        for path in sources.values():
+            path.write_text("content\n", encoding="utf-8")
+        for kind, path in sources.items():
+            with self.subTest(kind=kind):
+                said = []
+                with mock.patch("agent_kit_sync.commands.say", said.append):
+                    code = self.run_cli(a, "add", str(path), "--module", "sample-rules", "--kind", kind, "--name", "emulator")
+                self.assertEqual(code, 2)
+                self.assertTrue(any("already has an item named emulator" in line for line in said), said)
+                self.assertEqual(manifest.read_bytes(), before)
+        self.assertEqual(sorted(p.name for p in (a.layout.config / "modules" / "sample-rules").iterdir() if p.name != ".git"), ["module.toml", "sections"])
+
     def test_add_refuses_a_section_name_a_scoped_section_already_has_and_changes_nothing(self):
         self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n')
         a = self.machine_with()
@@ -913,6 +931,24 @@ class ManifestMergeTests(Case):
         merged = engine._union_manifest((DEFAULT + EMULATOR).encode("utf-8"), old.encode("utf-8")).decode("utf-8")
         self.assertEqual(merged.count('name = "emulator"'), 1)
         self.assertNotIn("[[project_sections]]", merged)
+
+
+    def test_restoring_manifest_entries_matches_a_section_across_both_tables(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        with a.env():
+            engine = Engine(a.layout)
+        manifest = engine.checkout / "modules" / "sample-rules" / "module.toml"
+        head = git(engine.checkout, "rev-parse", "HEAD").strip()
+        manifest.write_text(DEFAULT, encoding="utf-8")
+        self.assertTrue(engine._restore_manifest_entries("sample-rules", head, head, {}))
+        restored = manifest.read_text(encoding="utf-8")
+        self.assertIn("[[project_sections]]", restored)
+        self.assertEqual(restored.count('name = "emulator"'), 1)
+        moved = '[[sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n'
+        manifest.write_text(moved, encoding="utf-8")
+        engine._restore_manifest_entries("sample-rules", head, head, {})
+        self.assertEqual(manifest.read_text(encoding="utf-8"), moved)
 
 
 class RemovalTests(Case):
