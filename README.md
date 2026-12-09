@@ -44,6 +44,7 @@ agent-kit-sync accepts no responsibility for anything that leaks from a public c
 | Skills | `~/.claude/skills/` | `~/.agents/skills/` | Reads the Claude Code and Codex folders | `~/.gemini/config/plugins/agent-kit-sync/skills/` |
 | Subagent definitions | `~/.claude/agents/` | `~/.codex/agents/` (TOML) | `~/.cursor/agents/` | `~/.gemini/config/plugins/agent-kit-sync/agents/` |
 | Instruction sections | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md` | `~/.cursor/rules/agent-kit-sync--*.mdc`, written only | `~/.gemini/config/plugins/agent-kit-sync/rules/agent-kit-sync--*.md`, written only |
+| Sections for named repositories | Copies under `installed-project-sections/`, sent as added context at session start | The same | Through Claude Code's registration, with the copy rendered for Cursor | The same, through the plugin's hook |
 | Agent settings | `~/.claude/settings.json` | `~/.codex/config.toml` | Not yet | Not yet |
 | Hooks | Registered in `settings.json` | Registered in `hooks.json` | Runs Claude Code's hooks | Registered in plugin `hooks.json` |
 
@@ -240,6 +241,39 @@ agent-kit-sync keeps one record per instruction file of what it last wrote into 
 Records made before this change were one per app, with no file. A sync keeps such a record for the first file whose block is exactly what the record says. It cannot tell which file the record was made for, so it does not guess for any other file that has no record of its own. The config repo's text is written over the block, or the block is removed when the config repo no longer has the section, and nothing is carried back, so old text never reaches the config repo because of a record. The exception is text that is neither the record's nor the config repo's: it may be an edit made just before the update, so it is saved in a held change of kind `edit-conflict`, whichever folder the sync reaches first. For a block that was overwritten, `discard` keeps the config repo's text and remembers the discarded text, so no other folder saves it again, and `use-this` puts the saved text back into the block for the next sync that sees that folder to carry back. For a removed block only `discard` is offered. A block missing from the file is written, not read as a deletion. The old record stays in the index, marked as used, so that every other folder of the app is judged the same way, and it is never used to carry an edit back. `agent-kit-sync uninstall --without-sync` removes a block that has no record of its own only when it holds the old record's text, and leaves an edited block as it is. An older version of the tool does not know these records. Run on a machine with two folders for one app, after both folders have records, it can again read the stale folder's text as an edit and commit it over newer text in the config repo, which is the incident this change prevents. Update agent-kit-sync on every machine.
 
 `agent-kit-sync status` shows the size of each instruction file. Codex reads its global `AGENTS.md` in full; its 32 KiB limit applies only to `AGENTS.md` files in project folders, which agent-kit-sync does not write. Codex reads `AGENTS.override.md` instead of `AGENTS.md` when that file exists, and `agent-kit-sync doctor` reports it.
+
+### How a session gets sections for named repositories
+
+The dispatcher that every app already runs at session start reads the installed copies and adds the ones that apply to the session as added context, before the first model request. Nothing is written into a checkout, an instruction file, or a rule file. A copy applies when the folder the session opened, or any workspace folder, belongs to a repository with the same Git folder as a main checkout that the last sync accepted for one of the names the section lists. The check reads Git's own files and starts no process.
+
+- A linked worktree works at once, wherever it sits (under `~/.local/share/worktrees/sample-app/`, in `sample-app/.claude/worktrees/`, or anywhere else), because its Git files point at the main checkout's Git folder. A new main checkout qualifies at the next sync.
+- A clone of the same remote in another folder has a Git folder of its own and gets nothing. A repository nested inside a named one, and a submodule, is a repository of its own and gets nothing from its parent.
+- When the named main checkout is gone or cannot be read, a worktree that survives it gets nothing.
+- A workspace with several folders loads the union of what each folder earns, each section once. A folder that belongs to no named repository adds nothing and removes nothing, so a workspace holding `sample-app` and an unrelated repository still gets `sample-app`'s sections, and they apply while you work in the unrelated one.
+- Each copy also has to pass three checks. It sits under the profile of the settings that registered the hook, with no link anywhere below `installed-project-sections/`, and its text hashes to the value the sync recorded. An edited copy is not delivered until the next sync saves the edit and rebuilds it.
+- A line that imports an installed support file, such as `@/path/to/installed/sample-rules/style.md`, is replaced by that file's text, except inside a code fence. A hook's added context does not follow `@` imports by itself. When a section imports anything else, or the sections that apply do not fit in what is left of 10,000 characters after the context other hooks add and a margin of 1,000 (10,000 is Cursor's measured limit, applied to every app because Codex's own budget has not been verified), the session is given the paths of the copies to read in full instead. The project's text comes after what other hooks say, so an app that cuts the end of the added context cuts the project's text first. When other hooks already fill the limit, even the short list of copies can be cut; `doctor` does not report that case.
+
+| App | Delivered at | Child agents | What has been checked |
+| --- | --- | --- | --- |
+| Claude Code | `SessionStart`, which fires again on resume, clear, and compaction | `SubagentStart`, registered only while a copy needs it | The dispatcher's answer to saved startup input, with fake homes. No real session has confirmed it. |
+| Codex | `SessionStart` | `SubagentStart`, registered only while a copy needs it; Codex runs it only after the entry is approved | The same. |
+| Cursor | Claude Code's `SessionStart` entry, with the copy rendered for Cursor under Claude Code's profile | None. agent-kit-sync adds no context to Cursor's child-agent event, because it has not verified that Cursor reads it. | The same. A machine with Cursor and without Claude Code has no registration yet, and `status` and `doctor` say so. Cursor's cloud agents are not checked. |
+| Antigravity | `SessionStart`, through the plugin's hook, as injected steps | None. The dispatcher has no Antigravity child-agent event. | A saved startup request and response only. |
+
+A session that starts outside a matching repository and later works inside one gets none of these sections. Start a new session in the checkout; the same holds for a coordinator that works from another folder. A resumed conversation can keep the text it had. Nothing reaches a session of Claude Code started with `--bare`, an Agent SDK client that leaves out user settings, or an app that has disabled or not approved its hooks.
+
+`agent-kit-sync status` and `doctor` say what each section does on this machine, which routes are registered, and which copy is not delivered and why. With neither repository on the machine, `status` shows where it looked:
+
+```text
+Section sample-rules/emulator, meant for sample-app, sample-backend: no repository it names is on this machine (sample-app: no folder named sample-app in /home/me/Projects; sample-backend: no folder named sample-backend in /home/me/Projects).
+```
+
+With `sample-app` cloned, it shows:
+
+```text
+Section sample-rules/emulator, meant for sample-app, sample-backend: installed for sample-app.
+Section sample-rules/release, meant for sample-backend: no repository it names is on this machine (sample-backend: no folder named sample-backend in /home/me/Projects).
+```
 
 ## Hooks
 
@@ -475,6 +509,7 @@ A `[policy]` table in `kit.toml` removes the per-machine protections of the rows
 ## Current limits
 
 - Cursor's and Antigravity's settings are not supported yet.
+- Sections for named repositories reach only a session that starts inside a matching repository, and a real client session has not yet confirmed delivery for any app. Cursor-only machines and Antigravity child agents have no route.
 - Skills from other repositories, such as public skill collections, cannot be added as sources yet.
 - Test results cover only the systems on which the tests actually ran. The optional **Tests** workflow can test agent-kit-sync on Linux, macOS, and Windows on demand. Your own hooks are tested on Windows only when a Windows machine installs them.
 

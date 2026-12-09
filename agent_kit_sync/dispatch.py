@@ -196,7 +196,8 @@ class Combined:
             self.reasons.append(reason)
 
 
-def combine(app: str, event: str, results) -> Combined:
+def combine(app: str, event: str, results, child_plain: bool = False) -> Combined:
+    """`child_plain` keeps plain text a hook prints at a child agent's start, which is context only when scoped text goes with it."""
     out = Combined()
     for result in results:
         hook = result["hook"]
@@ -233,7 +234,7 @@ def combine(app: str, event: str, results) -> Combined:
         data = parse_json(result["stdout"])
         if data is None:
             text = result["stdout"].decode("utf-8", "replace").strip()
-            if text and event in ("session_start", "user_prompt"):
+            if text and (event in ("session_start", "user_prompt") or (event == "subagent_start" and child_plain)):
                 out.context.append(text)
             continue
         specific = data.get("hookSpecificOutput") if isinstance(data.get("hookSpecificOutput"), dict) else {}
@@ -377,14 +378,15 @@ def alert_lines(event: str, alerts: list) -> tuple:
     return user, context
 
 
-def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny: bool):
+def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny: bool, scoped: str = ""):
     """When one native hook ran and did not fail, return its own (exit code, stdout, stderr, delivered alerts).
 
-    The output stays byte for byte what the hook printed unless alerts must be added, or the hook
-    asked for confirmation where the app may not enforce it (Codex, and any machine with Cursor,
-    as in emit), which becomes a refusal telling the agent to ask. Alerts
-    that cannot be added without rewriting the output, after exit code 2 or plain text, wait for
-    the session's next event. Returns None when the combining path must handle the results.
+    The output stays byte for byte what the hook printed unless alerts or the text of scoped sections (`scoped`) must be
+    added, or the hook asked for confirmation where the app may not enforce it (Codex, and any machine with Cursor,
+    as in emit), which becomes a refusal telling the agent to ask. Alerts that cannot be added without rewriting the
+    output, after exit code 2, wait for the session's next event. Scoped text does not wait: after exit code 2 the hook's
+    own decision stands and the text is not added, and with empty output or plain text the combining path adds it. Returns
+    None when the combining path must handle the results.
     """
     if len(results) != 1:
         return None
@@ -395,21 +397,26 @@ def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny:
     if result["code"] == 2:
         return 2, stdout, stderr, []
     if not stdout.strip():
-        if alerts or (app == "codex" and event in ("stop", "subagent_stop")):
-            return None  # The combining path adds the alerts, or the empty object Codex needs on stop.
+        if alerts or scoped or (app == "codex" and event in ("stop", "subagent_stop")):
+            return None  # The combining path adds the alerts and the scoped text, or the empty object Codex needs on stop.
         return 0, stdout, stderr, []
     data = parse_json(stdout)
-    if data is None and alerts and event in ("session_start", "user_prompt"):
-        return None  # Plain text here is context; the combining path keeps it and adds the alerts.
+    if data is None and (alerts or scoped) and event in ("session_start", "user_prompt", "subagent_start"):
+        return None  # Plain text here is context; the combining path keeps it and adds the alerts and the scoped text.
     if not isinstance(data, dict):
         return 0, stdout, stderr, []
     specific = data.get("hookSpecificOutput") if isinstance(data.get("hookSpecificOutput"), dict) else None
     convert_ask = (ask_is_deny or app == "codex") and specific is not None and specific.get("permissionDecision") == "ask"
-    if not alerts and not convert_ask:
+    if not alerts and not scoped and not convert_ask:
         return 0, stdout, stderr, []
     user, context = alert_lines(event, alerts)
     if user:
         data["systemMessage"] = "\n".join(([str(data["systemMessage"])] if data.get("systemMessage") else []) + user)
+    if scoped:
+        # What the hook said comes first, then the project's text, then the alert line, so an app that cuts the end cuts the project's text first.
+        if specific is None:
+            specific = data["hookSpecificOutput"] = {"hookEventName": APP_EVENTS.get(app, {}).get(event, event)}
+        specific["additionalContext"] = "\n\n".join(([str(specific["additionalContext"])] if specific.get("additionalContext") else []) + [scoped])
     if context and (event not in ("stop", "subagent_stop") or app == "claude"):
         if specific is None:
             specific = data["hookSpecificOutput"] = {"hookEventName": APP_EVENTS.get(app, {}).get(event, event)}
@@ -420,6 +427,24 @@ def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny:
         note = "Ask the user before running this; the app does not support confirmation prompts from hooks." if ask_is_deny else "Ask the user before running this."
         specific["permissionDecisionReason"] = (reason + "\n" if reason else "") + note
     return 0, json.dumps(data).encode("utf-8"), stderr, alerts
+
+
+def context_length(results: list) -> int:
+    """The length, in UTF-16 code units, of the context the hooks that ran add, which counts against the app's limit."""
+    total = 0
+    for result in results:
+        if failed(result):
+            continue
+        data = parse_json(result["stdout"])
+        if result["hook"].get("protocol") == "kit":
+            text = (data or {}).get("agent_context") or ""
+        elif data is None:
+            text = result["stdout"].decode("utf-8", "replace")
+        else:
+            specific = data.get("hookSpecificOutput") if isinstance(data.get("hookSpecificOutput"), dict) else {}
+            text = specific.get("additionalContext") or ""
+        total += len(str(text).encode("utf-16-le", "surrogatepass")) // 2
+    return total
 
 
 def without_transcripts(payload: dict) -> dict:
@@ -524,6 +549,18 @@ def main(layout_root, launcher, app: str, event: str) -> int:
             except Exception:
                 payload = without_transcripts(payload)
         raw = json.dumps(payload).encode("utf-8")
+    selection = None
+    if event in ("session_start", "subagent_start") and any(isinstance(e, dict) and e.get("scoped") for e in index.get("copies", {}).values()):
+        # The sections meant for the repositories this session opened. A failure here costs only their text, and `doctor` reports it.
+        try:
+            from . import startup_sections
+        except Exception:
+            startup_sections = None
+        if startup_sections is not None:
+            try:
+                selection = startup_sections.selection_for(layout_root, index, app, calling, event, raw_payload, payload)
+            except Exception as error:
+                startup_sections.record_failure(state, error)
     results = []
     if hooks:
         env = dict(os.environ)
@@ -539,13 +576,20 @@ def main(layout_root, launcher, app: str, event: str) -> int:
     if session and deliver_alerts:
         fresh = unseen_alerts(state, session)
     cursor_ask_is_deny = calling == "cursor" or (app == "claude" and os.path.isdir(os.path.join(os.path.expanduser("~"), ".cursor")))
+    scoped = ""
+    if selection is not None and selection.sections:
+        # The app cuts the whole added context, so the text takes only what the hooks' own context leaves.
+        try:
+            scoped = startup_sections.render(selection, startup_sections.INLINE_LIMIT - startup_sections.MARGIN - context_length(results))
+        except Exception as error:
+            startup_sections.record_failure(state, error)
     # Cursor and Antigravity get every answer through emit(), so stdout() reads one shape, not exit code 2 or plain text.
-    passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny)
+    passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped)
     if passed is None:
-        combined = combine(app, event, results)
+        combined = combine(app, event, results, bool(scoped))
         user, context = alert_lines(event, fresh)
         combined.user += user
-        combined.context += context
+        combined.context = combined.context + ([scoped] if scoped else []) + context
         delivered = fresh
     # Start a background sync when this event calls for one.
     want_sync = event == "session_start"
@@ -567,23 +611,32 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         err = lone["stderr"] if lone and lone["hook"].get("protocol", "native") == "native" and not failed(lone) else b""
     else:
         code, out, err, delivered = passed
+    carries_text = bool(scoped) and code != 2
     if calling == "cursor":
         try:
             out = cursor.stdout(event, out, state, session, payload)
-        except Exception:
+        except Exception as error:
             out = cursor_fallback(event, combined)
             delivered = []  # The fallback answer carries no alerts; show them at a later event.
+            if carries_text:
+                startup_sections.record_failure(state, error)   # The fallback answer carries no text either.
+                carries_text = False
     elif calling == "antigravity":
         try:
             out = antigravity.stdout(event, out, raw_payload, payload)
-        except Exception:
+        except Exception as error:
             out = antigravity.fallback(event, combined, raw_payload)
             delivered = []
+            if carries_text:
+                startup_sections.record_failure(state, error)
+                carries_text = False
         if event == "user_prompt" and run_user_prompt and combined.decision not in ("deny", "continue"):
             try:
                 antigravity.record_user_prompt(raw_payload, state)
             except Exception:
                 pass
+    if carries_text:
+        startup_sections.clear_failure(state)   # Only an answer that carries the text shows that choosing it works again.
     if session:
         mark_shown(state, session, delivered)
     if err:

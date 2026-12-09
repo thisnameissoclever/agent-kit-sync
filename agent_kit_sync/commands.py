@@ -530,6 +530,10 @@ def cmd_doctor(args, layout: Layout) -> int:
                     parsed = None
                 if not isinstance(parsed, dict):
                     problems.append(f"The Antigravity dispatcher returned non-JSON output on a sample {event} event: {out[:200]}")
+    from .state import Index
+    scoped_notes, scoped_problems = scoped_report(layout, machine, Index(layout))
+    notes.extend(scoped_notes)
+    problems.extend(scoped_problems)
     for line in notes:
         say(line)
     for line in problems:
@@ -612,6 +616,85 @@ def _bash_form_without_git_bash(data: dict, layout: Layout) -> List[str]:
 
 def _registered(data: dict, layout: Layout) -> List[str]:
     return [event for event, _handler in _own_entries(data, layout)]
+
+
+SCOPED_LAUNCH_LIMIT = ("A session gets the sections for the repositories it opened when it starts. A session that starts outside a matching repository and later works inside one gets none of them, "
+                       "and so does a coordinator that works from another folder. Start a new session in the checkout.")
+SCOPED_UNREACHED = "Nothing reaches a session of Claude Code started with --bare, an Agent SDK client that leaves out user settings, or an app that has disabled or not approved its hooks."
+
+
+def scoped_report(layout: Layout, machine, index, decisions=None):
+    """(notes, problems) about how sections for named repositories reach sessions on this machine.
+
+    `decisions` are the planner's `ScopedDecision`s, which say why a section installs or does not. The check reads the
+    installed copies and each app's hook registration; it starts no session.
+    """
+    from .startup_sections import needs_child_event
+    notes: List[str] = []
+    problems: List[str] = []
+    entries = [entry for entry in index.copies.values() if entry.get("scoped")]
+    decisions = list(decisions or [])
+    if not entries and not decisions:
+        return notes, problems
+    for decision in decisions:
+        meant = f", meant for {', '.join(decision.projects)}" if decision.projects else ""
+        notes.append(f"Section {decision.key}{meant}: {decision.reason}.")
+    if entries:
+        notes.append(SCOPED_LAUNCH_LIMIT)
+        notes.append(SCOPED_UNREACHED)
+    apps = {entry.get("app") for entry in entries}
+    registered: Dict[str, List[str]] = {}
+    if "claude" in machine.apps:
+        registered["claude"] = _registered(_json(machine.app_homes["claude"] / "settings.json"), layout)
+    if "codex" in machine.apps:
+        registered["codex"] = _registered(_json(machine.app_homes["codex"] / "hooks.json"), layout)
+    if "antigravity" in machine.apps:
+        registered["antigravity"] = _antigravity_registered(_json(antigravity_plugin_dir(machine.app_homes["antigravity"]) / "hooks.json"), layout)
+    names = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
+    failure = read_or_none(layout.state / "startup-error.txt")
+    if failure is not None:
+        problems.append(f"The last attempt to deliver sections for named repositories failed: {failure.decode('utf-8', 'replace')}")
+    from .paths import default_app_home
+    from .project_scope import profile_id
+    # Cursor reads Claude Code's registration, so a section only for Cursor still needs that registration checked.
+    checked = (apps | ({"claude"} if "cursor" in apps else set())) & set(machine.apps)   # A copy of an app removed from the machine waits for the sync that prunes it.
+    for app in ("claude", "codex"):
+        if app not in checked:
+            continue
+        # A session reads the copies of the profile its own settings folder names; the sync wrote them for the folder it saw.
+        here, wrote = profile_id(app, default_app_home(app)), profile_id(app, machine.app_homes[app])
+        if here != wrote:
+            problems.append(f"In this environment {names[app]}'s settings folder is {default_app_home(app)}, but the copies were written for {machine.app_homes[app]}, so a session started from this environment gets no sections for named repositories.")
+        events = registered.get(app, [])
+        if app in apps:
+            notes.append(f"{names[app]} reads its copies at SessionStart ({'registered' if 'SessionStart' in events else 'not registered'}) and, for a child agent, at SubagentStart ({'registered' if 'SubagentStart' in events else 'not registered'}).")
+        if "SessionStart" not in events:
+            problems.append(f"{names[app]} has no agent-kit-sync SessionStart entry, so sections for named repositories do not reach it. Run agent-kit-sync repair.")
+        elif needs_child_event(layout, machine, app) and "SubagentStart" not in events:
+            problems.append(f"{names[app]} has no agent-kit-sync SubagentStart entry, so a child agent does not get sections for named repositories. Run agent-kit-sync repair.")
+    if "cursor" in apps:
+        if "claude" in machine.apps:
+            notes.append("Cursor reads the copies rendered for it through Claude Code's SessionStart entry. agent-kit-sync adds no context to Cursor's child-agent start, because it has not verified that Cursor reads it, so a child agent Cursor starts does not get them. No real Cursor session has confirmed delivery.")
+        else:
+            problems.append("Cursor has no agent-kit-sync hook registration without Claude Code on this machine, so sections for named repositories do not reach it.")
+    if "antigravity" in apps:
+        notes.append("Antigravity gets its copies at SessionStart through the plugin's hooks. That route has been checked only against a saved startup request and response, not a real session, and the dispatcher has no child-agent start event for it.")
+        if "SessionStart" not in registered.get("antigravity", []):
+            problems.append("Antigravity's plugin has no agent-kit-sync SessionStart entry, so sections for named repositories do not reach it. Run agent-kit-sync repair.")
+    for entry in entries:
+        path = Path(entry["path"])
+        base = layout.project_sections
+        if not inside_without_links(base, path):
+            problems.append(f"The installed copy {path} is behind a link, so it is not delivered. Remove the link; the next sync writes the copy.")
+            continue
+        data = read_or_none(path)
+        if data is None:
+            problems.append(f"The installed copy {path} is missing, so it is not delivered. The next sync writes it again.")
+        elif sha256(data) != entry.get("hash"):
+            problems.append(f"The installed copy {path} was edited, so it is not delivered. The next sync saves the edit under state/backups and rebuilds it.")
+        elif not isinstance(entry.get("projects"), list):
+            problems.append(f"The installed copy {path} has no record of the repositories its section names, so it is not delivered. The next sync records them.")
+    return notes, problems
 
 
 def _antigravity_registered(data: dict, layout: Layout) -> List[str]:

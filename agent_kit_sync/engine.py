@@ -3135,7 +3135,9 @@ class Engine:
                 expected = self.carried[copy.key]
             if self.forced(f"{copy.module}/{copy.item}") and current is not None:
                 expected = sha256(current)
-            breaks_only = entry is not None and current is not None and sha256(current) != expected and self._copy_line_breaks_only(copy.key, entry, current)
+            # An installed copy of a scoped section is output only and is read by its hash, so other line breaks are an edit to rebuild.
+            breaks_only = (not copy.scoped and entry is not None and current is not None and sha256(current) != expected
+                           and self._copy_line_breaks_only(copy.key, entry, current))
             if breaks_only and copy.data == self.index.rendered(copy.key):
                 continue  # Saved again with other line breaks, and nothing to update: leave it as saved.
             known = entry is not None or copy.key in self.carried
@@ -3158,7 +3160,8 @@ class Engine:
                 if entry is None and copy.key not in self.carried and not copy.scoped:
                     # The file was already here, written by someone else: keep a copy so uninstall leaves it.
                     self._backup_unmanaged(copy, current, None)
-                if entry is None or entry["hash"] != sha256(copy.data):
+                if entry is None or entry["hash"] != sha256(copy.data) or (copy.scoped and entry.get("projects") != list(copy.projects)):
+                    # A scoped copy is recorded again when only its repositories changed, because the startup hook matches against them.
                     self.index.put_copy(copy.key, self._copy_entry(copy), copy.data)
                 self._settled(copy.key)
                 continue
@@ -3356,7 +3359,7 @@ class Engine:
     def _copy_entry(self, copy: Copy) -> dict:
         return {"path": str(copy.path), "app": copy.app, "item_key": f"{copy.module}/{copy.item}", "kind": copy.kind,
                 "source_rel": copy.source_rel, "render_kind": copy.render_kind, "hash": sha256(copy.data),
-                "executable": copy.executable, "local": copy.local, "sig": None, **({"fixed_place": True} if copy.fixed_place else {}), **({"scoped": True} if copy.scoped else {})}
+                "executable": copy.executable, "local": copy.local, "sig": None, **({"fixed_place": True} if copy.fixed_place else {}), **({"scoped": True, "projects": list(copy.projects)} if copy.scoped else {})}
 
     def _collisions(self, wanted: Dict[str, Copy]) -> Set[str]:
         """App items whose destination holds a file the tool did not write."""
