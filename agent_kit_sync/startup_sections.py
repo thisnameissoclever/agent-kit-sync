@@ -134,7 +134,9 @@ def _expand(text: str, index: dict) -> tuple:
             if sha256(data) == entry.get("hash"):
                 files[path] = data
     expanded, unmatched, unreadable = expand_imports(text, files)
-    return expanded, bool(unmatched or unreadable)
+    # An imported file's own imports are not followed, so an import still standing outside a code fence must be read by the agent.
+    _same, standing, _unread = expand_imports(expanded, {})
+    return expanded, bool(unmatched or unreadable or standing)
 
 
 def select(layout_root, index: dict, app: str, calling: str, roots: Iterable[str]) -> Selection:
@@ -179,6 +181,10 @@ def render(selection: Selection, budget: int = INLINE_LIMIT) -> str:
     if not listed:
         return text
     pointer = POINTER + "\n" + "\n".join(f"- {s.path}" for s in listed)
+    if text and _utf16_length(text + pointer) > budget + MARGIN:
+        # The text and the list together would pass the limit, so every section goes in the list, the shortest answer there is.
+        pointer = POINTER + "\n" + "\n".join(f"- {s.path}" for s in selection.sections)
+        text = ""
     return (text + "\n\n" if text else "") + pointer
 
 

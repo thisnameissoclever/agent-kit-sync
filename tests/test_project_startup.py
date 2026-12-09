@@ -373,6 +373,15 @@ class PassThroughTests(Startup):
         note.write_text("RuntimeError: earlier failure", encoding="utf-8")
         self.started(a, "claude", a.home)   # Doctor's own sample start and any unrelated session match no repository.
         self.assertTrue(note.exists())
+        blocking = a.path("exit2.py")
+        blocking.write_text("import sys\nsys.exit(2)\n", encoding="utf-8")
+        index = self.index(a)
+        index["hooks"] = [hook("blocking", ["session_start"], path=str(blocking))]
+        (a.layout.state / "index.json").write_text(json.dumps(index), encoding="utf-8")
+        self.fire(a, "claude", "session_start", {"session_id": "s1", "cwd": str(a.path("Projects", "sample-app"))})
+        self.assertTrue(note.exists())   # The hook's exit code 2 answered without the text.
+        index["hooks"] = []
+        (a.layout.state / "index.json").write_text(json.dumps(index), encoding="utf-8")
         self.started(a, "claude", a.path("Projects", "sample-app"))
         self.assertFalse(note.exists())
 
@@ -513,6 +522,23 @@ class SizeAndImportTests(Startup):
         self.assertIn(startup_sections.POINTER, text)
         self.assertIn(f"- {self.copy_path(a, 'claude', 'emulator')}", text)
         self.assertNotIn("Read this first.", text)
+
+    def test_an_import_inside_an_imported_file_is_listed_for_reading(self):
+        self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n[[files]]\nname = "style"\npath = "style.md"\n',
+                   {"modules/sample-rules/sections/emulator.md": "Read this first.\n@{{kit.module}}/style.md\n", "modules/sample-rules/style.md": "Write plainly.\n@/nowhere/nested.md\n"})
+        a = self.machine_synced()
+        text = self.started(a, "claude", a.path("Projects", "sample-app"))
+        self.assertIn(startup_sections.POINTER, text)
+        self.assertIn(f"- {self.copy_path(a, 'claude', 'emulator')}", text)
+        self.assertNotIn("Write plainly.", text)
+
+    def test_text_and_list_together_that_pass_the_limit_become_one_list(self):
+        selection = startup_sections.Selection([startup_sections.Section("m/a", "/p/a.md", "x" * 900, False), startup_sections.Section("m/b", "/p/b.md", "", True)])
+        self.assertIn("x" * 900, startup_sections.render(selection, 5000))
+        shorter = startup_sections.render(selection, 100)
+        self.assertNotIn("xxx", shorter)
+        self.assertIn("- /p/a.md", shorter)
+        self.assertIn("- /p/b.md", shorter)
 
 
 class BudgetTests(Startup):

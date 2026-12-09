@@ -559,8 +559,6 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         if startup_sections is not None:
             try:
                 selection = startup_sections.selection_for(layout_root, index, app, calling, event, raw_payload, payload)
-                if selection.sections:
-                    startup_sections.clear_failure(state)   # Only a session that earned text shows that choosing it works again.
             except Exception as error:
                 startup_sections.record_failure(state, error)
     results = []
@@ -587,6 +585,8 @@ def main(layout_root, launcher, app: str, event: str) -> int:
             startup_sections.record_failure(state, error)
     # Cursor and Antigravity get every answer through emit(), so stdout() reads one shape, not exit code 2 or plain text.
     passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped)
+    if scoped and (passed is None or passed[0] != 2):
+        startup_sections.clear_failure(state)   # Only an answer that carries the text shows that choosing it works again.
     if passed is None:
         combined = combine(app, event, results, bool(scoped))
         user, context = alert_lines(event, fresh)
