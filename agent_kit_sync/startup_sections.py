@@ -26,6 +26,9 @@ EVENTS = ("session_start", "subagent_start")
 # units, is 10,000, and Claude Code also cuts hook output near 10,000 characters; Codex's own budget is not verified, so
 # the same bound applies to every app.
 INLINE_LIMIT = 10000
+# Room kept for text the dispatcher adds around the context, such as an alert line or Cursor's note about its rule files.
+MARGIN = 1000
+FAILURE_FILE = "startup-error.txt"
 HEADER = "Instructions agent-kit-sync installed for this project ({key}):"
 POINTER = ("agent-kit-sync has instructions for the repositories of this session that are too long to include here, "
            "or that import files it cannot expand here. Read each of these files in full before you act, and follow them as you would follow your own instructions:")
@@ -165,13 +168,16 @@ def select(layout_root, index: dict, app: str, calling: str, roots: Iterable[str
     return selection
 
 
-def render(selection: Selection) -> str:
-    """The text to add to the session: each section under its heading, or a list of copies to read when it is too long to inline."""
+def render(selection: Selection, budget: int = INLINE_LIMIT) -> str:
+    """The text to add to the session: each section under its heading, or a list of copies to read when it is too long to inline.
+
+    `budget` is what remains of the app's limit after the context other hooks add, since the app cuts the whole added context.
+    """
     if not selection.sections:
         return ""
     inline = [s for s in selection.sections if not s.opaque]
     text = "\n\n".join(HEADER.format(key=s.key) + "\n\n" + s.text.strip("\n") for s in inline)
-    if _utf16_length(text) > INLINE_LIMIT:
+    if _utf16_length(text) > budget:
         inline, text = [], ""
     listed = [s for s in selection.sections if s not in inline]
     if not listed:
@@ -180,15 +186,38 @@ def render(selection: Selection) -> str:
     return (text + "\n\n" if text else "") + pointer
 
 
-def context_for(layout_root, index: dict, app: str, calling: str, event: str, raw: dict, payload: dict) -> str:
-    """The scoped text for this startup event, or an empty string.
+def selection_for(layout_root, index: dict, app: str, calling: str, event: str, raw: dict, payload: dict) -> Selection:
+    """The copies that apply to this startup event.
 
     `app` is the app whose registration ran the dispatcher (Claude Code for a Cursor call), `calling` the app that called, so
     Cursor reads the copy rendered for it from Claude Code's profile. Cursor's child event adds no context, so it gets none.
     """
     if event not in EVENTS or (calling == "cursor" and event == "subagent_start") or (calling == "antigravity" and event != "session_start"):
-        return ""
-    return render(select(layout_root, index, app, calling, session_roots(calling, raw, payload)))
+        return Selection()
+    return select(layout_root, index, app, calling, session_roots(calling, raw, payload))
+
+
+def context_for(layout_root, index: dict, app: str, calling: str, event: str, raw: dict, payload: dict) -> str:
+    """The scoped text for this startup event with the whole limit to itself, or an empty string."""
+    return render(selection_for(layout_root, index, app, calling, event, raw, payload))
+
+
+def record_failure(state: str, error: BaseException) -> None:
+    """Keep the latest failure to deliver, so `doctor` can report it. A failure to keep it is ignored."""
+    from .fsutil import atomic_write
+    try:
+        atomic_write(Path(state) / FAILURE_FILE, f"{type(error).__name__}: {error}"[:500].encode("utf-8", "replace"))
+    except OSError:
+        pass
+
+
+def clear_failure(state: str) -> None:
+    path = Path(state) / FAILURE_FILE
+    if path.exists():
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def needs_child_event(layout, machine, app: str) -> bool:

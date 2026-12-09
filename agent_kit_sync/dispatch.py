@@ -196,7 +196,8 @@ class Combined:
             self.reasons.append(reason)
 
 
-def combine(app: str, event: str, results) -> Combined:
+def combine(app: str, event: str, results, child_plain: bool = False) -> Combined:
+    """`child_plain` keeps plain text a hook prints at a child agent's start, which is context only when scoped text goes with it."""
     out = Combined()
     for result in results:
         hook = result["hook"]
@@ -233,7 +234,7 @@ def combine(app: str, event: str, results) -> Combined:
         data = parse_json(result["stdout"])
         if data is None:
             text = result["stdout"].decode("utf-8", "replace").strip()
-            if text and event in ("session_start", "user_prompt", "subagent_start"):
+            if text and (event in ("session_start", "user_prompt") or (event == "subagent_start" and child_plain)):
                 out.context.append(text)
             continue
         specific = data.get("hookSpecificOutput") if isinstance(data.get("hookSpecificOutput"), dict) else {}
@@ -428,6 +429,24 @@ def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny:
     return 0, json.dumps(data).encode("utf-8"), stderr, alerts
 
 
+def context_length(results: list) -> int:
+    """The length, in UTF-16 code units, of the context the hooks that ran add, which counts against the app's limit."""
+    total = 0
+    for result in results:
+        if failed(result):
+            continue
+        data = parse_json(result["stdout"])
+        if result["hook"].get("protocol") == "kit":
+            text = (data or {}).get("agent_context") or ""
+        elif data is None:
+            text = result["stdout"].decode("utf-8", "replace")
+        else:
+            specific = data.get("hookSpecificOutput") if isinstance(data.get("hookSpecificOutput"), dict) else {}
+            text = specific.get("additionalContext") or ""
+        total += len(str(text).encode("utf-16-le", "surrogatepass")) // 2
+    return total
+
+
 def without_transcripts(payload: dict) -> dict:
     """Cursor or Antigravity input without its transcripts, which a hook expecting Claude Code's format would misread."""
     return {key: value for key, value in payload.items() if key not in ("transcript_path", "agent_transcript_path", "transcriptPath")}
@@ -530,14 +549,19 @@ def main(layout_root, launcher, app: str, event: str) -> int:
             except Exception:
                 payload = without_transcripts(payload)
         raw = json.dumps(payload).encode("utf-8")
-    scoped = ""
+    selection = None
     if event in ("session_start", "subagent_start") and any(isinstance(e, dict) and e.get("scoped") for e in index.get("copies", {}).values()):
-        # The text of the sections meant for the repositories this session opened. A failure here costs only that text.
+        # The sections meant for the repositories this session opened. A failure here costs only their text, and `doctor` reports it.
         try:
             from . import startup_sections
-            scoped = startup_sections.context_for(layout_root, index, app, calling, event, raw_payload, payload)
         except Exception:
-            scoped = ""
+            startup_sections = None
+        if startup_sections is not None:
+            try:
+                selection = startup_sections.selection_for(layout_root, index, app, calling, event, raw_payload, payload)
+                startup_sections.clear_failure(state)
+            except Exception as error:
+                startup_sections.record_failure(state, error)
     results = []
     if hooks:
         env = dict(os.environ)
@@ -553,10 +577,17 @@ def main(layout_root, launcher, app: str, event: str) -> int:
     if session and deliver_alerts:
         fresh = unseen_alerts(state, session)
     cursor_ask_is_deny = calling == "cursor" or (app == "claude" and os.path.isdir(os.path.join(os.path.expanduser("~"), ".cursor")))
+    scoped = ""
+    if selection is not None and selection.sections:
+        # The app cuts the whole added context, so the text takes only what the hooks' own context leaves.
+        try:
+            scoped = startup_sections.render(selection, startup_sections.INLINE_LIMIT - startup_sections.MARGIN - context_length(results))
+        except Exception as error:
+            startup_sections.record_failure(state, error)
     # Cursor and Antigravity get every answer through emit(), so stdout() reads one shape, not exit code 2 or plain text.
     passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped)
     if passed is None:
-        combined = combine(app, event, results)
+        combined = combine(app, event, results, bool(scoped))
         user, context = alert_lines(event, fresh)
         combined.user += user
         combined.context = ([scoped] if scoped else []) + combined.context + context

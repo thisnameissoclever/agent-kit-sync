@@ -637,7 +637,8 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
     if not entries and not decisions:
         return notes, problems
     for decision in decisions:
-        notes.append(f"Section {decision.key}, meant for {', '.join(decision.projects)}: {decision.reason}.")
+        meant = f", meant for {', '.join(decision.projects)}" if decision.projects else ""
+        notes.append(f"Section {decision.key}{meant}: {decision.reason}.")
     if entries:
         notes.append(SCOPED_LAUNCH_LIMIT)
         notes.append(SCOPED_UNREACHED)
@@ -650,9 +651,18 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
     if "antigravity" in machine.apps:
         registered["antigravity"] = _antigravity_registered(_json(antigravity_plugin_dir(machine.app_homes["antigravity"]) / "hooks.json"), layout)
     names = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
+    failure = read_or_none(layout.state / "startup-error.txt")
+    if failure is not None:
+        problems.append(f"The last attempt to deliver sections for named repositories failed: {failure.decode('utf-8', 'replace')}")
+    from .paths import default_app_home
+    from .project_scope import profile_id
     for app in ("claude", "codex"):
         if app not in apps:
             continue
+        # A session reads the copies of the profile its own settings folder names; the sync wrote them for the folder it saw.
+        here, wrote = profile_id(app, default_app_home(app)), profile_id(app, machine.app_homes[app])
+        if here != wrote:
+            problems.append(f"In this environment {names[app]}'s settings folder is {default_app_home(app)}, but the copies were written for {machine.app_homes[app]}, so a session started from this environment gets no sections for named repositories.")
         events = registered.get(app, [])
         notes.append(f"{names[app]} reads its copies at SessionStart ({'registered' if 'SessionStart' in events else 'not registered'}) and, for a child agent, at SubagentStart ({'registered' if 'SubagentStart' in events else 'not registered'}).")
         if "SessionStart" not in events:

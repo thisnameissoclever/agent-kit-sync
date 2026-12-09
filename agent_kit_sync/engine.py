@@ -3135,7 +3135,9 @@ class Engine:
                 expected = self.carried[copy.key]
             if self.forced(f"{copy.module}/{copy.item}") and current is not None:
                 expected = sha256(current)
-            breaks_only = entry is not None and current is not None and sha256(current) != expected and self._copy_line_breaks_only(copy.key, entry, current)
+            # An installed copy of a scoped section is output only and is read by its hash, so other line breaks are an edit to rebuild.
+            breaks_only = (not copy.scoped and entry is not None and current is not None and sha256(current) != expected
+                           and self._copy_line_breaks_only(copy.key, entry, current))
             if breaks_only and copy.data == self.index.rendered(copy.key):
                 continue  # Saved again with other line breaks, and nothing to update: leave it as saved.
             known = entry is not None or copy.key in self.carried
