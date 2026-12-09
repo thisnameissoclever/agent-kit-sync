@@ -175,6 +175,20 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "item"
 
 
+def _name_taken(manifest_text: str, name: str) -> bool:
+    """Whether any table of the module already has an item with this name; every item of a module needs its own."""
+    from .model import ITEM_TABLES
+    try:
+        data = toml.loads(manifest_text)
+    except toml.TOMLDecodeError:
+        return False
+    return any(isinstance(entry, dict) and entry.get("name") == name for table in ITEM_TABLES for entry in data.get(table, []))
+
+
+def _name_taken_message(module: str, name: str) -> str:
+    return f"Module {module} already has an item named {name}. Give the new item another name with --name."
+
+
 def cmd_add(args, layout: Layout) -> int:
     source = Path(args.path).expanduser().resolve()
     if not source.exists():
@@ -200,6 +214,9 @@ def cmd_add(args, layout: Layout) -> int:
         return 1
     if kind == "skill":
         name = args.name or slug(source.name)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         dest = root / "skills" / name
         if dest.exists():
             say(f"{dest} already exists.")
@@ -210,6 +227,9 @@ def cmd_add(args, layout: Layout) -> int:
         text = tomledit.append_entry(text, "skills", {"name": name, "dir": f"skills/{name}"})
     elif kind == "agent":
         name = args.name or slug(source.stem)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         data = source.read_bytes()
         if source.suffix == ".toml":
             data = _agent_from_codex(source).encode("utf-8")
@@ -217,6 +237,9 @@ def cmd_add(args, layout: Layout) -> int:
         text = tomledit.append_entry(text, "agents", {"name": name, "file": f"agents/{name}.md"})
     elif kind == "hook":
         name = args.name or slug(source.stem)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         rel = f"hooks/{source.name}"
         tests = [Path(t).expanduser().resolve() for t in (args.tests or "").split(",") if t.strip()]
         if not tests and not args.local:
@@ -253,13 +276,8 @@ def cmd_add(args, layout: Layout) -> int:
             say(f"No heading {args.heading!r} in {source}.")
             return 2
         name = args.name or slug(args.heading)
-        from .model import ITEM_TABLES
-        try:
-            taken = {entry.get("name") for table in ITEM_TABLES for entry in toml.loads(text).get(table, []) if isinstance(entry, dict)}
-        except toml.TOMLDecodeError:
-            taken = set()
-        if name in taken:
-            say(f"Module {args.module} already has an item named {name}. Give the section another name with --name.")
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
             return 2
         atomic_write(root / "sections" / f"{name}.md", body.encode("utf-8"))
         text = tomledit.append_entry(text, "sections", {"name": name, "file": f"sections/{name}.md"})
@@ -276,6 +294,9 @@ def cmd_add(args, layout: Layout) -> int:
             index.save()
     else:
         name = args.name or slug(source.name)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         rel = f"files/{source.name}"
         atomic_write(root / rel, source.read_bytes())
         text = tomledit.append_entry(text, "files", {"name": name, "path": rel})

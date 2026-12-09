@@ -495,6 +495,32 @@ class EditTests(Case):
         self.assertEqual(self.installed(a), [], "the repository is still gone, so the restored files go again")
         self.assertTrue(any(".orphan-" in p.name for p in (a.layout.state / "backups").rglob("*")))
 
+    @unittest.skipIf(os.name == "nt", "creating a link needs a privilege on Windows")
+    def test_the_sweep_leaves_a_link_and_a_file_that_is_not_markdown_alone(self):
+        a = self.installed_a()
+        outside = a.path("outside.md")
+        outside.write_text("mine\n", encoding="utf-8")
+        folder = self.copy_path(a, "claude", "emulator").parent
+        (folder / "linked.md").symlink_to(outside)
+        (folder / "notes.txt").write_text("notes\n", encoding="utf-8")
+        a.sync()
+        self.assertEqual(outside.read_text(encoding="utf-8"), "mine\n")
+        self.assertTrue((folder / "linked.md").is_symlink())
+        self.assertEqual((folder / "notes.txt").read_text(encoding="utf-8"), "notes\n")
+        self.assertTrue(self.copy_path(a, "claude", "emulator").is_file())
+
+    def test_add_refuses_a_name_another_kind_of_item_already_has_and_changes_nothing(self):
+        self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n')
+        a = self.machine_with()
+        manifest = a.layout.config / "modules" / "sample-rules" / "module.toml"
+        before = manifest.read_bytes()
+        skill = a.path("skill-source")
+        skill.mkdir()
+        (skill / "SKILL.md").write_text("---\nname: emulator\ndescription: x\n---\nbody\n", encoding="utf-8")
+        self.assertEqual(self.run_cli(a, "add", str(skill), "--module", "sample-rules", "--kind", "skill", "--name", "emulator"), 2)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertFalse((a.layout.config / "modules" / "sample-rules" / "skills").exists())
+
     def test_add_refuses_a_section_name_a_scoped_section_already_has_and_changes_nothing(self):
         self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n')
         a = self.machine_with()

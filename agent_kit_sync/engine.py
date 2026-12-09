@@ -3168,24 +3168,29 @@ class Engine:
         self.index.save()
         self.journal.finish()
         self._remove_stale(set(wanted), plan)
-        self._sweep_scoped_orphans()
+        self._sweep_scoped_orphans(plan)
 
-    def _sweep_scoped_orphans(self) -> None:
-        """Remove files in the installed-copies folder that no index entry names, such as copies an `undo` restored while the
-        repository they were installed for is still gone. Only agent-kit-sync writes there, and each file is saved first."""
+    def _sweep_scoped_orphans(self, plan: Plan) -> None:
+        """Remove Markdown files in the installed-copies folder that no index entry names, such as copies an `undo` restored while
+        the repository they were installed for is still gone. Each file is saved first. A module kept as installed this sync keeps
+        its files, and a link or a file that cannot be read or removed is left alone, so the sweep never stops a sync."""
         base = self.layout.project_sections
         if not base.is_dir():
             return
         known = {str(real(Path(entry["path"]))) for entry in self.index.copies.values() if entry.get("scoped")}
+        kept = set(plan.failed) | set(self.held_back) | set(self.frozen_fields) | set(self.unread)
         for path in sorted(base.rglob("*.md")):
-            if str(real(path)) in known:
-                continue
-            data = read_or_none(path)
-            if data is not None:
-                self._backup_scoped_edit(path, data, label="orphan")
             try:
+                if path.is_symlink() or not path.is_file() or str(real(path)) in known:
+                    continue
+                parts = path.relative_to(base).parts
+                if len(parts) > 2 and parts[2] in kept:
+                    continue   # <profile>/<app>/<module>/<section>.md: the module is kept exactly as installed.
+                data = read_or_none(path)
+                if data is not None:
+                    self._backup_scoped_edit(path, data, label="orphan")
                 remove_file(path)
-            except ChangedUnderneath:
+            except (OSError, ChangedUnderneath):
                 continue
             prune_empty_dirs(path.parent, base)
 
