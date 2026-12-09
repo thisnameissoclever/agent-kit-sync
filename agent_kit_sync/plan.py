@@ -42,6 +42,7 @@ class Copy:
     local: bool              # from a local module, which never syncs
     fixed_place: bool = False  # a file kept at a fixed place under the projects folder, not under installed/
     scoped: bool = False       # an installed copy of a section meant for named repositories; see Planner._scoped_section
+    projects: Tuple[str, ...] = ()   # for a scoped copy, the repositories its section names; the startup hook matches a session against them
 
 
 @dataclass
@@ -688,7 +689,7 @@ class Planner:
             plan.copies.append(Copy(
                 key=f"scoped|{profile}|{app}|{item.key}", app=app, module=module.name, item=item.name, kind="project-section",
                 path=self.layout.project_sections / profile / app / module.name / f"{item.name}.md",
-                source_rel=rel, data=text.encode("utf-8"), executable=False, render_kind="text", code=False, local=module.local, scoped=True,
+                source_rel=rel, data=text.encode("utf-8"), executable=False, render_kind="text", code=False, local=module.local, scoped=True, projects=tuple(names),
             ))
         plan.scoped.append(ScopedDecision(item.key, module.name, names, present, bool(routes), "installed for " + ", ".join(present) if routes else "no app on this machine reads it"))
 

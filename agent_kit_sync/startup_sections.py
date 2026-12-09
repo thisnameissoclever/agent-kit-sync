@@ -1,0 +1,214 @@
+"""Deliver the installed copies of scoped sections when a session or a child agent starts.
+
+A sync writes the copies (see `plan.Planner._scoped_section`) and records each one in the index, with the repositories its section names and the hash of its text. At startup the dispatcher calls `context_for`, which answers one question: which copies apply to the folders this session opened? A copy applies when the session's nearest repository shares a Git folder with a main checkout the last sync accepted for one of the names the copy's section lists (`project_scope.match_session`). A workspace with several roots loads the union, each copy once.
+
+The check reads files only: the index, Git's own files, and the copies. Nothing here starts a process or reads the network, because the dispatcher must start fast.
+
+A copy is read only when it passes three checks, so stale or tampered text is never delivered:
+- it sits under the profile of the app settings that registered the hook, and under the rendering app of the caller, inside the folder of installed copies;
+- no part of its path below that folder is a link (`fsutil.inside_without_links`);
+- its text hashes to the value the sync recorded, so an edit waits for the sync that rebuilds the copy.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Dict, Iterable, List, Optional
+
+from . import project_scope
+from .fsutil import inside_without_links, sha256
+
+# The events that deliver scoped text: a session starting, and a child agent starting.
+EVENTS = ("session_start", "subagent_start")
+# Added context longer than this is replaced by a list of the copies to read. Cursor's measured limit, in UTF-16 code
+# units, is 10,000, and Claude Code also cuts hook output near 10,000 characters; Codex's own budget is not verified, so
+# the same bound applies to every app.
+INLINE_LIMIT = 10000
+HEADER = "Instructions agent-kit-sync installed for this project ({key}):"
+POINTER = ("agent-kit-sync has instructions for the repositories of this session that are too long to include here, "
+           "or that import files it cannot expand here. Read each of these files in full before you act, and follow them as you would follow your own instructions:")
+
+
+@dataclass(frozen=True)
+class Section:
+    key: str        # module/section
+    path: str       # the installed copy
+    text: str       # the copy's text with the support files it imports expanded
+    opaque: bool    # it imports a file the startup cannot expand, so the agent must read the copy
+
+
+@dataclass
+class Selection:
+    sections: List[Section] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)   # why a copy that applies was not delivered
+
+
+def profile_of(app: str) -> str:
+    """The profile name for the app settings this process runs under, computed as sync computes it."""
+    from .paths import default_app_home
+    return project_scope.profile_id(app, default_app_home(app))
+
+
+def _utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
+
+def _is_dir(path: str) -> bool:
+    return os.path.isdir(path)
+
+
+def session_roots(calling: str, raw: dict, payload: dict) -> List[str]:
+    """The folders the session opened: its working folder and, for Cursor and Antigravity, every workspace root.
+
+    `raw` is the app's own input and `payload` the input in Claude Code's format, whose `cwd` the translation already chose.
+    """
+    from .cursor import native_root
+    found: List[str] = []
+    cwd = payload.get("cwd") if isinstance(payload, dict) else None
+    if isinstance(cwd, str) and cwd:
+        found.append(cwd)
+    key = {"cursor": "workspace_roots", "antigravity": "workspacePaths"}.get(calling)
+    roots = raw.get(key) if key and isinstance(raw, dict) else None
+    for root in roots if isinstance(roots, list) else []:
+        if isinstance(root, str) and root:
+            found.append(native_root(root))
+    unique: List[str] = []
+    for root in found:
+        if root not in unique and _is_dir(root):
+            unique.append(root)
+    return unique
+
+
+def _matched(index: dict, roots: Iterable[str]) -> set:
+    """The names of the accepted repositories that at least one root belongs to."""
+    recorded = (index.get("scope") or {}).get("projects")
+    if not isinstance(recorded, dict):
+        return set()
+    projects = [project_scope.Project(name, entry["root"], entry["common_dir"]) for name, entry in recorded.items()
+                if isinstance(entry, dict) and isinstance(entry.get("root"), str) and isinstance(entry.get("common_dir"), str)]
+    matched = set()
+    for root in roots:
+        for match in project_scope.match_session(root, projects):
+            if match.state == project_scope.MATCH:
+                matched.add(match.name)
+    return matched
+
+
+def _read_copy(base: Path, entry: dict, profile: str, calling: str) -> Optional[bytes]:
+    """The copy's bytes when it is where the sync put it for this profile and caller and its text is unchanged, else None."""
+    try:
+        parts = Path(os.path.abspath(entry["path"])).relative_to(Path(os.path.abspath(base))).parts
+    except (KeyError, TypeError, ValueError):
+        return None
+    if len(parts) < 4 or parts[0] != profile or parts[1] != calling or not inside_without_links(base, entry["path"]):
+        return None
+    try:
+        with open(entry["path"], "rb") as handle:
+            data = handle.read()
+    except OSError:
+        return None
+    return data if sha256(data) == entry.get("hash") else None
+
+
+def _support(index: dict) -> Dict[str, dict]:
+    """The installed support files a section can import, by path."""
+    return {entry["path"]: entry for entry in index.get("copies", {}).values()
+            if isinstance(entry, dict) and entry.get("app") == "kit" and entry.get("kind") == "file" and isinstance(entry.get("path"), str)}
+
+
+def _expand(text: str, index: dict) -> tuple:
+    """(text with each import of an installed support file replaced by that file's text, whether an import stayed as written)."""
+    from .cursor_rules import expand_imports
+    support = _support(index)
+    files: Dict[str, bytes] = {}
+    for path, entry in support.items():
+        if path in text:
+            try:
+                with open(path, "rb") as handle:
+                    data = handle.read()
+            except OSError:
+                continue
+            if sha256(data) == entry.get("hash"):
+                files[path] = data
+    expanded, unmatched, unreadable = expand_imports(text, files)
+    return expanded, bool(unmatched or unreadable)
+
+
+def select(layout_root, index: dict, app: str, calling: str, roots: Iterable[str]) -> Selection:
+    """The copies that apply to `roots` for the caller `calling`, registered through `app`, in a fixed order."""
+    selection = Selection()
+    entries = [(key, entry) for key, entry in index.get("copies", {}).items() if isinstance(entry, dict) and entry.get("scoped") and entry.get("app") == calling]
+    if not entries:
+        return selection
+    matched = _matched(index, roots)
+    if not matched:
+        return selection
+    base = Path(layout_root) / "installed-project-sections"
+    profile = profile_of(app)
+    for _key, entry in sorted(entries, key=lambda pair: (str(pair[1].get("item_key")), pair[0])):
+        names = entry.get("projects")
+        if not isinstance(names, list) or not matched.intersection(n for n in names if isinstance(n, str)):
+            continue
+        data = _read_copy(base, entry, profile, calling)
+        if data is None:
+            selection.notes.append(f"{entry.get('item_key')}: its installed copy is missing, edited, behind a link, or for another profile, so it was not delivered")
+            continue
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            selection.notes.append(f"{entry.get('item_key')}: its installed copy is not UTF-8 text, so it was not delivered")
+            continue
+        expanded, opaque = _expand(text, index)
+        selection.sections.append(Section(str(entry.get("item_key")), str(entry["path"]), expanded, opaque))
+    return selection
+
+
+def render(selection: Selection) -> str:
+    """The text to add to the session: each section under its heading, or a list of copies to read when it is too long to inline."""
+    if not selection.sections:
+        return ""
+    inline = [s for s in selection.sections if not s.opaque]
+    text = "\n\n".join(HEADER.format(key=s.key) + "\n\n" + s.text.strip("\n") for s in inline)
+    if _utf16_length(text) > INLINE_LIMIT:
+        inline, text = [], ""
+    listed = [s for s in selection.sections if s not in inline]
+    if not listed:
+        return text
+    pointer = POINTER + "\n" + "\n".join(f"- {s.path}" for s in listed)
+    return (text + "\n\n" if text else "") + pointer
+
+
+def context_for(layout_root, index: dict, app: str, calling: str, event: str, raw: dict, payload: dict) -> str:
+    """The scoped text for this startup event, or an empty string.
+
+    `app` is the app whose registration ran the dispatcher (Claude Code for a Cursor call), `calling` the app that called, so
+    Cursor reads the copy rendered for it from Claude Code's profile. Cursor's child event adds no context, so it gets none.
+    """
+    if event not in EVENTS or (calling == "cursor" and event == "subagent_start") or (calling == "antigravity" and event != "session_start"):
+        return ""
+    return render(select(layout_root, index, app, calling, session_roots(calling, raw, payload)))
+
+
+def needs_child_event(layout, machine, app: str) -> bool:
+    """Whether the index holds an installed copy for this app and its registering profile, which a child agent's startup must deliver.
+
+    A layout or machine that lacks what the lookup needs, as a test double can, has no copies to deliver.
+    """
+    import json
+    if app not in ("claude", "codex"):
+        return False
+    try:
+        with open(layout.state / "index.json", encoding="utf-8") as handle:
+            index = json.load(handle)
+        profile = project_scope.profile_id(app, machine.app_homes[app])
+        base = Path(os.path.abspath(layout.project_sections))
+        for entry in index.get("copies", {}).values():
+            if isinstance(entry, dict) and entry.get("scoped") and entry.get("app") == app:
+                parts = Path(os.path.abspath(entry["path"])).relative_to(base).parts
+                if parts and parts[0] == profile:
+                    return True
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return False
+    return False

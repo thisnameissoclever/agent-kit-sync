@@ -233,7 +233,7 @@ def combine(app: str, event: str, results) -> Combined:
         data = parse_json(result["stdout"])
         if data is None:
             text = result["stdout"].decode("utf-8", "replace").strip()
-            if text and event in ("session_start", "user_prompt"):
+            if text and event in ("session_start", "user_prompt", "subagent_start"):
                 out.context.append(text)
             continue
         specific = data.get("hookSpecificOutput") if isinstance(data.get("hookSpecificOutput"), dict) else {}
@@ -377,14 +377,15 @@ def alert_lines(event: str, alerts: list) -> tuple:
     return user, context
 
 
-def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny: bool):
+def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny: bool, scoped: str = ""):
     """When one native hook ran and did not fail, return its own (exit code, stdout, stderr, delivered alerts).
 
-    The output stays byte for byte what the hook printed unless alerts must be added, or the hook
-    asked for confirmation where the app may not enforce it (Codex, and any machine with Cursor,
-    as in emit), which becomes a refusal telling the agent to ask. Alerts
-    that cannot be added without rewriting the output, after exit code 2 or plain text, wait for
-    the session's next event. Returns None when the combining path must handle the results.
+    The output stays byte for byte what the hook printed unless alerts or the text of scoped sections (`scoped`) must be
+    added, or the hook asked for confirmation where the app may not enforce it (Codex, and any machine with Cursor,
+    as in emit), which becomes a refusal telling the agent to ask. Alerts that cannot be added without rewriting the
+    output, after exit code 2, wait for the session's next event. Scoped text does not wait: after exit code 2 the hook's
+    own decision stands and the text is not added, and with empty output or plain text the combining path adds it. Returns
+    None when the combining path must handle the results.
     """
     if len(results) != 1:
         return None
@@ -395,21 +396,26 @@ def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny:
     if result["code"] == 2:
         return 2, stdout, stderr, []
     if not stdout.strip():
-        if alerts or (app == "codex" and event in ("stop", "subagent_stop")):
-            return None  # The combining path adds the alerts, or the empty object Codex needs on stop.
+        if alerts or scoped or (app == "codex" and event in ("stop", "subagent_stop")):
+            return None  # The combining path adds the alerts and the scoped text, or the empty object Codex needs on stop.
         return 0, stdout, stderr, []
     data = parse_json(stdout)
-    if data is None and alerts and event in ("session_start", "user_prompt"):
-        return None  # Plain text here is context; the combining path keeps it and adds the alerts.
+    if data is None and (alerts or scoped) and event in ("session_start", "user_prompt", "subagent_start"):
+        return None  # Plain text here is context; the combining path keeps it and adds the alerts and the scoped text.
     if not isinstance(data, dict):
         return 0, stdout, stderr, []
     specific = data.get("hookSpecificOutput") if isinstance(data.get("hookSpecificOutput"), dict) else None
     convert_ask = (ask_is_deny or app == "codex") and specific is not None and specific.get("permissionDecision") == "ask"
-    if not alerts and not convert_ask:
+    if not alerts and not scoped and not convert_ask:
         return 0, stdout, stderr, []
     user, context = alert_lines(event, alerts)
     if user:
         data["systemMessage"] = "\n".join(([str(data["systemMessage"])] if data.get("systemMessage") else []) + user)
+    if scoped:
+        # The project's text comes first, then what the hook said, then the alert line.
+        if specific is None:
+            specific = data["hookSpecificOutput"] = {"hookEventName": APP_EVENTS.get(app, {}).get(event, event)}
+        specific["additionalContext"] = "\n\n".join([scoped] + ([str(specific["additionalContext"])] if specific.get("additionalContext") else []))
     if context and (event not in ("stop", "subagent_stop") or app == "claude"):
         if specific is None:
             specific = data["hookSpecificOutput"] = {"hookEventName": APP_EVENTS.get(app, {}).get(event, event)}
@@ -524,6 +530,14 @@ def main(layout_root, launcher, app: str, event: str) -> int:
             except Exception:
                 payload = without_transcripts(payload)
         raw = json.dumps(payload).encode("utf-8")
+    scoped = ""
+    if event in ("session_start", "subagent_start") and any(isinstance(e, dict) and e.get("scoped") for e in index.get("copies", {}).values()):
+        # The text of the sections meant for the repositories this session opened. A failure here costs only that text.
+        try:
+            from . import startup_sections
+            scoped = startup_sections.context_for(layout_root, index, app, calling, event, raw_payload, payload)
+        except Exception:
+            scoped = ""
     results = []
     if hooks:
         env = dict(os.environ)
@@ -540,12 +554,12 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         fresh = unseen_alerts(state, session)
     cursor_ask_is_deny = calling == "cursor" or (app == "claude" and os.path.isdir(os.path.join(os.path.expanduser("~"), ".cursor")))
     # Cursor and Antigravity get every answer through emit(), so stdout() reads one shape, not exit code 2 or plain text.
-    passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny)
+    passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped)
     if passed is None:
         combined = combine(app, event, results)
         user, context = alert_lines(event, fresh)
         combined.user += user
-        combined.context += context
+        combined.context = ([scoped] if scoped else []) + combined.context + context
         delivered = fresh
     # Start a background sync when this event calls for one.
     want_sync = event == "session_start"
