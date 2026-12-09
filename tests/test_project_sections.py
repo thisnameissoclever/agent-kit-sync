@@ -543,6 +543,21 @@ class EditTests(Case):
         self.assertEqual(path.read_text(encoding="utf-8"), "Changed text.\n")
         self.assertNotIn("project-section-link", self.alerts(engine))
 
+    @unittest.skipIf(os.name == "nt", "creating a link needs a privilege on Windows")
+    def test_the_folder_of_copies_as_a_link_is_never_written_into_or_swept(self):
+        a = self.installed_a()
+        elsewhere = a.path("elsewhere")
+        shutil.move(str(a.layout.project_sections), str(elsewhere))
+        (elsewhere / "stray.md").write_text("stray\n", encoding="utf-8")
+        a.layout.project_sections.symlink_to(elsewhere)
+        before = sorted(p.relative_to(elsewhere).as_posix() for p in elsewhere.rglob("*") if p.is_file())
+        self.change(extra={"modules/sample-rules/sections/emulator.md": "Changed text.\n"}, message="change the text")
+        engine, _report = a.sync()
+        after = sorted(p.relative_to(elsewhere).as_posix() for p in elsewhere.rglob("*") if p.is_file())
+        self.assertEqual(after, before)
+        self.assertEqual((elsewhere / "stray.md").read_text(encoding="utf-8"), "stray\n")
+        self.assertIn("project-section-link", self.alerts(engine))
+
     def test_add_refuses_a_name_another_kind_of_item_already_has_and_changes_nothing(self):
         self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n')
         a = self.machine_with()

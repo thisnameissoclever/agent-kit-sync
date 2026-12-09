@@ -3194,11 +3194,21 @@ class Engine:
         self._sweep_scoped_orphans(plan)
 
     def _inside_scoped_folder(self, path: Path) -> bool:
-        """Whether `path`, with every link in it followed, is still inside the folder of installed copies."""
+        """Whether `path` is inside the folder of installed copies and no part of it, from that folder down, is a link.
+
+        The kit folder above may be a link, as a dotfile manager makes it, so only the folder of installed copies and what
+        lies below it count.
+        """
+        base = Path(os.path.abspath(self.layout.project_sections))
         try:
-            real(path).relative_to(real(self.layout.project_sections))
+            parts = Path(os.path.abspath(path)).relative_to(base).parts
         except ValueError:
             return False
+        current = base
+        for part in ("",) + parts:
+            current = current / part if part else current
+            if current.is_symlink():
+                return False
         return True
 
     def _sweep_scoped_orphans(self, plan: Plan) -> None:
@@ -3206,7 +3216,7 @@ class Engine:
         the repository they were installed for is still gone. Each file is saved first. A module kept as installed this sync keeps
         its files, and a link or a file that cannot be read or removed is left alone, so the sweep never stops a sync."""
         base = self.layout.project_sections
-        if not base.is_dir():
+        if base.is_symlink() or not base.is_dir():
             return
         known = {str(real(Path(entry["path"]))) for entry in self.index.copies.values() if entry.get("scoped")}
         kept = set(plan.failed) | set(self.held_back) | set(self.frozen_fields) | set(self.unread)
