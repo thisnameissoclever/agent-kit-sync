@@ -163,6 +163,8 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
             scoped = table == SCOPED_TABLE
             item = Item(module=name, kind=kind[:-1], name=_item_name(kind, entry), data=entry, scoped=scoped)
             if scoped:
+                if item.name in WINDOWS_DEVICE_NAMES:
+                    raise ConfigError(f"module {name}: section {item.name} is written as a file named {item.name}.md, and Windows reserves that name; give it another name")
                 item.projects = _section_projects(module, item)
             elif "projects" in entry:
                 if kind == "sections":

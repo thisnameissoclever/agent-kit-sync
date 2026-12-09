@@ -77,6 +77,13 @@ def _tables_of(table: str) -> Tuple[str, ...]:
     return ("sections", SCOPED_TABLE) if table in ("sections", SCOPED_TABLE) else (table,)
 
 
+def scope_of(module: Module, item: Item) -> tuple:
+    """(whether the item is a scoped section, the repositories it names) for comparing versions of an item."""
+    if not item.scoped:
+        return (False, ())
+    return (True, tuple(sorted(item.projects if item.projects is not None else (module.projects or []))))
+
+
 def item_fingerprint(module: Module, item: Item, tree: Tree) -> str:
     digest = hashlib.sha256(json.dumps(item.data, sort_keys=True, default=str).encode("utf-8"))
     if item.scoped:
@@ -1797,6 +1804,9 @@ class Engine:
         other_item, other_tree, other_module = other
         if item.kind != other_item.kind or item.data != other_item.data:
             return False
+        # A move between [[sections]] and [[project_sections]], or a change to the repositories, is a change to where it installs.
+        if tuple(scope_of(module, item)) != tuple(scope_of(other_module, other_item)):
+            return False
         here = set(item_source_files(module, item, tree))
         if here != set(item_source_files(other_module, other_item, other_tree)):
             return False
@@ -3075,13 +3085,14 @@ class Engine:
         earlier = self.index.scope
         if (plan.failed or self.held_back or self.frozen_fields) and earlier.get("projects") and (not record or record.get("folder") == earlier.get("folder")):
             # A module kept as installed may still need a repository this plan no longer names, so its record stays until the module plans again.
+            assessed = {v.name for v in plan.scope.verdicts} if plan.scope is not None else set()   # These were judged this sync, lost or not.
             record = {"folder": earlier.get("folder"), "mount": record.get("mount", earlier.get("mount", False)),
-                      "projects": {**earlier["projects"], **record.get("projects", {})}}
+                      "projects": {**{n: e for n, e in earlier["projects"].items() if n not in assessed}, **record.get("projects", {})}}
         self.index.scope = record
         accepted = {d.key for d in plan.scoped if not d.earlier}
         accepted_before = set(self.index.scoped_items)
         if accepted - accepted_before:
-            self.record.data["scoped"] = sorted(accepted - accepted_before)   # `undo` takes these back.
+            self.record.data["scoped"] = sorted(set(self.record.data.get("scoped", [])) | (accepted - accepted_before))   # `undo` takes these back.
         self.index.scoped_items = sorted(accepted | (accepted_before & self._scoped_in_config))
         self._close_edited_notice("project-section-edited")   # The notice of an edited copy stays a day; a new edit raises it again.
         kept = {v.name: v.detail for v in (plan.scope.verdicts if plan.scope is not None else ()) if v.standing == project_scope.KEPT}
@@ -3234,7 +3245,7 @@ class Engine:
             atomic_write(backup, current)
         if label != "edited":
             return   # A file no record names is saved without an alert.
-        self.alerts.raise_("project-section-edited", f"An installed copy of a section meant for named repositories was edited, so agent-kit-sync restored it and saved the edit as {backup}. Edit such a section in the config checkout, never in the installed copy.", "agent-kit-sync status")
+        self.alerts.raise_("project-section-edited", f"An installed copy of a section meant for named repositories was edited. agent-kit-sync saved the edit as {backup} and then rebuilt or removed the copy. Edit such a section in the config checkout, never in the installed copy.", "agent-kit-sync status")
 
     def _deleted_since_found(self, key: str, entry: Optional[dict], target: Optional[Path], item_key: str, planned: bytes, written: Optional[bytes]) -> bool:
         """Whether a copy or block that is missing now was there when this run found the local changes,

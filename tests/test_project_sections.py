@@ -116,6 +116,23 @@ class SchemaTests(unittest.TestCase):
                 module = self.load(f'projects = {value}\n[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n')
                 self.assertEqual(module.projects, toml.loads(f"projects = {value}")["projects"])
 
+    def test_a_scoped_section_cannot_take_a_name_windows_reserves_for_a_device(self):
+        self.rejected(DEFAULT + '[[project_sections]]\nname = "con"\nfile = "sections/one.md"\n', "Windows reserves")
+
+    def test_a_scoped_section_cannot_be_judged_the_same_version_as_a_global_one(self):
+        from agent_kit_sync.engine import Engine
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            plain = module_text(root / "a", '[[sections]]\nname = "one"\nfile = "sections/one.md"\n')
+            scoped = module_text(root / "b", DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n')
+            narrow = module_text(root / "c", 'projects = ["sample-app"]\n[[project_sections]]\nname = "one"\nfile = "sections/one.md"\n')
+            here = next(i for i in plain.items if i.name == "one")
+            there = next(i for i in scoped.items if i.name == "one")
+            third = next(i for i in narrow.items if i.name == "one")
+            self.assertFalse(Engine._same_content(plain, here, Tree(plain.root), (there, Tree(scoped.root), scoped)))
+            self.assertFalse(Engine._same_content(scoped, there, Tree(scoped.root), (third, Tree(narrow.root), narrow)))
+            self.assertTrue(Engine._same_content(scoped, there, Tree(scoped.root), (there, Tree(scoped.root), scoped)))
+
     def test_a_scoped_section_needs_its_file(self):
         self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/missing.md"\n', "missing.md")
         self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\n', "has no file")
