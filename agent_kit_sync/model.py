@@ -13,7 +13,7 @@ from .paths import APPS, Layout, os_name
 NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ITEM_KINDS = ("sections", "skills", "agents", "hooks", "settings", "files")
 # The table that holds a section meant for named repositories only. Its entries are sections (kind "section"), and a
-# client that predates it ignores the whole table, so it never installs them for every project.
+# client that predates it ignores the whole table, so it installs none of them.
 SCOPED_TABLE = "project_sections"
 ITEM_TABLES = ("sections", SCOPED_TABLE) + ITEM_KINDS[1:]
 DEFAULT_IGNORE = (

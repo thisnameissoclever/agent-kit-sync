@@ -3214,7 +3214,7 @@ class Engine:
     def _sweep_scoped_orphans(self, plan: Plan) -> None:
         """Remove Markdown files in the installed-copies folder that no index entry names, such as copies an `undo` restored while
         the repository they were installed for is still gone. Each file is saved first. A module kept as installed this sync keeps
-        its files, and a link or a file that cannot be read or removed is left alone, so the sweep never stops a sync."""
+        its files, and a link or a file that cannot be read or removed is left alone, so the sweep leaves every sync running."""
         base = self.layout.project_sections
         if base.is_symlink() or not base.is_dir():
             return
@@ -3256,7 +3256,7 @@ class Engine:
     def _backup_scoped_edit(self, path: Path, current: bytes, label: str = "edited") -> None:
         """Save an edit of an installed copy of a scoped section before it is rebuilt, and report it.
 
-        Scoped sections are edited only in the config checkout, so an edit of the installed copy is never carried back. It
+        Scoped sections are edited only in the config checkout, so an edit of the installed copy is saved and the copy rebuilt. It
         is kept under the backups folder with the hash of its content in the name, which keeps one file per distinct edit.
         """
         target = real(path)
@@ -3431,7 +3431,7 @@ class Engine:
             expected = self.carried.get(copy_key, entry["hash"]) if copy_key in self.carried else entry["hash"]
             breaks_only = current is not None and sha256(current) != expected and self._copy_line_breaks_only(copy_key, entry, current)
             if entry.get("scoped") and current is not None and sha256(current) != expected and not breaks_only:
-                self._backup_scoped_edit(path, current)   # Retired with the edit saved; an edited copy is never carried back.
+                self._backup_scoped_edit(path, current)   # Retired with the edit saved first.
                 breaks_only = True   # The edit is saved, so the file is removed as it stands.
             if current is not None and sha256(current) != expected and not breaks_only:
                 continue  # Edited by someone; leave it for the next run to carry back.
