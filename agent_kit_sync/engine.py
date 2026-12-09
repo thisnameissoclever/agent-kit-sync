@@ -3132,7 +3132,7 @@ class Engine:
             if current is None and not copy.scoped and self._deleted_since_found(copy.key, entry, target, f"{copy.module}/{copy.item}", copy.data, self.index.rendered(copy.key)):
                 continue  # Deleted since this run found it; the next run carries the deletion.
             if current == copy.data:
-                if entry is None and copy.key not in self.carried:
+                if entry is None and copy.key not in self.carried and not copy.scoped:
                     # The file was already here, written by someone else: keep a copy so uninstall leaves it.
                     self._backup_unmanaged(copy, current, None)
                 if entry is None or entry["hash"] != sha256(copy.data):
@@ -3168,6 +3168,26 @@ class Engine:
         self.index.save()
         self.journal.finish()
         self._remove_stale(set(wanted), plan)
+        self._sweep_scoped_orphans()
+
+    def _sweep_scoped_orphans(self) -> None:
+        """Remove files in the installed-copies folder that no index entry names, such as copies an `undo` restored while the
+        repository they were installed for is still gone. Only agent-kit-sync writes there, and each file is saved first."""
+        base = self.layout.project_sections
+        if not base.is_dir():
+            return
+        known = {str(real(Path(entry["path"]))) for entry in self.index.copies.values() if entry.get("scoped")}
+        for path in sorted(base.rglob("*.md")):
+            if str(real(path)) in known:
+                continue
+            data = read_or_none(path)
+            if data is not None:
+                self._backup_scoped_edit(path, data, label="orphan")
+            try:
+                remove_file(path)
+            except ChangedUnderneath:
+                continue
+            prune_empty_dirs(path.parent, base)
 
     def _other_profile_copy(self, entry: dict, plan: Plan) -> bool:
         """Whether `entry` is the copy of a section for another app profile than the ones this sync plans, while the section still installs.
@@ -3186,7 +3206,7 @@ class Engine:
         # Only while this sync plans the same section for the same app under another profile; an app the section no longer reaches loses its copy.
         return profile not in ours and (entry["item_key"], entry["app"]) in installing
 
-    def _backup_scoped_edit(self, path: Path, current: bytes) -> None:
+    def _backup_scoped_edit(self, path: Path, current: bytes, label: str = "edited") -> None:
         """Save an edit of an installed copy of a scoped section before it is rebuilt, and report it.
 
         Scoped sections are edited only in the config checkout, so an edit of the installed copy is never carried back. It
@@ -3197,9 +3217,11 @@ class Engine:
             rel = target.relative_to(real(Path.home()))
         except ValueError:
             rel = Path(*target.parts[1:])
-        backup = self.layout.state / "backups" / rel.parent / f"{rel.name}.edited-{sha256(current)[:12]}"
+        backup = self.layout.state / "backups" / rel.parent / f"{rel.name}.{label}-{sha256(current)[:12]}"
         if not backup.exists():
             atomic_write(backup, current)
+        if label != "edited":
+            return   # A file no record names is saved without an alert.
         self.alerts.raise_("project-section-edited", f"An installed copy of a section meant for named repositories was edited, so agent-kit-sync restored it and saved the edit as {backup}. Edit such a section in the config checkout, never in the installed copy.", "agent-kit-sync status")
 
     def _deleted_since_found(self, key: str, entry: Optional[dict], target: Optional[Path], item_key: str, planned: bytes, written: Optional[bytes]) -> bool:

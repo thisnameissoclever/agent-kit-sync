@@ -483,6 +483,29 @@ class EditTests(Case):
         self.assertEqual(manifest.read_bytes(), before)
         self.assertFalse((a.layout.config / "modules" / "sample-rules" / "files").exists())
 
+    def test_undo_of_a_retirement_leaves_no_orphan_copies(self):
+        a = self.installed_a()
+        (a.path("Projects") / "other").mkdir()
+        remove_tree(a.path("Projects", "sample-app"))
+        a.sync()
+        self.assertEqual(self.installed(a), [])
+        self.assertEqual(self.run_cli(a, "undo", "--yes"), 0)
+        self.assertEqual(len(self.installed(a)), 2)
+        a.sync()
+        self.assertEqual(self.installed(a), [], "the repository is still gone, so the restored files go again")
+        self.assertTrue(any(".orphan-" in p.name for p in (a.layout.state / "backups").rglob("*")))
+
+    def test_add_refuses_a_section_name_a_scoped_section_already_has_and_changes_nothing(self):
+        self.start('[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\nprojects = ["sample-app"]\n')
+        a = self.machine_with()
+        manifest = a.layout.config / "modules" / "sample-rules" / "module.toml"
+        before = (manifest.read_bytes(), (a.layout.config / "modules" / "sample-rules" / "sections" / "emulator.md").read_bytes())
+        source = a.path("notes.md")
+        source.write_text("## Emulator\nSomething else.\n", encoding="utf-8")
+        self.assertEqual(self.run_cli(a, "add", str(source), "--module", "sample-rules", "--kind", "section", "--heading", "Emulator"), 2)
+        self.assertEqual((manifest.read_bytes(), (a.layout.config / "modules" / "sample-rules" / "sections" / "emulator.md").read_bytes()), before)
+        self.assertEqual(source.read_text(encoding="utf-8"), "## Emulator\nSomething else.\n")
+
     def test_a_deleted_copy_is_recreated_and_nothing_is_carried_to_the_config(self):
         a = self.installed_a()
         os.remove(self.copy_path(a, "claude", "emulator"))
@@ -725,8 +748,10 @@ class MoveTests(Case):
         a.write_machine(data)
         engine, report = a.sync()
         self.assertEqual(report.errors, [])
+        self.assertEqual(engine._scoped_keys, {"sample-rules/emulator"})
         claude = a.path(".claude", "CLAUDE.md")
         self.assertFalse(claude.exists() and "Shut the emulator" in claude.read_text(encoding="utf-8"))
+        self.assertEqual(self.installed(a), [], "a pin to the global version installs the section nowhere while the scope is accepted")
         plan = Planner(a.layout, engine.machine, engine._effective_modules(engine.load_modules()[1], False, engine._current_head())[0], lambda m, i: Tree(m.root), None, {"sample-rules/emulator"}).build()
         self.assertEqual([b for b in plan.sections if b.item == "emulator"], [])
         self.assertIn("accepted the scope", next(d for d in plan.scoped if d.key == "sample-rules/emulator").reason)

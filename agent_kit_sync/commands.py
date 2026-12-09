@@ -253,6 +253,14 @@ def cmd_add(args, layout: Layout) -> int:
             say(f"No heading {args.heading!r} in {source}.")
             return 2
         name = args.name or slug(args.heading)
+        from .model import ITEM_TABLES
+        try:
+            taken = {entry.get("name") for table in ITEM_TABLES for entry in toml.loads(text).get(table, []) if isinstance(entry, dict)}
+        except toml.TOMLDecodeError:
+            taken = set()
+        if name in taken:
+            say(f"Module {args.module} already has an item named {name}. Give the section another name with --name.")
+            return 2
         atomic_write(root / "sections" / f"{name}.md", body.encode("utf-8"))
         text = tomledit.append_entry(text, "sections", {"name": name, "file": f"sections/{name}.md"})
         # Mark the original text in place, so the tool manages it from now on.
