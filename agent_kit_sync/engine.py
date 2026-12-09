@@ -3222,7 +3222,7 @@ class Engine:
         kept = set(plan.failed) | set(self.held_back) | set(self.frozen_fields) | set(self.unread)
         for path in sorted(base.rglob("*.md")):
             try:
-                if path.is_symlink() or not path.is_file() or str(real(path)) in known:
+                if not self._inside_scoped_folder(path) or not path.is_file() or str(real(path)) in known:
                     continue
                 parts = path.relative_to(base).parts
                 if len(parts) > 2 and parts[2] in kept:
