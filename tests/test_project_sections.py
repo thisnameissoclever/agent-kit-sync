@@ -968,6 +968,33 @@ class ManifestMergeTests(Case):
         self.assertEqual(manifest.read_text(encoding="utf-8"), moved)
 
 
+class MigratedReferenceTests(unittest.TestCase):
+    def test_a_scoped_copy_that_names_a_retired_status_folder_fails_its_module(self):
+        from types import SimpleNamespace
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Copy, Plan
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            source = root / "OtherVolume" / "Old_status"
+            projects = root / "Projects"
+            (projects / "status").mkdir(parents=True)
+            layout = Layout(root / "kit")
+            layout.state.mkdir(parents=True)
+            receipt = {"version": 2, "state": "complete", "staged": {}, "retired": [], "explicit_sources": [str(source)], "canonical": str(projects / "status")}
+            (layout.state / "status-directory-migration.json").write_text(json.dumps(receipt), encoding="utf-8")
+            engine = Engine.__new__(Engine)
+            engine.layout = layout
+            engine.machine = SimpleNamespace(projects=projects, os="linux")
+            copy = Copy(key="scoped|profile|claude|rules/rule", app="claude", module="rules", item="rule", kind="project-section",
+                        path=layout.project_sections / "profile" / "claude" / "rules" / "rule.md", source_rel="sections/rule.md",
+                        data=f"Read {source / 'data'} first.\n".encode("utf-8"), executable=False, render_kind="text", code=False, local=False, scoped=True)
+            plan = Plan(copies=[copy])
+            engine._preserve_migrated_references(plan)
+            self.assertEqual(plan.failed, ["rules"])
+            self.assertEqual(plan.copies, [])
+            self.assertTrue(any("sections/rule.md" in error or "rule" in error for error in plan.errors), plan.errors)
+
+
 class RemovalTests(Case):
     def test_uninstall_removes_the_copies_with_and_without_a_last_sync(self):
         for flag in ([], ["--without-sync"]):
