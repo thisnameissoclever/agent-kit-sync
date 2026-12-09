@@ -371,6 +371,23 @@ class InstallTests(Case):
         self.assertEqual(self.copy_path(a, "claude", "emulator").read_text(encoding="utf-8"), f"Use claude with {a.path('Projects')}.\n")
         self.assertEqual(self.copy_path(a, "codex", "emulator").read_text(encoding="utf-8"), "Codex only: codex.\n")
 
+    def test_a_local_override_reaches_each_installed_copy(self):
+        self.start(DEFAULT + EMULATOR)
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        extra = a.path("extra.md")
+        extra.write_text("Local line.\n", encoding="utf-8")
+        for kind in ("prepend", "append", "replace"):
+            with self.subTest(kind=kind):
+                data = a.machine_data()
+                data["overrides"] = {"sample-rules/emulator": {"kind": kind, "file": str(extra)}}
+                a.write_machine(data)
+                a.sync()
+                for app in APPS:
+                    text = self.copy_path(a, app, "emulator").read_text(encoding="utf-8")
+                    self.assertIn("Local line.", text)
+                    self.assertEqual("Shut the emulator down" in text, kind != "replace", (app, kind, text))
+
     def test_cursor_reads_the_claude_profile_when_claude_is_present_and_its_own_otherwise(self):
         self.start(DEFAULT + EMULATOR)
         both = self.machine_with("both", apps=("claude", "cursor"))
@@ -963,8 +980,12 @@ class RemovalTests(Case):
                 a.sync()
                 self.assertEqual(len(self.installed(a)), 2)
                 self.copy_path(a, "codex", "emulator").write_text("edited\n", encoding="utf-8")
-                code = self.run_cli(a, "uninstall", "--yes", *flag)
+                said = []
+                with mock.patch("agent_kit_sync.commands.say", said.append):
+                    code = self.run_cli(a, "uninstall", "--yes", *flag)
                 self.assertEqual(code, 0)
+                if flag:
+                    self.assertTrue(any("installed copy of a section for named repositories" in line for line in said), said)
                 self.assertEqual(self.installed(a), [])
                 saved = [p.read_text(encoding="utf-8") for p in (a.layout.state / "backups").rglob("*.edited-*")]
                 if flag:
