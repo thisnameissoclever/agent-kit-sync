@@ -969,7 +969,7 @@ class ManifestMergeTests(Case):
 
 
 class MigratedReferenceTests(unittest.TestCase):
-    def test_a_scoped_copy_that_names_a_retired_status_folder_fails_its_module(self):
+    def test_a_scoped_copy_that_names_a_migrated_source_folder_fails_its_module(self):
         from types import SimpleNamespace
         from agent_kit_sync.paths import Layout
         from agent_kit_sync.plan import Copy, Plan
@@ -992,7 +992,7 @@ class MigratedReferenceTests(unittest.TestCase):
             engine._preserve_migrated_references(plan)
             self.assertEqual(plan.failed, ["rules"])
             self.assertEqual(plan.copies, [])
-            self.assertTrue(any("sections/rule.md" in error or "rule" in error for error in plan.errors), plan.errors)
+            self.assertTrue(any("rules/rule (claude)" in error and "Old_status" in error for error in plan.errors), plan.errors)
 
 
 class RemovalTests(Case):

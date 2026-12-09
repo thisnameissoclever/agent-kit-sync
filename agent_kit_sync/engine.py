@@ -3097,7 +3097,7 @@ class Engine:
         self._close_edited_notice("project-section-edited")   # The notice of an edited copy stays a day; a new edit raises it again.
         kept = {v.name: v.detail for v in (plan.scope.verdicts if plan.scope is not None else ()) if v.standing == project_scope.KEPT}
         for name, detail in kept.items():
-            self.alerts.raise_(f"project-scope:{name}", f"agent-kit-sync could not confirm that the repository {name} is gone, so the instructions meant for it stay installed. {detail}. To end this alert, put its folder back. If it is gone for good, take its name out of the section's projects in the config checkout, or disable the section on this machine.", "agent-kit-sync status")
+            self.alerts.raise_(f"project-scope:{name}", f"agent-kit-sync could not confirm that the repository {name} is gone, so the instructions meant for it stay installed. {detail}. To end this alert, put its folder back or mount its volume. If it is gone for good, take its name out of the section's projects in the config checkout, or disable the section on this machine.", "agent-kit-sync status")
         for alert in self.alerts.open():
             key = alert.get("key", "")
             if key.startswith("project-scope:") and key[len("project-scope:"):] not in kept:
