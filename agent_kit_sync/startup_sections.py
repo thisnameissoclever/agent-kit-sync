@@ -1,6 +1,6 @@
 """Deliver the installed copies of scoped sections when a session or a child agent starts.
 
-A sync writes the copies (see `plan.Planner._scoped_section`) and records each one in the index, with the repositories its section names and the hash of its text. At startup the dispatcher calls `context_for`, which answers one question: which copies apply to the folders this session opened? A copy applies when the session's nearest repository shares a Git folder with a main checkout the last sync accepted for one of the names the copy's section lists (`project_scope.match_session`). A workspace with several roots loads the union, each copy once.
+A sync writes the copies (see `plan.Planner._scoped_section`) and records each one in the index, with the repositories its section names and the hash of its text. At startup the dispatcher calls `selection_for` and then `render`, which answer one question: which copies apply to the folders this session opened? A copy applies when the session's nearest repository shares a Git folder with a main checkout the last sync accepted for one of the names the copy's section lists (`project_scope.match_session`). A workspace with several roots loads the union, each copy once.
 
 The check reads files only: the index, Git's own files, and the copies. Nothing here starts a process or reads the network, because the dispatcher must start fast.
 
@@ -30,8 +30,7 @@ INLINE_LIMIT = 10000
 MARGIN = 1000
 FAILURE_FILE = "startup-error.txt"
 HEADER = "Instructions agent-kit-sync installed for this project ({key}):"
-POINTER = ("agent-kit-sync has instructions for the repositories of this session that are too long to include here, "
-           "or that import files it cannot expand here. Read each of these files in full before you act, and follow them as you would follow your own instructions:")
+POINTER = "agent-kit-sync has project instructions in these files. Read each in full before you act and follow it:"
 
 
 @dataclass(frozen=True)
@@ -45,7 +44,6 @@ class Section:
 @dataclass
 class Selection:
     sections: List[Section] = field(default_factory=list)
-    notes: List[str] = field(default_factory=list)   # why a copy that applies was not delivered
 
 
 def profile_of(app: str) -> str:
@@ -156,12 +154,10 @@ def select(layout_root, index: dict, app: str, calling: str, roots: Iterable[str
             continue
         data = _read_copy(base, entry, profile, calling)
         if data is None:
-            selection.notes.append(f"{entry.get('item_key')}: its installed copy is missing, edited, behind a link, or for another profile, so it was not delivered")
-            continue
+            continue   # `doctor` says why: the copy is missing, edited, or behind a link.
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
-            selection.notes.append(f"{entry.get('item_key')}: its installed copy is not UTF-8 text, so it was not delivered")
             continue
         expanded, opaque = _expand(text, index)
         selection.sections.append(Section(str(entry.get("item_key")), str(entry["path"]), expanded, opaque))
@@ -197,11 +193,6 @@ def selection_for(layout_root, index: dict, app: str, calling: str, event: str, 
     return select(layout_root, index, app, calling, session_roots(calling, raw, payload))
 
 
-def context_for(layout_root, index: dict, app: str, calling: str, event: str, raw: dict, payload: dict) -> str:
-    """The scoped text for this startup event with the whole limit to itself, or an empty string."""
-    return render(selection_for(layout_root, index, app, calling, event, raw, payload))
-
-
 def record_failure(state: str, error: BaseException) -> None:
     """Keep the latest failure to deliver, so `doctor` can report it. A failure to keep it is ignored."""
     from .fsutil import atomic_write
@@ -235,7 +226,10 @@ def needs_child_event(layout, machine, app: str) -> bool:
         base = Path(os.path.abspath(layout.project_sections))
         for entry in index.get("copies", {}).values():
             if isinstance(entry, dict) and entry.get("scoped") and entry.get("app") == app:
-                parts = Path(os.path.abspath(entry["path"])).relative_to(base).parts
+                try:
+                    parts = Path(os.path.abspath(entry["path"])).relative_to(base).parts
+                except (KeyError, TypeError, ValueError):
+                    continue   # One entry outside the folder of copies does not hide the others.
                 if parts and parts[0] == profile:
                     return True
     except (AttributeError, KeyError, OSError, TypeError, ValueError):

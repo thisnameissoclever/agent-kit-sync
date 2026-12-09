@@ -252,7 +252,7 @@ class WorkspaceTests(Startup):
         a = self.machine_synced(apps=("claude", "codex", "cursor"))
         text = self.cursor_started(a, [a.path("Projects", "sample-app")], event="subagent_start")
         self.assertNotIn("emulator", text)
-        self.assertEqual(startup_sections.context_for(a.layout.root, self.index(a), "claude", "cursor", "subagent_start", {"workspace_roots": [str(a.path("Projects", "sample-app"))]}, {}), "")
+        self.assertEqual(startup_sections.render(startup_sections.selection_for(a.layout.root, self.index(a), "claude", "cursor", "subagent_start", {"workspace_roots": [str(a.path("Projects", "sample-app"))]}, {})), "")
 
     def test_a_session_under_other_settings_never_reads_this_profiles_copies(self):
         a = self.machine_synced()
@@ -317,7 +317,7 @@ class PassThroughTests(Startup):
                     self.assertIn("plain words from a hook", context)
                 if any(h["name"] == "native" for h in hooks):
                     self.assertIn("native words", context)
-                    self.assertLess(context.index(CLAUDE_TEXT), context.index("native words"))   # The project's text comes first.
+                    self.assertGreater(context.index(CLAUDE_TEXT), context.index("native words"))   # The project's text comes after what hooks say.
 
     def test_a_child_start_hook_that_prints_plain_text_keeps_its_words_and_gets_the_text(self):
         a = self.machine_synced()
@@ -366,6 +366,15 @@ class PassThroughTests(Startup):
         self.assertEqual(dispatch.combine("claude", "subagent_start", result).context, [])
         self.assertEqual(dispatch.combine("claude", "subagent_start", result, True).context, ["words"])
         self.assertEqual(dispatch.combine("claude", "session_start", result).context, ["words"])
+
+    def test_only_a_session_that_earns_text_clears_the_failure_note(self):
+        a = self.machine_synced()
+        note = a.layout.state / "startup-error.txt"
+        note.write_text("RuntimeError: earlier failure", encoding="utf-8")
+        self.started(a, "claude", a.home)   # Doctor's own sample start and any unrelated session match no repository.
+        self.assertTrue(note.exists())
+        self.started(a, "claude", a.path("Projects", "sample-app"))
+        self.assertFalse(note.exists())
 
     def test_a_failure_while_choosing_the_text_costs_only_the_text_and_doctor_reports_it(self):
         a = self.machine_synced()
@@ -474,7 +483,7 @@ class AntigravityTests(Startup):
 
     def test_the_dispatcher_has_no_antigravity_child_event(self):
         a = self.machine_synced(apps=("claude", "antigravity"))
-        text = startup_sections.context_for(a.layout.root, self.index(a), "antigravity", "antigravity", "subagent_start", {}, {"cwd": str(a.path("Projects", "sample-app"))})
+        text = startup_sections.render(startup_sections.selection_for(a.layout.root, self.index(a), "antigravity", "antigravity", "subagent_start", {}, {"cwd": str(a.path("Projects", "sample-app"))}))
         self.assertEqual(text, "")
 
 
@@ -606,6 +615,13 @@ class DiagnosticsTests(Startup):
         self.assertIn("so a session started from this environment gets no sections for named repositories", text)
         code, text = self.report(a, "doctor")
         self.assertNotIn("started from this environment", text)
+
+    def test_a_section_only_for_cursor_still_has_claude_codes_registration_checked(self):
+        self.start('apps = ["cursor"]\n' + DEFAULT + EMULATOR)
+        a = self.machine_synced(apps=("claude", "cursor"))
+        code, text = self.report(a, "doctor")
+        self.assertIn("Problem: Claude Code has no agent-kit-sync SessionStart entry", text)
+        self.assertNotIn("Claude Code reads its copies", text)
 
     def test_a_cursor_only_machine_is_reported_as_without_delivery(self):
         a = self.machine_synced(apps=("cursor",))

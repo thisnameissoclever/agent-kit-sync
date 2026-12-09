@@ -656,15 +656,18 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
         problems.append(f"The last attempt to deliver sections for named repositories failed: {failure.decode('utf-8', 'replace')}")
     from .paths import default_app_home
     from .project_scope import profile_id
+    # Cursor reads Claude Code's registration, so a section only for Cursor still needs that registration checked.
+    checked = apps | ({"claude"} if "cursor" in apps and "claude" in machine.apps else set())
     for app in ("claude", "codex"):
-        if app not in apps:
+        if app not in checked:
             continue
         # A session reads the copies of the profile its own settings folder names; the sync wrote them for the folder it saw.
         here, wrote = profile_id(app, default_app_home(app)), profile_id(app, machine.app_homes[app])
         if here != wrote:
             problems.append(f"In this environment {names[app]}'s settings folder is {default_app_home(app)}, but the copies were written for {machine.app_homes[app]}, so a session started from this environment gets no sections for named repositories.")
         events = registered.get(app, [])
-        notes.append(f"{names[app]} reads its copies at SessionStart ({'registered' if 'SessionStart' in events else 'not registered'}) and, for a child agent, at SubagentStart ({'registered' if 'SubagentStart' in events else 'not registered'}).")
+        if app in apps:
+            notes.append(f"{names[app]} reads its copies at SessionStart ({'registered' if 'SessionStart' in events else 'not registered'}) and, for a child agent, at SubagentStart ({'registered' if 'SubagentStart' in events else 'not registered'}).")
         if "SessionStart" not in events:
             problems.append(f"{names[app]} has no agent-kit-sync SessionStart entry, so sections for named repositories do not reach it. Run agent-kit-sync repair.")
         elif needs_child_event(layout, machine, app) and "SubagentStart" not in events:

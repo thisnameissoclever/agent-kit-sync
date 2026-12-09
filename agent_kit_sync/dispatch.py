@@ -413,10 +413,10 @@ def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny:
     if user:
         data["systemMessage"] = "\n".join(([str(data["systemMessage"])] if data.get("systemMessage") else []) + user)
     if scoped:
-        # The project's text comes first, then what the hook said, then the alert line.
+        # What the hook said comes first, then the project's text, then the alert line, so an app that cuts the end cuts the project's text first.
         if specific is None:
             specific = data["hookSpecificOutput"] = {"hookEventName": APP_EVENTS.get(app, {}).get(event, event)}
-        specific["additionalContext"] = "\n\n".join([scoped] + ([str(specific["additionalContext"])] if specific.get("additionalContext") else []))
+        specific["additionalContext"] = "\n\n".join(([str(specific["additionalContext"])] if specific.get("additionalContext") else []) + [scoped])
     if context and (event not in ("stop", "subagent_stop") or app == "claude"):
         if specific is None:
             specific = data["hookSpecificOutput"] = {"hookEventName": APP_EVENTS.get(app, {}).get(event, event)}
@@ -559,7 +559,8 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         if startup_sections is not None:
             try:
                 selection = startup_sections.selection_for(layout_root, index, app, calling, event, raw_payload, payload)
-                startup_sections.clear_failure(state)
+                if selection.sections:
+                    startup_sections.clear_failure(state)   # Only a session that earned text shows that choosing it works again.
             except Exception as error:
                 startup_sections.record_failure(state, error)
     results = []
@@ -590,7 +591,7 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         combined = combine(app, event, results, bool(scoped))
         user, context = alert_lines(event, fresh)
         combined.user += user
-        combined.context = ([scoped] if scoped else []) + combined.context + context
+        combined.context = combined.context + ([scoped] if scoped else []) + context
         delivered = fresh
     # Start a background sync when this event calls for one.
     want_sync = event == "session_start"
