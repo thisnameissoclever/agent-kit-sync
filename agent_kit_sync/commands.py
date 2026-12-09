@@ -716,7 +716,8 @@ def cmd_undo(args, layout: Layout) -> int:
                 continue  # Shared files: restored key by key and block by block below.
             if _escapes_scoped_folder(layout, path):
                 # A link in the private folder would send the write or the removal to a file elsewhere, such as one in a checkout.
-                say(f"agent-kit-sync did not restore {path}, because a link makes it resolve outside {layout.project_sections}. Remove the link, then run undo again.")
+                say(f"agent-kit-sync did not restore {path}, because a link makes it resolve outside {layout.project_sections}. Remove the link, and the next sync writes the copy the configuration calls for.")
+                touched.discard(str(path))   # Left alone, so its index entry stays too.
                 continue
             if entry.get("backup"):
                 # The run put the user's own file back here when it removed the copy. Keep that file,
