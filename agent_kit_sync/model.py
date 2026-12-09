@@ -12,6 +12,10 @@ from .paths import APPS, Layout, os_name
 
 NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 ITEM_KINDS = ("sections", "skills", "agents", "hooks", "settings", "files")
+# The table that holds a section meant for named repositories only. Its entries are sections (kind "section"), and a
+# client that predates it ignores the whole table, so it installs none of them.
+SCOPED_TABLE = "project_sections"
+ITEM_TABLES = ("sections", SCOPED_TABLE) + ITEM_KINDS[1:]
 DEFAULT_IGNORE = (
     ".DS_Store", "Thumbs.db", "desktop.ini", "__pycache__", "*.pyc", ".pytest_cache",
     "node_modules", ".git", "*~", "*.swp",
@@ -56,10 +60,17 @@ class Item:
     kind: str          # section, skill, agent, hook, setting, file
     name: str
     data: dict
+    scoped: bool = False                  # a section from [[project_sections]]
+    projects: Optional[List[str]] = None  # the scoped section's own list; None takes the module's `projects`
 
     @property
     def key(self) -> str:
         return f"{self.module}/{self.name}"
+
+    @property
+    def table(self) -> str:
+        """The module.toml table the item is written in."""
+        return SCOPED_TABLE if self.scoped else self.kind + "s"
 
 
 @dataclass
@@ -74,6 +85,7 @@ class Module:
     items: List[Item] = field(default_factory=list)
     source: Optional[str] = None
     apps_default: bool = False   # module.toml has no `apps` key, so the module follows the tool's app list
+    projects: Optional[List[str]] = None   # the repositories every section of the module is meant for; see project_list
 
     def of(self, kind: str) -> List[Item]:
         return [item for item in self.items if item.kind == kind]
@@ -94,6 +106,22 @@ def _item_name(kind: str, entry: dict) -> str:
     if kind == "files":
         return check_name(entry.get("name") or re.sub(r"[^a-z0-9]+", "-", str(entry.get("path", "")).lower()).strip("-"), "file name")
     return check_name(entry.get("name"), kind[:-1] + " name")
+
+
+def project_list(value, who: str) -> List[str]:
+    """A nonempty list of distinct repository folder names, each one literal child folder name on every system."""
+    from .project_scope import check_project_name
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{who}: projects must be a nonempty list of repository folder names")
+    seen = set()
+    for name in value:
+        problem = check_project_name(name)
+        if problem:
+            raise ConfigError(f"{who}: the projects entry {name!r} is not usable: {problem}")
+        if name in seen:
+            raise ConfigError(f"{who}: projects lists {name!r} twice")
+        seen.add(name)
+    return list(value)
 
 
 def load_module(root: Path, name: str, local: bool, source: Optional[str] = None, tree=None) -> Module:
@@ -117,20 +145,31 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
         ignore=list(data.get("ignore", [])),
         source=source,
         apps_default="apps" not in data,
+        projects=project_list(data["projects"], f"module {name}") if "projects" in data else None,
     )
     for app in module.apps:
         if app not in APPS:
             raise ConfigError(f"module {name}: unknown app {app!r}")
     seen = set()
     named: Dict[str, str] = {}   # Lowercase item name: the kind that has it.
-    for kind in ITEM_KINDS:
-        entries = data.get(kind, [])
+    for table in ITEM_TABLES:
+        kind = "sections" if table == SCOPED_TABLE else table
+        entries = data.get(table, [])
         if not isinstance(entries, list):
-            raise ConfigError(f"module {name}: [[{kind}]] must be a list of tables")
+            raise ConfigError(f"module {name}: [[{table}]] must be a list of tables")
         for entry in entries:
             if not isinstance(entry, dict):
-                raise ConfigError(f"module {name}: each [[{kind}]] entry must be a table")
-            item = Item(module=name, kind=kind[:-1], name=_item_name(kind, entry), data=entry)
+                raise ConfigError(f"module {name}: each [[{table}]] entry must be a table")
+            scoped = table == SCOPED_TABLE
+            item = Item(module=name, kind=kind[:-1], name=_item_name(kind, entry), data=entry, scoped=scoped)
+            if scoped:
+                if item.name in WINDOWS_DEVICE_NAMES:
+                    raise ConfigError(f"module {name}: section {item.name} is written as a file named {item.name}.md, and Windows reserves that name; give it another name")
+                item.projects = _section_projects(module, item)
+            elif "projects" in entry:
+                if kind == "sections":
+                    raise ConfigError(f"module {name}: section {item.name} sets projects, but a section in [[sections]] installs for every project; write it in [[project_sections]]")
+                raise ConfigError(f"module {name}: {item.kind} {item.name} sets projects, but only a section can be meant for named repositories; a {item.kind} installs for every project")
             folded = (item.kind, item.name.lower())
             if folded in seen:
                 raise ConfigError(f"module {name}: two {kind} named {item.name}")
@@ -142,8 +181,28 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
             if other != item.kind:
                 raise ConfigError(f"module {name}: a {other} and a {item.kind} are both named {item.name}; every item of a module needs its own name")
             module.items.append(item)
+    if module.projects is not None:
+        unscoped = [item for item in module.items if not item.scoped]
+        if unscoped:
+            raise ConfigError(f"module {name} sets projects for the whole module, so every item in it must be a [[project_sections]] entry, but {unscoped[0].kind} {unscoped[0].name} is not; "
+                              "put it in another module, or give each section its own projects list instead of the module's")
     _check_files(module, tree)
     return module
+
+
+def _section_projects(module: Module, item: Item) -> Optional[List[str]]:
+    """The projects list a scoped section writes itself, checked against the module's; None when it inherits the module's."""
+    who = f"module {module.name}: section {item.name}"
+    if "projects" not in item.data:
+        if module.projects is None:
+            raise ConfigError(f"{who} is in [[project_sections]] but names no repositories; list them in its projects, or set projects for the whole module")
+        return None
+    own = project_list(item.data["projects"], who)
+    if module.projects is not None:
+        wider = [name for name in own if name not in module.projects]
+        if wider:
+            raise ConfigError(f"{who} lists {wider[0]!r}, which the module's projects leave out; a section's list must be a subset of the module's list")
+    return own
 
 
 def safe_rel(rel) -> bool:

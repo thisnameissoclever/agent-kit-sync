@@ -109,6 +109,11 @@ class Layout:
         return self.root / "installed"
 
     @property
+    def project_sections(self) -> Path:
+        """The folder of installed copies of sections meant for named repositories, kept apart from `installed`."""
+        return self.root / "installed-project-sections"
+
+    @property
     def state(self) -> Path:
         return self.root / "state"
 

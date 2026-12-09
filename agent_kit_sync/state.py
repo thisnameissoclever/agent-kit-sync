@@ -61,6 +61,11 @@ class Index:
         # another machine's.
         self.own_files: Dict[str, str] = dict(raw.get("own_files", {}))
         self.always_restore: List[str] = list(raw.get("always_restore", []))
+        # What the last install accepted for the repositories that scoped sections name; see project_scope.assess.
+        self.scope: dict = dict(raw.get("scope", {}))
+        # The sections this machine has accepted as scoped, which an older global version (a pin, a restore, an undo of
+        # a later change) must never put back into the instruction files.
+        self.scoped_items: List[str] = list(raw.get("scoped_items", []))
         self.last_fetch: float = float(raw.get("last_fetch", 0))
         self._dropped_approvals: set = set()
         self._cleared_force: set = set()
@@ -137,6 +142,8 @@ class Index:
             "own_files": self.own_files,
             "always_restore": self.always_restore,
             "last_fetch": self.last_fetch,
+            **({"scope": self.scope} if self.scope else {}),
+            **({"scoped_items": sorted(set(self.scoped_items))} if self.scoped_items else {}),
         })
 
 

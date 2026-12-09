@@ -12,9 +12,9 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from . import checks, gitops, render, sections, settings, toml, tomledit
-from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
-from .model import ConfigError, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
+from . import checks, gitops, project_scope, render, sections, settings, toml, tomledit
+from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, inside_without_links, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
+from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
 from .paths import Layout, antigravity_plugin_dir, default_app_home
 from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, values_for
 from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord
@@ -72,8 +72,24 @@ def same_line_breaks(edited: bytes, written: Optional[bytes]) -> bytes:
     return edited.replace(b"\r\n", b"\n")
 
 
+def _tables_of(table: str) -> Tuple[str, ...]:
+    """The module.toml tables whose entries share names with `table`: a section is in exactly one of `sections` and `project_sections`."""
+    return ("sections", SCOPED_TABLE) if table in ("sections", SCOPED_TABLE) else (table,)
+
+
+def scope_of(module: Module, item: Item) -> tuple:
+    """(whether the item is a scoped section, the repositories it names) for comparing versions of an item."""
+    if not item.scoped:
+        return (False, ())
+    return (True, tuple(sorted(item.projects if item.projects is not None else (module.projects or []))))
+
+
 def item_fingerprint(module: Module, item: Item, tree: Tree) -> str:
     digest = hashlib.sha256(json.dumps(item.data, sort_keys=True, default=str).encode("utf-8"))
+    if item.scoped:
+        # The table and the repositories the section is meant for are part of the item, whether it lists them or takes them
+        # from its module. A global section adds nothing here, so its fingerprint stays what it was.
+        digest.update(b"\2scoped:" + json.dumps(sorted(item.projects if item.projects is not None else (module.projects or []))).encode("utf-8"))
     for rel in item_source_files(module, item, tree):
         digest.update(rel.encode("utf-8") + b"\0")
         digest.update(tree.read(rel) or b"")
@@ -271,11 +287,13 @@ def module_fields(module: Module) -> dict:
     A missing `apps` key is recorded as "default", so a tool update that supports another app is
     not read as a change to the module.
     """
-    return {"apps": "default" if module.apps_default else list(module.apps), "requires": dict(module.requires)}
+    return {"apps": "default" if module.apps_default else list(module.apps), "requires": dict(module.requires),
+            **({"projects": sorted(module.projects)} if module.projects is not None else {})}
 
 
 def fields_digest(fields: dict) -> str:
-    return sha256(json.dumps({"apps": fields["apps"], "requires": fields["requires"]}, sort_keys=True).encode("utf-8"))
+    # `projects` counts only when the module sets it, so a module without it keeps the digest it always had.
+    return sha256(json.dumps({"apps": fields["apps"], "requires": fields["requires"], **({"projects": fields["projects"]} if "projects" in fields else {})}, sort_keys=True).encode("utf-8"))
 
 
 def with_fields(module: Module, fields: dict) -> Module:
@@ -283,7 +301,8 @@ def with_fields(module: Module, fields: dict) -> Module:
     from .model import APPS
     default = fields["apps"] == "default"
     return Module(module.name, module.root, module.local, module.description, list(APPS) if default else list(fields["apps"]),
-                  dict(fields["requires"]), module.ignore, module.items, module.source, default)
+                  dict(fields["requires"]), module.ignore, module.items, module.source, default,
+                  list(fields["projects"]) if "projects" in fields else None)
 
 
 class Engine:
@@ -319,6 +338,8 @@ class Engine:
         self._carried_from: Dict[str, str] = {}  # items carried back this run: the version installed before the run
         self._own_built: Set[str] = set()      # items whose own version this run recorded
         self._earlier_own_alerts: Set[str] = set()  # own-version alerts open when the run started
+        self._scoped_keys: Set[str] = set()     # keys of the sections the config repo scopes and this machine has accepted as scoped
+        self._scoped_in_config: Set[str] = set()   # keys of every section the config repo scopes
 
     # ------------------------------------------------------------ loading
 
@@ -693,6 +714,8 @@ class Engine:
             item_key = entry["item_key"]
             if self.frozen(item_key) or self.forced(item_key):
                 continue
+            if entry.get("scoped"):
+                continue  # Output only: an edit is saved and the copy rebuilt when it is written; see _write_copies.
             path = Path(entry["path"])
             current = read_or_none(path)
             module, item = item_key.split("/", 1)
@@ -1459,7 +1482,7 @@ class Engine:
                 if old is not None:
                     items.append(old[0])
                     trees[other.key] = old[1]
-            staged = Module(edited.name, edited.root, edited.local, edited.description, edited.apps, edited.requires, edited.ignore, items, edited.source)
+            staged = Module(edited.name, edited.root, edited.local, edited.description, edited.apps, edited.requires, edited.ignore, items, edited.source, projects=edited.projects)
             others = [m for m in (getattr(self, "carry_modules", None) or []) if m.name != module.name]
             failure = run_staged_tests(self.layout, self.machine, staged, others + [staged], edited_item,
                                        lambda m, i: trees.get(i.key) or Tree(m.root))
@@ -1540,7 +1563,7 @@ class Engine:
         self.alerts.raise_(f"setting:{change.copy_key}", f"agent-kit-sync held a change to the setting {entry['key']}, which another program changed.", "agent-kit-sync held", waiting=True)
 
     def _delete_item(self, module: Module, item: Item) -> None:
-        array = item.kind + "s"
+        array = item.table
         manifest = module.root / "module.toml"
         text = manifest.read_text(encoding="utf-8")
         atomic_write(manifest, tomledit.remove_entry(text, array, item.name).encode("utf-8"))
@@ -1780,6 +1803,9 @@ class Engine:
         working tree can report them, which it cannot on Windows."""
         other_item, other_tree, other_module = other
         if item.kind != other_item.kind or item.data != other_item.data:
+            return False
+        # A move between [[sections]] and [[project_sections]], or a change to the repositories, is a change to where it installs.
+        if tuple(scope_of(module, item)) != tuple(scope_of(other_module, other_item)):
             return False
         here = set(item_source_files(module, item, tree))
         if here != set(item_source_files(other_module, other_item, other_tree)):
@@ -2063,10 +2089,11 @@ class Engine:
         """Take the other machine's module.toml and add back any entries only this machine has."""
         text = theirs.decode("utf-8")
         mine = ours.decode("utf-8")
-        for array in ("sections", "skills", "agents", "hooks", "settings", "files"):
+        for array in ITEM_TABLES:
             try:
                 ours_entries = toml.loads(mine).get(array, [])
-                their_names = {e.get("name") for e in toml.loads(text).get(array, [])}
+                # A section is one name whether it sits in [[sections]] or [[project_sections]], so a move between them is not undone.
+                their_names = {e.get("name") for table in _tables_of(array) for e in toml.loads(text).get(table, [])}
             except toml.TOMLDecodeError:
                 return theirs
             for entry in ours_entries:
@@ -2108,20 +2135,20 @@ class Engine:
             old = source.decode("utf-8")
             try:
                 old_data = toml.loads(old)
-                names = {(a, e.get("name")) for a in ("sections", "skills", "agents", "hooks", "settings", "files") for e in toml.loads(text).get(a, [])}
+                names = {(_tables_of(a)[0], e.get("name")) for a in ITEM_TABLES for e in toml.loads(text).get(a, [])}
             except toml.TOMLDecodeError:
                 continue
-            for array in ("sections", "skills", "agents", "hooks", "files"):
+            for array in tuple(table for table in ITEM_TABLES if table != "settings"):
                 for entry in old_data.get(array, []):
                     name = entry.get("name")
                     rel = entry.get("file") or entry.get("dir") or entry.get("path")
                     if covering is not None and rel and not (covering + "/").startswith(rel.rstrip("/") + "/"):
                         continue
-                    if name and (array, name) not in names and rel and (self.checkout / "modules" / module / rel).exists():
+                    if name and (_tables_of(array)[0], name) not in names and rel and (self.checkout / "modules" / module / rel).exists():
                         raw = tomledit.entry_text(old, array, name)
                         if raw:
                             text = tomledit.append_entry_text(text, raw)
-                            names.add((array, name))
+                            names.add((_tables_of(array)[0], name))
                             added = True
         if covering is None or added:
             written[manifest_rel] = current
@@ -2289,7 +2316,7 @@ class Engine:
                     # nothing about the change is known, and the module stays as installed without a question.
                     self._keep_unread(module.name, error)
                     kept.append(item)
-            clone = Module(module.name, module.root, module.local, module.description, module.apps, module.requires, module.ignore, kept, module.source, module.apps_default)
+            clone = Module(module.name, module.root, module.local, module.description, module.apps, module.requires, module.ignore, kept, module.source, module.apps_default, module.projects)
             result.append(clone)
         self._incoming_removals(modules, present, head, result, trees)
         self._judge_module_fields(modules, result, trees, pending, head)
@@ -2542,7 +2569,7 @@ class Engine:
                 # module did, not with the defaults of an empty module.toml.
                 base = found[2]
                 module = Module(module_name, self.checkout / "modules" / module_name, False, base.description, list(base.apps),
-                                dict(base.requires), list(base.ignore), [], None, base.apps_default)
+                                dict(base.requires), list(base.ignore), [], None, base.apps_default, base.projects)
                 result.append(module)
             module.items.append(old[0])
             trees[item_key] = old[1]
@@ -2590,6 +2617,7 @@ class Engine:
         self.field_accepts = {}  # frozen_fields was reset before _incoming_removals, which can add to it.
         config = {module.name for module in modules if not module.local}
         self.config_modules = config
+        self._note_scoped(modules)   # The policy comparison plans a pinned global version of a now-scoped section as scoped too.
         for entry in self.held.all():
             if entry.get("module_fields") and entry.get("item_key") not in config:
                 self._clear_incoming_approval(entry["item_key"])  # The module left the config repo.
@@ -2601,10 +2629,10 @@ class Engine:
             if not planners:
                 def tree_for(module: Module, item: Item) -> Tree:
                     return trees.get(item.key) or Tree(module.root)
-                real = Planner(self.layout, self.machine, result, tree_for)
+                real = Planner(self.layout, self.machine, result, tree_for, self.index.scope, self._scoped_keys)
                 # As if every runtime were present and nothing disabled, so a change that only hides behind
                 # them now is judged when they change, instead of being accepted unseen.
-                hypothetical = Planner(self.layout, self.machine, result, tree_for)
+                hypothetical = Planner(self.layout, self.machine, result, tree_for, self.index.scope, self._scoped_keys)
                 hypothetical.runtimes = {name: True for name in hypothetical.runtimes}
                 hypothetical.overrides = {key: value for key, value in self.machine.overrides.items() if value.get("kind") != "disable"}
                 planners.extend([real, hypothetical])
@@ -2639,7 +2667,7 @@ class Engine:
             if seed is not None:
                 record = dict(record or {}, **seed)
                 self.index.modules[name] = record
-        accepted = {"apps": record["apps"], "requires": record["requires"]} if record and "apps" in record else None
+        accepted = {"apps": record["apps"], "requires": record["requires"], **({"projects": record["projects"]} if "projects" in record else {})} if record and "apps" in record else None
         if record and record.get("declined") == digest:
             self._clear_incoming_approval(name)
             if accepted is None:
@@ -2798,6 +2826,8 @@ class Engine:
             return None
         tree.own_ignore = tuple(old_module.ignore)
         item = next((i for i in old_module.items if i.name == item_name), None)
+        if item is not None and item.scoped and item.projects is None:
+            item.projects = list(old_module.projects or [])   # The repositories that version of the module meant it for.
         return (item, tree, old_module) if item is not None else None
 
     def _hold_incoming(self, item: Item, kind: str, summary: str, head: str, reason: str) -> None:
@@ -2889,7 +2919,7 @@ class Engine:
 
         texts = []
         for copy in plan.copies:
-            texts.append((copy.module, copy.data.decode("utf-8", "replace"), origin(copy.module, copy.item, copy.app, copy.source_rel, copy.kind in ("skill", "agent", "file"))))
+            texts.append((copy.module, copy.data.decode("utf-8", "replace"), origin(copy.module, copy.item, copy.app, copy.source_rel, copy.kind in ("skill", "agent", "file", "project-section"))))
         for block in plan.sections:
             texts.append((block.module, block.content, origin(block.module, block.item, block.app, block.source_rel, True)))
         for module, item, text in plan.cursor_blocks:
@@ -2939,7 +2969,8 @@ class Engine:
         def tree_for(module: Module, item: Item) -> Tree:
             return trees.get(item.key) or Tree(module.root)
 
-        plan = Planner(self.layout, self.machine, effective, tree_for).build()
+        self._note_scoped(modules)
+        plan = Planner(self.layout, self.machine, effective, tree_for, self.index.scope, self._scoped_keys).build()
         self._preserve_migrated_references(plan, effective, trees)
         own_edits: Set[str] = set()  # Items of modules kept as installed whose copies now record this run's own edit.
         for name in set(self.held_back) | self.frozen_fields:
@@ -2950,6 +2981,7 @@ class Engine:
                     self._keep_unread(name, error)  # Its copies stay on record as they were, as for a module that cannot be planned.
                 # Keep everything this machine installed for the module, exactly as a module that cannot be planned keeps it.
                 plan.drop_module(name)
+        self._record_scope(plan)   # After modules kept as installed are dropped, so only a scope this sync installs is accepted.
         for name in (set(self.held_back) | self.frozen_fields) - self.unread - set(plan.unread):
             self.alerts.close(f"module:{name}")  # Kept for another reason now, so an earlier failure no longer applies.
         self.failed_modules = set(plan.failed)
@@ -3034,12 +3066,55 @@ class Engine:
         self.index.save()
         return True
 
+    def _note_scoped(self, modules: List[Module]) -> None:
+        """Remember which sections the config repo scopes and this machine has accepted as scoped.
+
+        A planner never installs an older global version of one of them globally. A section whose scope this machine has not
+        accepted yet, because the move is held or was declined, keeps its global version until the machine accepts.
+        """
+        self._scoped_in_config = {item.key for module in modules for item in module.items if item.scoped}
+        self._scoped_keys = self._scoped_in_config & set(self.index.scoped_items)
+
+    def _record_scope(self, plan: Plan) -> None:
+        """Keep what this install accepted for the repositories scoped sections name, and say what could not be confirmed.
+
+        The record is saved with the index after the copies are written, so the copies on disk and the record agree. A name
+        whose checkout looks lost but whose loss is not confirmed keeps its earlier checkout, and an alert says why.
+        """
+        record = plan.scope.record if plan.scope is not None else {}
+        earlier = self.index.scope
+        if (plan.failed or self.held_back or self.frozen_fields) and earlier.get("projects") and (not record or record.get("folder") == earlier.get("folder")):
+            # A module kept as installed may still need a repository this plan no longer names, so its record stays until the module plans again.
+            assessed = {v.name for v in plan.scope.verdicts} if plan.scope is not None else set()   # These were judged this sync, lost or not.
+            record = {"folder": earlier.get("folder"), "mount": record.get("mount", earlier.get("mount", False)),
+                      "projects": {**{n: e for n, e in earlier["projects"].items() if n not in assessed}, **record.get("projects", {})}}
+        self.index.scope = record
+        accepted = {d.key for d in plan.scoped if not d.earlier}
+        accepted_before = set(self.index.scoped_items)
+        if accepted - accepted_before:
+            self.record.data["scoped"] = sorted(set(self.record.data.get("scoped", [])) | (accepted - accepted_before))   # `undo` takes these back.
+        self.index.scoped_items = sorted(accepted | (accepted_before & self._scoped_in_config))
+        self._close_edited_notice("project-section-edited")   # The notice of an edited copy stays a day; a new edit raises it again.
+        kept = {v.name: v.detail for v in (plan.scope.verdicts if plan.scope is not None else ()) if v.standing == project_scope.KEPT}
+        for name, detail in kept.items():
+            self.alerts.raise_(f"project-scope:{name}", f"agent-kit-sync could not confirm that the repository {name} is gone, so the instructions meant for it stay installed. {detail}. To end this alert, put its folder back or mount its volume. If it is gone for good, take its name out of the section's projects in the config checkout, or disable the section on this machine.", "agent-kit-sync status")
+        for alert in self.alerts.open():
+            key = alert.get("key", "")
+            if key.startswith("project-scope:") and key[len("project-scope:"):] not in kept:
+                self.alerts.close(key)
+
     def _write_copies(self, plan: Plan, hooks: Optional[List[dict]] = None) -> None:
         wanted: Dict[str, Copy] = {}
         for copy in plan.copies:
             if self.frozen(f"{copy.module}/{copy.item}"):
                 continue
+            if copy.scoped and not self._inside_scoped_folder(copy.path):
+                # A link in the private folder would send the write to a file elsewhere, such as one in a checkout.
+                self.alerts.raise_("project-section-link", f"agent-kit-sync did not write {copy.path}, because a link makes it resolve outside {self.layout.project_sections}. Remove the link, and the next sync writes the copy.", "agent-kit-sync status")
+                continue
             wanted[copy.key] = copy
+        if not any(c.scoped and not self._inside_scoped_folder(c.path) for c in plan.copies):
+            self.alerts.close("project-section-link")
         collisions = self._collisions(wanted)
         for copy_key in list(wanted):
             if f"{wanted[copy_key].app}|{wanted[copy_key].module}/{wanted[copy_key].item}" in collisions:
@@ -3064,6 +3139,9 @@ class Engine:
             if breaks_only and copy.data == self.index.rendered(copy.key):
                 continue  # Saved again with other line breaks, and nothing to update: leave it as saved.
             known = entry is not None or copy.key in self.carried
+            if copy.scoped and entry is not None and current is not None and sha256(current) != expected and not breaks_only:
+                self._backup_scoped_edit(copy.path, current)   # Output only: rebuilt from the config repo.
+                expected = sha256(current)
             if known and current is not None and sha256(current) != expected and not breaks_only:
                 # Edited since this run started; the next run carries it back.
                 if self.carried_text.get(copy.key) == sha256(copy.data):
@@ -3074,10 +3152,10 @@ class Engine:
                     self._settled(copy.key)
                     rebased = True
                 continue
-            if current is None and self._deleted_since_found(copy.key, entry, target, f"{copy.module}/{copy.item}", copy.data, self.index.rendered(copy.key)):
+            if current is None and not copy.scoped and self._deleted_since_found(copy.key, entry, target, f"{copy.module}/{copy.item}", copy.data, self.index.rendered(copy.key)):
                 continue  # Deleted since this run found it; the next run carries the deletion.
             if current == copy.data:
-                if entry is None and copy.key not in self.carried:
+                if entry is None and copy.key not in self.carried and not copy.scoped:
                     # The file was already here, written by someone else: keep a copy so uninstall leaves it.
                     self._backup_unmanaged(copy, current, None)
                 if entry is None or entry["hash"] != sha256(copy.data):
@@ -3113,6 +3191,75 @@ class Engine:
         self.index.save()
         self.journal.finish()
         self._remove_stale(set(wanted), plan)
+        self._sweep_scoped_orphans(plan)
+
+    def _inside_scoped_folder(self, path: Path) -> bool:
+        """Whether `path` is inside the folder of installed copies and no part of it, from that folder down, is a link.
+
+        The kit folder above may be a link, as a dotfile manager makes it, so only the folder of installed copies and what
+        lies below it count.
+        """
+        return inside_without_links(self.layout.project_sections, path)
+
+    def _sweep_scoped_orphans(self, plan: Plan) -> None:
+        """Remove Markdown files in the installed-copies folder that no index entry names, such as copies an `undo` restored while
+        the repository they were installed for is still gone. Each file is saved first. A module kept as installed this sync keeps
+        its files, and a link or a file that cannot be read or removed is left alone, so the sweep leaves every sync running."""
+        base = self.layout.project_sections
+        if base.is_symlink() or not base.is_dir():
+            return
+        known = {str(real(Path(entry["path"]))) for entry in self.index.copies.values() if entry.get("scoped")}
+        kept = set(plan.failed) | set(self.held_back) | set(self.frozen_fields) | set(self.unread)
+        for path in sorted(base.rglob("*.md")):
+            try:
+                if not self._inside_scoped_folder(path) or not path.is_file() or str(real(path)) in known:
+                    continue
+                parts = path.relative_to(base).parts
+                if len(parts) > 2 and parts[2] in kept:
+                    continue   # <profile>/<app>/<module>/<section>.md: the module is kept exactly as installed.
+                data = read_or_none(path)
+                if data is None:
+                    continue
+                self._backup_scoped_edit(path, data, label="orphan")
+                remove_file(path, expect=sha256(data))   # A file that changed after it was saved stays for the next sync.
+            except (OSError, ChangedUnderneath):
+                continue
+            prune_empty_dirs(path.parent, base)
+
+    def _other_profile_copy(self, entry: dict, plan: Plan) -> bool:
+        """Whether `entry` is the copy of a section for another app profile than the ones this sync plans, while the section still installs.
+
+        A second `CODEX_HOME` or `CLAUDE_CONFIG_DIR` has its own copies. A sync run with the other settings does not plan them, and
+        removing them would take away what that profile's startup hook reads, so they stay until the section no longer installs.
+        """
+        if not entry.get("scoped"):
+            return False
+        ours = {c.path.relative_to(self.layout.project_sections).parts[0] for c in plan.copies if c.scoped}
+        installing = {(f"{c.module}/{c.item}", c.app) for c in plan.copies if c.scoped}
+        try:
+            profile = Path(entry["path"]).relative_to(self.layout.project_sections).parts[0]
+        except (ValueError, IndexError):
+            return False
+        # Only while this sync plans the same section for the same app under another profile; an app the section no longer reaches loses its copy.
+        return profile not in ours and (entry["item_key"], entry["app"]) in installing
+
+    def _backup_scoped_edit(self, path: Path, current: bytes, label: str = "edited") -> None:
+        """Save an edit of an installed copy of a scoped section before it is rebuilt, and report it.
+
+        Scoped sections are edited only in the config checkout, so an edit of the installed copy is saved and the copy rebuilt. It
+        is kept under the backups folder with the hash of its content in the name, which keeps one file per distinct edit.
+        """
+        target = real(path)
+        try:
+            rel = target.relative_to(real(Path.home()))
+        except ValueError:
+            rel = Path(*target.parts[1:])
+        backup = self.layout.state / "backups" / rel.parent / f"{rel.name}.{label}-{sha256(current)[:12]}"
+        if not backup.exists():
+            atomic_write(backup, current)
+        if label != "edited":
+            return   # A file no record names is saved without an alert.
+        self.alerts.raise_("project-section-edited", f"An installed copy of a section meant for named repositories was edited. agent-kit-sync saved the edit as {backup} and then rebuilt or removed the copy. Edit such a section in the config checkout.", "agent-kit-sync status")
 
     def _deleted_since_found(self, key: str, entry: Optional[dict], target: Optional[Path], item_key: str, planned: bytes, written: Optional[bytes]) -> bool:
         """Whether a copy or block that is missing now was there when this run found the local changes,
@@ -3162,7 +3309,7 @@ class Engine:
         module = next((m for m in effective if m.name == name), None)
         if module is None or name not in self.frozen_fields or "apps" not in record:
             return plan
-        return Planner(self.layout, self.machine, effective, tree_for).plan_one(with_fields(module, record))
+        return Planner(self.layout, self.machine, effective, tree_for, self.index.scope, self._scoped_keys).plan_one(with_fields(module, record))
 
     def _record_own_edits(self, plan: Plan, name: str) -> Set[str]:
         """Record this run's own carried-back edits in a module kept as installed; returns their items.
@@ -3209,7 +3356,7 @@ class Engine:
     def _copy_entry(self, copy: Copy) -> dict:
         return {"path": str(copy.path), "app": copy.app, "item_key": f"{copy.module}/{copy.item}", "kind": copy.kind,
                 "source_rel": copy.source_rel, "render_kind": copy.render_kind, "hash": sha256(copy.data),
-                "executable": copy.executable, "local": copy.local, "sig": None, **({"fixed_place": True} if copy.fixed_place else {})}
+                "executable": copy.executable, "local": copy.local, "sig": None, **({"fixed_place": True} if copy.fixed_place else {}), **({"scoped": True} if copy.scoped else {})}
 
     def _collisions(self, wanted: Dict[str, Copy]) -> Set[str]:
         """App items whose destination holds a file the tool did not write."""
@@ -3221,7 +3368,7 @@ class Engine:
             approved = self.index.approvals.get("replace:" + group)
             if copy.fixed_place:
                 approved = approved == str(copy.path)  # An approval covers the place it was given for, not a later one.
-            if copy.key in self.index.copies or copy.key in self.carried or group in self.replace_existing or approved or (copy.app == "kit" and not copy.fixed_place):
+            if copy.key in self.index.copies or copy.key in self.carried or group in self.replace_existing or approved or (copy.app == "kit" and not copy.fixed_place) or copy.scoped:
                 continue
             current = read_or_none(copy.path)
             not_a_file = copy.fixed_place and current is None and os.path.lexists(copy.path)  # A folder, or a link to nothing, in the file's place.
@@ -3259,7 +3406,9 @@ class Engine:
     def _remove_stale(self, wanted: Set[str], plan: Plan) -> None:
         failed = set(plan.failed)
         stale = [key for key in self.index.copies if key not in wanted and not self.frozen(self.index.copies[key]["item_key"])
-                 and self.index.copies[key]["item_key"].split("/", 1)[0] not in failed]
+                 and self.index.copies[key]["item_key"].split("/", 1)[0] not in failed
+                 and not self._other_profile_copy(self.index.copies[key], plan)
+                 and not (self.index.copies[key].get("scoped") and not self._inside_scoped_folder(Path(self.index.copies[key]["path"])))]
         removals = []
         for copy_key in stale:
             entry = self.index.copies[copy_key]
@@ -3271,6 +3420,9 @@ class Engine:
             current = read_or_none(path)
             expected = self.carried.get(copy_key, entry["hash"]) if copy_key in self.carried else entry["hash"]
             breaks_only = current is not None and sha256(current) != expected and self._copy_line_breaks_only(copy_key, entry, current)
+            if entry.get("scoped") and current is not None and sha256(current) != expected and not breaks_only:
+                self._backup_scoped_edit(path, current)   # Retired with the edit saved first.
+                breaks_only = True   # The edit is saved, so the file is removed as it stands.
             if current is not None and sha256(current) != expected and not breaks_only:
                 continue  # Edited by someone; leave it for the next run to carry back.
             # The user's own file comes back when the copy that replaced it is retired. When the copy is
@@ -3295,6 +3447,8 @@ class Engine:
                     continue
                 if entry.get("kind") == "skill":
                     prune_empty_dirs(path.parent, path.parent.parent.parent)
+                elif entry.get("scoped"):
+                    prune_empty_dirs(path.parent, self.layout.project_sections)
                 else:
                     prune_empty_dirs(path.parent, self.layout.installed if entry["app"] == "kit" else path.parent.parent)
             restored = self._restore_backup(path, backup)

@@ -10,9 +10,9 @@ import sys
 import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Set, Tuple
 
-from . import gitops, render
+from . import gitops, project_scope, render
 from .model import Inventory, Item, Machine, Module, module_applies
 from .paths import Layout, antigravity_plugin_dir, os_name
 from .tree import Tree
@@ -41,6 +41,7 @@ class Copy:
     code: bool
     local: bool              # from a local module, which never syncs
     fixed_place: bool = False  # a file kept at a fixed place under the projects folder, not under installed/
+    scoped: bool = False       # an installed copy of a section meant for named repositories; see Planner._scoped_section
 
 
 @dataclass
@@ -52,6 +53,19 @@ class SectionBlock:
     source_rel: str
     content: str
     local: bool
+
+
+@dataclass
+class ScopedDecision:
+    """What planning decided for one scoped section, whether or not it installs a copy."""
+
+    key: str                 # module/section
+    module: str
+    projects: List[str]      # the repositories it names
+    present: List[str]       # the ones that qualify
+    installed: bool
+    reason: str              # in plain words: what it installs for, or why it installs nowhere
+    earlier: bool = False    # an older global version, kept out because the machine accepted the scope
 
 
 @dataclass
@@ -94,6 +108,8 @@ class Plan:
     unread: Dict[str, gitops.GitReadError] = field(default_factory=dict)   # failed modules Git could not read a file of
     cursor_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Cursor
     antigravity_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Antigravity
+    scoped: List[ScopedDecision] = field(default_factory=list)   # one per scoped section planned, installed or not
+    scope: Optional[project_scope.Assessment] = None   # what this plan relied on for the repositories scoped sections name
 
     def instruction_files(self, machine: Machine) -> Dict[str, Path]:
         return {app: machine.app_homes[app] / name for app, name in INSTRUCTION_FILES.items() if app in machine.apps}
@@ -106,6 +122,7 @@ class Plan:
         self.hooks = [h for h in self.hooks if h.module != name]
         self.cursor_blocks = [b for b in self.cursor_blocks if b[0] != name]
         self.antigravity_blocks = [b for b in self.antigravity_blocks if b[0] != name]
+        self.scoped = [d for d in self.scoped if d.module != name]
         if name not in self.failed:
             self.failed.append(name)
 
@@ -442,9 +459,34 @@ def agent_dest(machine: Machine, app: str, name: str) -> Optional[Path]:
     return None
 
 
+def scoped_routes(machine: Machine, apps: List[str]) -> List[Tuple[str, str]]:
+    """The (profile, rendering app) pairs that each read their own installed copy of a scoped section.
+
+    A profile is the app settings that register the startup hook; see project_scope.profile_id. Cursor reads Claude Code's hook
+    registration when Claude Code is on the machine, so its copy sits under the Claude profile; otherwise it sits under Cursor's own.
+    """
+    homes = machine.app_homes
+    routes = []
+    for app in apps:
+        if app == "cursor":
+            owner = "claude" if "claude" in machine.apps else "cursor"
+            routes.append((project_scope.profile_id(owner, homes[owner]), "cursor"))
+        else:
+            routes.append((project_scope.profile_id(app, homes[app]), app))
+    return routes
+
+
 class Planner:
-    def __init__(self, layout: Layout, machine: Machine, modules: List[Module], tree_for):
-        """`tree_for(module, item)` returns the Tree to read one item's files from."""
+    def __init__(self, layout: Layout, machine: Machine, modules: List[Module], tree_for, scope_last: Optional[dict] = None, scoped_keys: Optional[Set[str]] = None):
+        """`tree_for(module, item)` returns the Tree to read one item's files from.
+
+        `scope_last` is the record of the last install's view of the repositories scoped sections name (`Index.scope`), which
+        decides whether a checkout that looks lost has been lost. `scoped_keys` holds the keys of the sections the current config
+        repo scopes and this machine has accepted as scoped, so that an older version of one of them, kept by a pin, is not
+        installed for every project. A scope the machine has not accepted yet (a held or declined move) keeps the global version.
+        """
+        self.scope_last = scope_last
+        self.scoped_keys = scoped_keys or set()
         self.layout = layout
         self.machine = machine
         self.modules = modules
@@ -478,6 +520,26 @@ class Planner:
             reason = "disabled on this machine"
         return reason
 
+    def projects_of(self, module: Module, item: Item) -> List[str]:
+        """The repositories a scoped section names: its own list, else its module's."""
+        return list(item.projects if item.projects is not None else (module.projects or []))
+
+    def _assess(self, modules: List[Module]) -> Optional[project_scope.Assessment]:
+        """What this machine accepts for every repository the scoped sections of `modules` name; None when they name none.
+
+        Only modules that apply here count, and an item disabled on this machine adds no name.
+        """
+        names: List[str] = []
+        for module in modules:
+            if self.skip_reason(module) is not None:
+                continue
+            for item in module.items:
+                if item.scoped and not self.disabled(module.name, item.name):
+                    names += [name for name in self.projects_of(module, item) if name not in names]
+        if not names:
+            return None
+        return project_scope.assess(self.machine.projects, names, self.scope_last)
+
     def plan_one(self, module: Module) -> Plan:
         """Plan one module on its own, as build does, without catching its errors. Reads only."""
         plan = Plan()
@@ -485,23 +547,25 @@ class Planner:
         if reason is not None:
             plan.skipped[module.name] = reason
         else:
+            plan.scope = self._assess([module])
             self._module(plan, module, 0)
         return plan
 
     def build(self) -> Plan:
         plan = Plan()
+        plan.scope = self._assess(self.modules)
         for order, module in enumerate(self.modules):
             reason = self.skip_reason(module)
             if reason is not None:
                 plan.skipped[module.name] = reason
                 continue
-            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.cursor_blocks), len(plan.antigravity_blocks))
+            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped))
             try:
                 self._module(plan, module, order)
             except (render.RenderError, gitops.GitError, OSError, ValueError, UnicodeDecodeError) as error:
                 # Drop whatever this module planned, so the engine keeps its previous copies. A file of a
                 # pinned or held version that Git could not read fails the module with Git's own error.
-                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.cursor_blocks[before[4]:], plan.antigravity_blocks[before[5]:]
+                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.cursor_blocks[before[4]:], plan.antigravity_blocks[before[5]:], plan.scoped[before[6]:]
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)
                 plan.skipped[module.name] = f"error: {error}"
@@ -549,7 +613,7 @@ class Planner:
                 continue
             tree: Tree = self.tree_for(module, item)
             if item.kind == "section":
-                self._section(plan, module, item, apps, tree)
+                (self._scoped_section if item.scoped else self._section)(plan, module, item, apps, tree)
             elif item.kind == "skill":
                 self._skill(plan, module, item, apps, tree)
             elif item.kind == "agent":
@@ -565,6 +629,12 @@ class Planner:
         return values_for(self.layout, self.machine, module.name, app, self.hook_commands)
 
     def _section(self, plan: Plan, module: Module, item: Item, apps: List[str], tree: Tree) -> None:
+        if item.key in self.scoped_keys:
+            # The config repo scopes this section now, and this is an older version of it, kept by a pin or a held change.
+            # Installing it would publish it for every project again.
+            plan.scoped.append(ScopedDecision(item.key, module.name, [], [], False,
+                                              "an earlier version of this section installed it for every project, and this machine accepted the scope, so that version stays out while the scope is in force", earlier=True))
+            return
         prepend, append, replace = self._local_text(module.name, item.name)
         for app in apps:
             if app not in ("cursor", "antigravity") and app not in INSTRUCTION_FILES:
@@ -585,6 +655,42 @@ class Planner:
                 plan.antigravity_blocks.append((module.name, item.name, text))
             else:
                 plan.sections.append(SectionBlock(app, item.key, module.name, item.name, rel, text, module.local))
+
+    def _scoped_section(self, plan: Plan, module: Module, item: Item, apps: List[str], tree: Tree) -> None:
+        """Plan the installed copies of a section meant for named repositories.
+
+        One copy is written for each profile and rendering app, but only while at least one repository the section names is
+        accepted on this machine. All eligible repositories share those copies, and the startup hook reads them. Nothing is
+        added to any instruction file, rule file, or checkout.
+        """
+        names = self.projects_of(module, item)
+        scope = plan.scope
+        present = [name for name in names if scope is not None and scope.eligible(name)]
+        if not present:
+            found = [f"{name}: {scope.verdict(name).detail}" for name in names if scope is not None and scope.verdict(name) is not None]
+            plan.scoped.append(ScopedDecision(item.key, module.name, names, [], False, "no repository it names is on this machine" + (" (" + "; ".join(found) + ")" if found else "")))
+            return
+        prepend, append, replace = self._local_text(module.name, item.name)
+        from .sections import with_local
+        texts: Dict[str, Tuple[str, str]] = {}
+        routes = scoped_routes(self.machine, [app for app in apps if app in INSTRUCTION_FILES or app in ("cursor", "antigravity")])
+        for profile, app in routes:
+            if app not in texts:
+                rel = dict(item.data.get("variants", {})).get(app, item.data["file"])
+                raw = replace if replace is not None else tree.read(rel)
+                if raw is None:
+                    raise render.RenderError(f"section {item.name} file {rel} is missing")
+                text = render.render_text(raw.decode("utf-8"), self._values(module, app)).text
+                if prepend is not None or append is not None:
+                    text = with_local(text, prepend, append)
+                texts[app] = (rel, text)
+            rel, text = texts[app]
+            plan.copies.append(Copy(
+                key=f"scoped|{profile}|{app}|{item.key}", app=app, module=module.name, item=item.name, kind="project-section",
+                path=self.layout.project_sections / profile / app / module.name / f"{item.name}.md",
+                source_rel=rel, data=text.encode("utf-8"), executable=False, render_kind="text", code=False, local=module.local, scoped=True,
+            ))
+        plan.scoped.append(ScopedDecision(item.key, module.name, names, present, bool(routes), "installed for " + ", ".join(present) if routes else "no app on this machine reads it"))
 
     def _skill(self, plan: Plan, module: Module, item: Item, apps: List[str], tree: Tree) -> None:
         rel_dir = item.data["dir"].rstrip("/")

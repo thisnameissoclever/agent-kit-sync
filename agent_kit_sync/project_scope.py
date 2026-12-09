@@ -11,6 +11,7 @@ Paths are compared by their resolved real path, because device and inode numbers
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 from .model import WINDOWS_DEVICE_NAMES, folder_name
+from .status_folder import STATUS_NAME
 
 FOUND = "found"
 NONE = "none"
@@ -30,6 +32,10 @@ UNKNOWN = "unknown"
 PRESENT = "present"
 ABSENT = "absent"
 REJECTED = "rejected"
+
+# `Candidate.cause` values that later steps tell apart.
+CAUSE_NO_GIT = "no .git entry"      # the folder exists and has no .git entry; an unmounted volume's mount point looks like this
+CAUSE_ABSENT = "absent"             # the folder is missing; an unmounted volume can leave this too
 
 # Match states for a session folder against a recorded project.
 MATCH = "match"
@@ -80,6 +86,7 @@ class Candidate:
     state: str
     detail: str
     project: Optional[Project] = None
+    cause: str = ""   # CAUSE_ABSENT for a missing folder, CAUSE_NO_GIT for a folder with no .git entry, and empty for every other state
 
 
 @dataclass(frozen=True)
@@ -375,7 +382,7 @@ def _candidate(folder: Path, name: str) -> Candidate:
     try:
         os.lstat(child)
     except (FileNotFoundError, NotADirectoryError):
-        return Candidate(name, ABSENT, f"no folder named {name} in {folder}")
+        return Candidate(name, ABSENT, f"no folder named {name} in {folder}", cause=CAUSE_ABSENT)
     except OSError as error:
         return Candidate(name, UNKNOWN, f"cannot inspect {child}: {error.strerror or error}")
     try:
@@ -394,7 +401,7 @@ def _candidate(folder: Path, name: str) -> Candidate:
             return Candidate(name, UNKNOWN, str(error))
         if bare:
             return Candidate(name, REJECTED, f"{child} is a bare repository, which has no working folder")
-        return Candidate(name, REJECTED, f"{child} has no .git entry, so it is an ordinary folder or a subfolder of another repository")
+        return Candidate(name, REJECTED, f"{child} has no .git entry, so it is an ordinary folder or a subfolder of another repository", cause=CAUSE_NO_GIT)
     checkout = found.checkout
     if checkout.linked:
         return Candidate(name, REJECTED, f"{child} is a linked worktree; a project name must name the main checkout")
@@ -467,3 +474,185 @@ def match_session(session_dir, projects: Iterable[Project]) -> List[Match]:
         else:
             results.append(Match(project.name, MATCH, f"{session.checkout.root} shares the Git folder {project.common_dir}"))
     return results
+
+
+# ------------------------------------------------------------------------------ what sync accepts
+
+# A configured name whose checkout was accepted at an earlier sync, and whose loss the check could not confirm. The
+# earlier checkout stays in force: nothing that depends on it is retired.
+KEPT = "kept"
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """What sync accepts for one configured name after comparing what it found with what it last accepted.
+
+    `standing` is `PRESENT` when the name is a main checkout now, `KEPT` when it is not but the loss could not be confirmed, and otherwise what discovery found (`ABSENT`, `REJECTED`, or `UNKNOWN`). `project` is the checkout to rely on: the one found now for `PRESENT`, the earlier one for `KEPT`, and none for the rest.
+    """
+
+    name: str
+    standing: str
+    detail: str
+    project: Optional[Project] = None
+
+    @property
+    def eligible(self) -> bool:
+        return self.standing in (PRESENT, KEPT) and self.project is not None
+
+
+@dataclass(frozen=True)
+class Assessment:
+    """One verdict per configured name, in the order given, plus the record to keep for the next sync.
+
+    `record` holds only JSON values: the projects folder, whether it was a mount point, and the checkout of every eligible name.
+    """
+
+    folder: str
+    verdicts: Tuple[Verdict, ...]
+    aliases: Tuple[Tuple[str, ...], ...]
+    record: dict
+
+    def verdict(self, name: str) -> Optional[Verdict]:
+        return next((v for v in self.verdicts if v.name == name), None)
+
+    def eligible(self, name: str) -> bool:
+        found = self.verdict(name)
+        return found is not None and found.eligible
+
+    def projects(self) -> List[Project]:
+        return [v.project for v in self.verdicts if v.eligible and v.project is not None]
+
+
+def profile_id(app: str, home) -> str:
+    """A short stable name for the app settings that register the startup hook: the app and a digest of its home folder.
+
+    Installed copies of scoped sections are kept per profile, so a hook reads the copies its own settings registered. Sync and the hook compute the same name from the same home folder.
+    """
+    key = os.path.normcase(os.path.abspath(os.fspath(home)))
+    return f"{app}-{hashlib.sha256(key.encode('utf-8', 'surrogatepass')).hexdigest()[:8]}"
+
+
+def _first_entry(folder: Path, ignore: Tuple[str, ...] = ()) -> Tuple[bool, str]:
+    """(whether `folder` is empty, the reason it could not be listed); the reason is empty when it could.
+
+    Names in `ignore` do not count as contents.
+    """
+    try:
+        with os.scandir(folder) as entries:
+            return next((e for e in entries if e.name not in ignore), None) is None, ""
+    except OSError as error:
+        return False, f"cannot list {folder}: {error.strerror or error}"
+
+
+def _git_dir_alive(git_dir: Path) -> Optional[bool]:
+    """Whether `git_dir` is still a shared Git folder: True or False, or None when something in it cannot be read.
+
+    False means every part was read and one is missing or invalid, which is a loss. A part that exists but cannot be inspected
+    (a denied read, an unavailable volume) says nothing about the repository, so it gives None.
+    """
+    for child in ("HEAD", "objects", "refs"):
+        try:
+            mode = os.stat(git_dir / child).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except (OSError, ValueError):
+            return None
+        if stat.S_ISREG(mode) != (child == "HEAD") or (child != "HEAD" and not stat.S_ISDIR(mode)):
+            return False
+    try:
+        _read_small(git_dir / "HEAD", "HEAD")
+    except _TooLarge:
+        return False
+    except _Unreadable:
+        return None   # The file is a regular file by the check above, so this is a denied or unavailable read.
+    try:
+        _check_git_dir(git_dir, shared=False)
+    except _Unreadable:
+        return False   # HEAD was read and is not a branch reference or an object name.
+    return True
+
+
+def _folder_doubt(folder: Path, last: dict, had_projects: bool) -> Tuple[str, bool]:
+    """(why the projects folder cannot show that something left it, whether it is a mount point now).
+
+    The reason is empty when the folder lists normally. An unmounted volume leaves its mount point behind as an empty folder, so an empty folder that held checkouts at the last sync, or a folder that was a mount point and no longer is, proves nothing about the checkouts.
+    """
+    # Sync creates `_status` in the projects folder before it looks at anything else, even inside an unmounted volume's
+    # mount point, so that one name does not make the folder look populated.
+    empty, problem = _first_entry(folder, (STATUS_NAME,))
+    if problem:
+        return problem, bool(last.get("mount"))
+    mount = os.path.ismount(folder)
+    if had_projects and empty:
+        return f"the projects folder {folder} is empty, as the mount point of a volume that is not mounted is", bool(last.get("mount")) or mount
+    if last.get("mount") and not mount:
+        return f"the projects folder {folder} was a mount point at the last sync and is an ordinary folder now", True
+    return "", mount
+
+
+def _unconfirmed(candidate: Candidate, earlier: dict, folder: Path) -> str:
+    """Why a name that is missing or has no .git entry may still be intact; empty when its loss is confirmed.
+
+    A missing folder, or a folder with no .git entry, is also what an unmounted volume or a half-restored folder looks like. The loss counts as confirmed only when the folder is not an empty mount point and the Git folder recorded for the checkout no longer holds a repository.
+    """
+    if candidate.state not in (ABSENT, REJECTED) or candidate.cause not in (CAUSE_ABSENT, CAUSE_NO_GIT):
+        return ""   # Anything else is an observation about the folder itself: a worktree, a bare repository, a file, or a bad name.
+    if candidate.cause == CAUSE_NO_GIT:
+        empty, problem = _first_entry(folder / candidate.name)
+        if problem:
+            return problem
+        if empty:
+            return f"{folder / candidate.name} is an empty folder, as the mount point of a volume that is not mounted is"
+    recorded = Path(earlier["common_dir"])
+    alive = _git_dir_alive(recorded)
+    if alive is None:
+        return f"the Git folder recorded for it, {recorded}, cannot be read"
+    if alive:
+        return f"the Git folder recorded for it, {recorded}, still holds a repository"
+    return ""
+
+
+def _recorded(entry) -> Optional[dict]:
+    """`entry` when it is a record of a checkout this version wrote, else None."""
+    if isinstance(entry, dict) and isinstance(entry.get("root"), str) and isinstance(entry.get("common_dir"), str):
+        return entry
+    return None
+
+
+def assess(projects_folder, names: Iterable[str], last: Optional[dict] = None) -> Assessment:
+    """Discover the configured names and decide what sync accepts, given the record of the last sync (`Assessment.record`).
+
+    A name found as a main checkout is accepted. A name that was accepted at the last sync and now looks lost stays accepted, as `KEPT`, while the loss cannot be confirmed, which is the case when reading the files failed, the projects folder or the name's own folder is an empty mount point, a mount point turned into an ordinary folder, or the Git folder recorded for the checkout still holds a repository. A name never accepted before takes what discovery found. A record made for another projects folder is not compared. The check only reads files.
+    """
+    names = _distinct(names)
+    if projects_folder is None:
+        reason = "this machine has no projects folder"
+        discovery = Discovery("", tuple(Candidate(name, UNKNOWN, reason) for name in names))
+    else:
+        discovery = discover(projects_folder, names)
+    folder_text = discovery.folder
+    last = last if isinstance(last, dict) else {}
+    earlier = last.get("projects") if last.get("folder") == folder_text and isinstance(last.get("projects"), dict) else {}
+    doubt, mount = "", False
+    if projects_folder is not None:
+        doubt, mount = _folder_doubt(Path(folder_text), last if last.get("folder") == folder_text else {}, bool(earlier))
+    verdicts = []
+    for candidate in discovery.candidates:
+        before = _recorded(earlier.get(candidate.name)) if isinstance(candidate.name, str) else None
+        if candidate.state == PRESENT or before is None:
+            verdicts.append(Verdict(candidate.name, candidate.state, candidate.detail, candidate.project))
+            continue
+        why = candidate.detail if candidate.state == UNKNOWN else (doubt or _unconfirmed(candidate, before, Path(folder_text)))
+        if not why:
+            verdicts.append(Verdict(candidate.name, candidate.state, candidate.detail))
+            continue
+        kept = Project(candidate.name, before["root"], before["common_dir"])
+        verdicts.append(Verdict(candidate.name, KEPT, f"{candidate.detail}; the checkout accepted at the last sync, {before['root']}, stays in force because {why}", kept))
+    held = {v.name: {"root": v.project.root, "common_dir": v.project.common_dir} for v in verdicts if v.eligible and v.project is not None}
+    # With no accepted checkout there is nothing a later sync could compare against, so nothing is recorded.
+    if projects_folder is not None and not any(v.standing == KEPT for v in verdicts):
+        # Nothing is in doubt, so the record takes the folder as it is now. A folder that stopped being a mount point and holds
+        # its checkouts again is an ordinary folder from here on, and the doubt ends.
+        mount = os.path.ismount(folder_text)
+    record = {"folder": folder_text, "mount": mount, "projects": held} if held else {}
+    return Assessment(folder_text, tuple(verdicts), discovery.aliases, record)

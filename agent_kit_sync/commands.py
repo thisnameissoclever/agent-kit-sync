@@ -15,7 +15,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional
 
 from . import VERSION, gitops, sections, toml, tomledit
-from .fsutil import atomic_write, read_or_none, real, sha256
+from .fsutil import atomic_write, inside_without_links, read_or_none, real, sha256
 from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, detect_apps, os_name
 
 SHARED_MEMORY_MODULE = "shared-memory"
@@ -175,6 +175,20 @@ def slug(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")[:60] or "item"
 
 
+def _name_taken(manifest_text: str, name: str) -> bool:
+    """Whether any table of the module already has an item with this name; every item of a module needs its own."""
+    from .model import ITEM_TABLES
+    try:
+        data = toml.loads(manifest_text)
+    except toml.TOMLDecodeError:
+        return False
+    return any(isinstance(entry, dict) and entry.get("name") == name for table in ITEM_TABLES for entry in data.get(table, []))
+
+
+def _name_taken_message(module: str, name: str) -> str:
+    return f"Module {module} already has an item named {name}. Give the new item another name with --name."
+
+
 def cmd_add(args, layout: Layout) -> int:
     source = Path(args.path).expanduser().resolve()
     if not source.exists():
@@ -191,8 +205,18 @@ def cmd_add(args, layout: Layout) -> int:
         return 1
     manifest = root / "module.toml"
     text = manifest.read_text(encoding="utf-8")
+    try:
+        meant_for_repositories = "projects" in toml.loads(text)
+    except toml.TOMLDecodeError:
+        meant_for_repositories = False
+    if meant_for_repositories:
+        say(f"Module {args.module} sets projects, so it holds only sections for named repositories, written in [[project_sections]], which this command does not write. Add the {kind} to another module, or edit the module in the config checkout.")
+        return 1
     if kind == "skill":
         name = args.name or slug(source.name)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         dest = root / "skills" / name
         if dest.exists():
             say(f"{dest} already exists.")
@@ -203,6 +227,9 @@ def cmd_add(args, layout: Layout) -> int:
         text = tomledit.append_entry(text, "skills", {"name": name, "dir": f"skills/{name}"})
     elif kind == "agent":
         name = args.name or slug(source.stem)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         data = source.read_bytes()
         if source.suffix == ".toml":
             data = _agent_from_codex(source).encode("utf-8")
@@ -210,6 +237,9 @@ def cmd_add(args, layout: Layout) -> int:
         text = tomledit.append_entry(text, "agents", {"name": name, "file": f"agents/{name}.md"})
     elif kind == "hook":
         name = args.name or slug(source.stem)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         rel = f"hooks/{source.name}"
         tests = [Path(t).expanduser().resolve() for t in (args.tests or "").split(",") if t.strip()]
         if not tests and not args.local:
@@ -246,6 +276,9 @@ def cmd_add(args, layout: Layout) -> int:
             say(f"No heading {args.heading!r} in {source}.")
             return 2
         name = args.name or slug(args.heading)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         atomic_write(root / "sections" / f"{name}.md", body.encode("utf-8"))
         text = tomledit.append_entry(text, "sections", {"name": name, "file": f"sections/{name}.md"})
         # Mark the original text in place, so the tool manages it from now on.
@@ -261,6 +294,9 @@ def cmd_add(args, layout: Layout) -> int:
             index.save()
     else:
         name = args.name or slug(source.name)
+        if _name_taken(text, name):
+            say(_name_taken_message(args.module, name))
+            return 2
         rel = f"files/{source.name}"
         atomic_write(root / rel, source.read_bytes())
         text = tomledit.append_entry(text, "files", {"name": name, "path": rel})
@@ -678,6 +714,11 @@ def cmd_undo(args, layout: Layout) -> int:
             path = Path(entry["path"])
             if entry.get("kind") in ("instructions", "settings"):
                 continue  # Shared files: restored key by key and block by block below.
+            if _escapes_scoped_folder(layout, path):
+                # A link in the private folder would send the write or the removal to a file elsewhere, such as one in a checkout.
+                say(f"agent-kit-sync did not restore {path}, because a link makes it resolve outside {layout.project_sections}. Remove the link, and the next sync writes the copy the configuration calls for.")
+                touched.discard(str(path))   # Left alone, so its index entry stays too.
+                continue
             if entry.get("backup"):
                 # The run put the user's own file back here when it removed the copy. Keep that file,
                 # with any change made to it since, as the backup it came from before reversing.
@@ -702,6 +743,8 @@ def cmd_undo(args, layout: Layout) -> int:
             index.items.setdefault(item_key, {})["force"] = True
         for key in [k for k, e in index.copies.items() if str(real(Path(e["path"]))) in touched or str(Path(e["path"])) in touched]:
             index.drop_copy(key)
+        # A section this run first accepted as scoped is global again, as the restored block shows; a later pin may keep it so.
+        index.scoped_items = [key for key in index.scoped_items if key not in record.get("scoped", [])]
         index.save()
         data = toml.load_file(layout.machine_file)
         for item_key, commit in record.get("incoming", {}).items():
@@ -713,6 +756,22 @@ def cmd_undo(args, layout: Layout) -> int:
         atomic_write(marker, json.dumps(saved).encode("utf-8"))
     say("Reversed the run. Changes it brought from other machines are pinned on this machine; run agent-kit-sync sync to push the reversal of this machine's own changes.")
     return 0
+
+
+def _escapes_scoped_folder(layout: Layout, path: Path) -> bool:
+    """Whether `path`, a file a run recorded, lies in the folder of installed copies for named repositories but now resolves outside it.
+
+    A run records the resolved path of a file, so the folder of copies is matched under both its own spelling and its parent's
+    resolved spelling, and the check runs on the spelling a sync would write to.
+    """
+    base = Path(os.path.abspath(layout.project_sections))
+    for root in (base, real(base.parent) / base.name):
+        try:
+            relative = Path(os.path.abspath(path)).relative_to(root)
+        except ValueError:
+            continue
+        return not inside_without_links(base, base / relative)
+    return False
 
 
 def _keep_as_backup(path: Path, backup: Path, run_id: str) -> None:
@@ -790,7 +849,8 @@ def cmd_uninstall(args, layout: Layout) -> int:
     say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
     if skip:
         say("The last sync was skipped, so edits not yet synced were not carried back to the config repo. Copies, instruction blocks, "
-            "and settings edited since agent-kit-sync last wrote them are left as they are. The config repo checkout, with any commit "
+            "and settings edited since agent-kit-sync last wrote them are left as they are, except an installed copy of a section for named "
+            "repositories, which is saved under state/backups first and then removed. The config repo checkout, with any commit "
             f"it has not pushed, and any held changes stay in {layout.root}.")
     return 0
 
