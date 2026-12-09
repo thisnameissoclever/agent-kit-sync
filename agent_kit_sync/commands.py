@@ -657,7 +657,7 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
     from .paths import default_app_home
     from .project_scope import profile_id
     # Cursor reads Claude Code's registration, so a section only for Cursor still needs that registration checked.
-    checked = apps | ({"claude"} if "cursor" in apps and "claude" in machine.apps else set())
+    checked = (apps | ({"claude"} if "cursor" in apps else set())) & set(machine.apps)   # A copy of an app removed from the machine waits for the sync that prunes it.
     for app in ("claude", "codex"):
         if app not in checked:
             continue

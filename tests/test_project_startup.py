@@ -533,12 +533,46 @@ class SizeAndImportTests(Startup):
         self.assertNotIn("Write plainly.", text)
 
     def test_text_and_list_together_that_pass_the_limit_become_one_list(self):
-        selection = startup_sections.Selection([startup_sections.Section("m/a", "/p/a.md", "x" * 900, False), startup_sections.Section("m/b", "/p/b.md", "", True)])
-        self.assertIn("x" * 900, startup_sections.render(selection, 5000))
-        shorter = startup_sections.render(selection, 100)
-        self.assertNotIn("xxx", shorter)
-        self.assertIn("- /p/a.md", shorter)
-        self.assertIn("- /p/b.md", shorter)
+        long_path = "/p/" + "d" * 1200 + "/b.md"
+        selection = startup_sections.Selection([startup_sections.Section("m/a", "/p/a.md", "x" * 900, False), startup_sections.Section("m/b", long_path, "", True)])
+        mixed = startup_sections.render(selection, 1500)   # The text fits, and the list fits alone; the two together do not.
+        self.assertNotIn("xxx", mixed)
+        self.assertIn("- /p/a.md", mixed)
+        self.assertIn(f"- {long_path}", mixed)
+        roomy = startup_sections.render(selection, 5000)
+        self.assertIn("x" * 900, roomy)
+        self.assertNotIn("- /p/a.md", roomy)
+        self.assertIn(f"- {long_path}", roomy)
+
+    def test_an_unbalanced_fence_in_an_imported_file_does_not_hide_a_nested_import_or_invent_one(self):
+        a = self.machine_synced()
+        text = "See below.\n@{path}\n```\n@/abs/example/in/a/fence.md\n```\n"
+        for imported, opaque in (("Plain words.\n```\nunclosed\n", False), ("Plain words.\n@/nowhere/nested.md\n", True)):
+            path = str(a.path("style.md"))
+            Path(path).write_text(imported, encoding="utf-8")
+            index = {"copies": {"k": {"app": "kit", "kind": "file", "path": path, "hash": __import__("hashlib").sha256(imported.encode()).hexdigest()}}}
+            expanded, standing = startup_sections._expand(text.format(path="" + path), index)
+            self.assertEqual(standing, opaque, imported)
+            self.assertIn("Plain words.", expanded)
+
+    def test_a_failed_translation_for_cursor_keeps_the_note(self):
+        a = self.machine_synced(apps=("claude", "codex", "cursor"))
+        note = a.layout.state / "startup-error.txt"
+        note.write_text("RuntimeError: earlier failure", encoding="utf-8")
+        from agent_kit_sync import cursor
+        with mock.patch.object(cursor, "stdout", side_effect=RuntimeError("translation broke")):
+            self.cursor_started(a, [a.path("Projects", "sample-app")])
+        self.assertIn("translation broke", note.read_text(encoding="utf-8"))
+
+    def test_doctor_does_not_fail_for_copies_of_an_app_the_machine_no_longer_has(self):
+        from agent_kit_sync.commands import scoped_report
+        from agent_kit_sync.state import Index
+        a = self.machine_synced()
+        data = a.machine_data()
+        data["apps"] = ["claude"]
+        a.write_machine(data)
+        with a.env():
+            _notes, _problems = scoped_report(a.layout, load_machine(a.layout), Index(a.layout))
 
 
 class BudgetTests(Startup):

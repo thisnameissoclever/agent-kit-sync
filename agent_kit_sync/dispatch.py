@@ -585,8 +585,6 @@ def main(layout_root, launcher, app: str, event: str) -> int:
             startup_sections.record_failure(state, error)
     # Cursor and Antigravity get every answer through emit(), so stdout() reads one shape, not exit code 2 or plain text.
     passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped)
-    if scoped and (passed is None or passed[0] != 2):
-        startup_sections.clear_failure(state)   # Only an answer that carries the text shows that choosing it works again.
     if passed is None:
         combined = combine(app, event, results, bool(scoped))
         user, context = alert_lines(event, fresh)
@@ -613,23 +611,32 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         err = lone["stderr"] if lone and lone["hook"].get("protocol", "native") == "native" and not failed(lone) else b""
     else:
         code, out, err, delivered = passed
+    carries_text = bool(scoped) and code != 2
     if calling == "cursor":
         try:
             out = cursor.stdout(event, out, state, session, payload)
-        except Exception:
+        except Exception as error:
             out = cursor_fallback(event, combined)
             delivered = []  # The fallback answer carries no alerts; show them at a later event.
+            if carries_text:
+                startup_sections.record_failure(state, error)   # The fallback answer carries no text either.
+                carries_text = False
     elif calling == "antigravity":
         try:
             out = antigravity.stdout(event, out, raw_payload, payload)
-        except Exception:
+        except Exception as error:
             out = antigravity.fallback(event, combined, raw_payload)
             delivered = []
+            if carries_text:
+                startup_sections.record_failure(state, error)
+                carries_text = False
         if event == "user_prompt" and run_user_prompt and combined.decision not in ("deny", "continue"):
             try:
                 antigravity.record_user_prompt(raw_payload, state)
             except Exception:
                 pass
+    if carries_text:
+        startup_sections.clear_failure(state)   # Only an answer that carries the text shows that choosing it works again.
     if session:
         mark_shown(state, session, delivered)
     if err:
