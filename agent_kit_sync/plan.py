@@ -65,7 +65,7 @@ class ScopedDecision:
     present: List[str]       # the ones that qualify
     installed: bool
     reason: str              # in plain words: what it installs for, or why it installs nowhere
-    earlier: bool = False    # an older global version kept out because the machine accepted the scope; not this section's current version
+    earlier: bool = False    # an older global version, kept out because the machine accepted the scope
 
 
 @dataclass

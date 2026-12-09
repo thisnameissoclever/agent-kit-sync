@@ -201,7 +201,7 @@ def _section_projects(module: Module, item: Item) -> Optional[List[str]]:
     if module.projects is not None:
         wider = [name for name in own if name not in module.projects]
         if wider:
-            raise ConfigError(f"{who} lists {wider[0]!r}, which the module's projects leave out; a section can narrow the module's list but not widen it")
+            raise ConfigError(f"{who} lists {wider[0]!r}, which the module's projects leave out; a section's list must be a subset of the module's list")
     return own
 
 

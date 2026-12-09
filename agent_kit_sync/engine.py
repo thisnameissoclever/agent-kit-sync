@@ -2827,7 +2827,7 @@ class Engine:
         tree.own_ignore = tuple(old_module.ignore)
         item = next((i for i in old_module.items if i.name == item_name), None)
         if item is not None and item.scoped and item.projects is None:
-            item.projects = list(old_module.projects or [])   # The repositories that version meant it for, not the current module's.
+            item.projects = list(old_module.projects or [])   # The repositories that version of the module meant it for.
         return (item, tree, old_module) if item is not None else None
 
     def _hold_incoming(self, item: Item, kind: str, summary: str, head: str, reason: str) -> None:
@@ -3269,7 +3269,7 @@ class Engine:
             atomic_write(backup, current)
         if label != "edited":
             return   # A file no record names is saved without an alert.
-        self.alerts.raise_("project-section-edited", f"An installed copy of a section meant for named repositories was edited. agent-kit-sync saved the edit as {backup} and then rebuilt or removed the copy. Edit such a section in the config checkout, never in the installed copy.", "agent-kit-sync status")
+        self.alerts.raise_("project-section-edited", f"An installed copy of a section meant for named repositories was edited. agent-kit-sync saved the edit as {backup} and then rebuilt or removed the copy. Edit such a section in the config checkout.", "agent-kit-sync status")
 
     def _deleted_since_found(self, key: str, entry: Optional[dict], target: Optional[Path], item_key: str, planned: bytes, written: Optional[bytes]) -> bool:
         """Whether a copy or block that is missing now was there when this run found the local changes,

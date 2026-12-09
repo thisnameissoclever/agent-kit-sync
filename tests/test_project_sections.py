@@ -89,7 +89,7 @@ class SchemaTests(unittest.TestCase):
         self.rejected('[[project_sections]]\nname = "two"\nfile = "sections/two.md"\n', "names no repositories")
 
     def test_a_scoped_section_cannot_widen_the_module_list(self):
-        self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/one.md"\nprojects = ["sample-app", "other-app"]\n', "other-app", "narrow")
+        self.rejected(DEFAULT + '[[project_sections]]\nname = "one"\nfile = "sections/one.md"\nprojects = ["sample-app", "other-app"]\n', "other-app", "subset")
 
     def test_ordinary_sections_refuse_a_project_list(self):
         self.rejected('[[sections]]\nname = "one"\nfile = "sections/one.md"\nprojects = ["sample-app"]\n', "[[project_sections]]", "every project")
@@ -763,6 +763,20 @@ class LossTests(Case):
         plan.scope = project_scope.Assessment(folder, (project_scope.Verdict("lost", project_scope.ABSENT, "no folder"),), (), {})
         engine._record_scope(plan)
         self.assertEqual(set(engine.index.scope["projects"]), {"needed"})
+
+    def test_a_scoped_decision_of_a_module_that_fails_later_is_rolled_back(self):
+        self.start('[[sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n')
+        a = self.machine_with()
+        self.repo(a, "sample-app")
+        a.sync()
+        self.assertIn("Shut the emulator down", a.read(".claude", "CLAUDE.md"))
+        self.change(module_toml=DEFAULT + EMULATOR + RELEASE.replace("sample-backend", "sample-app"),
+                    extra={"modules/sample-rules/sections/release.md": "Bad {{kit.nope}} placeholder.\n"}, message="scope one section and break another")
+        engine, report = a.sync()
+        self.assertTrue(any("nope" in error for error in report.errors), report.errors)
+        self.assertEqual(self.index(a).get("scoped_items", []), [], "the first section was not accepted, because its module failed")
+        self.assertIn("Shut the emulator down", a.read(".claude", "CLAUDE.md"), "the global block stays while the module fails")
+        self.assertEqual(self.installed(a), [])
 
     def test_a_missing_projects_folder_keeps_the_copy(self):
         a = self.installed_a()
