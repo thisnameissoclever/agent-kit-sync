@@ -34,8 +34,8 @@ ABSENT = "absent"
 REJECTED = "rejected"
 
 # `Candidate.cause` values that later steps tell apart.
-CAUSE_NO_GIT = "no .git entry"      # the folder is missing, or it exists with no .git entry; either can be an unmounted volume
-CAUSE_ABSENT = "absent"
+CAUSE_NO_GIT = "no .git entry"      # the folder exists and has no .git entry; an unmounted volume's mount point looks like this
+CAUSE_ABSENT = "absent"             # the folder is missing; an unmounted volume can leave this too
 
 # Match states for a session folder against a recorded project.
 MATCH = "match"
@@ -86,7 +86,7 @@ class Candidate:
     state: str
     detail: str
     project: Optional[Project] = None
-    cause: str = ""   # what a state that is not PRESENT rests on: CAUSE_NO_GIT when the folder has no .git entry, else empty
+    cause: str = ""   # CAUSE_ABSENT for a missing folder, CAUSE_NO_GIT for a folder with no .git entry, and empty for every other state
 
 
 @dataclass(frozen=True)
