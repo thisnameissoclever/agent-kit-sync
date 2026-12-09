@@ -191,6 +191,13 @@ def cmd_add(args, layout: Layout) -> int:
         return 1
     manifest = root / "module.toml"
     text = manifest.read_text(encoding="utf-8")
+    try:
+        meant_for_repositories = "projects" in toml.loads(text)
+    except toml.TOMLDecodeError:
+        meant_for_repositories = False
+    if meant_for_repositories:
+        say(f"Module {args.module} sets projects, so it holds only sections for named repositories, written in [[project_sections]], which this command does not write. Add the {kind} to another module, or edit the module in the config checkout.")
+        return 1
     if kind == "skill":
         name = args.name or slug(source.name)
         dest = root / "skills" / name
@@ -792,7 +799,8 @@ def cmd_uninstall(args, layout: Layout) -> int:
     say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
     if skip:
         say("The last sync was skipped, so edits not yet synced were not carried back to the config repo. Copies, instruction blocks, "
-            "and settings edited since agent-kit-sync last wrote them are left as they are. The config repo checkout, with any commit "
+            "and settings edited since agent-kit-sync last wrote them are left as they are, except an installed copy of a section for named "
+            "repositories, which is saved under state/backups first and then removed. The config repo checkout, with any commit "
             f"it has not pushed, and any held changes stay in {layout.root}.")
     return 0
 

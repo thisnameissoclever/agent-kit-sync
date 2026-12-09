@@ -2962,7 +2962,6 @@ class Engine:
         self._note_scoped(modules)
         plan = Planner(self.layout, self.machine, effective, tree_for, self.index.scope, self._scoped_keys).build()
         self._preserve_migrated_references(plan, effective, trees)
-        self._record_scope(plan)
         own_edits: Set[str] = set()  # Items of modules kept as installed whose copies now record this run's own edit.
         for name in set(self.held_back) | self.frozen_fields:
             if name not in plan.failed:
@@ -2972,6 +2971,7 @@ class Engine:
                     self._keep_unread(name, error)  # Its copies stay on record as they were, as for a module that cannot be planned.
                 # Keep everything this machine installed for the module, exactly as a module that cannot be planned keeps it.
                 plan.drop_module(name)
+        self._record_scope(plan)   # After modules kept as installed are dropped, so only a scope this sync installs is accepted.
         for name in (set(self.held_back) | self.frozen_fields) - self.unread - set(plan.unread):
             self.alerts.close(f"module:{name}")  # Kept for another reason now, so an earlier failure no longer applies.
         self.failed_modules = set(plan.failed)
@@ -3178,12 +3178,13 @@ class Engine:
         if not entry.get("scoped"):
             return False
         ours = {c.path.relative_to(self.layout.project_sections).parts[0] for c in plan.copies if c.scoped}
-        installing = {f"{c.module}/{c.item}" for c in plan.copies if c.scoped}
+        installing = {(f"{c.module}/{c.item}", c.app) for c in plan.copies if c.scoped}
         try:
             profile = Path(entry["path"]).relative_to(self.layout.project_sections).parts[0]
         except (ValueError, IndexError):
             return False
-        return profile not in ours and entry["item_key"] in installing
+        # Only while this sync plans the same section for the same app under another profile; an app the section no longer reaches loses its copy.
+        return profile not in ours and (entry["item_key"], entry["app"]) in installing
 
     def _backup_scoped_edit(self, path: Path, current: bytes) -> None:
         """Save an edit of an installed copy of a scoped section before it is rebuilt, and report it.

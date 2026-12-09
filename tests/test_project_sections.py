@@ -441,6 +441,48 @@ class EditTests(Case):
         self.assertTrue(first.is_file(), "a sync with other settings does not take away the first profile's copy")
         self.assertTrue(self.copy_path(a, "claude", "emulator").is_file())
 
+    def test_resolving_a_held_change_does_not_save_an_edited_scoped_copy_as_a_later_edit(self):
+        from agent_kit_sync import resolve
+        from agent_kit_sync.model import load_machine
+        from agent_kit_sync.state import Index
+        a = self.installed_a()
+        self.copy_path(a, "claude", "emulator").write_text("My own rule.\n", encoding="utf-8")
+        with a.env():
+            machine = load_machine(a.layout)
+            resolve._save_later_edits(a.layout, machine, Index(a.layout), {"item_key": "sample-rules/emulator", "copies": [], "id": "none"}, "use-this")
+        self.assertEqual(git(a.layout.config, "status", "--porcelain"), "")
+
+    def test_a_section_that_fails_to_render_keeps_the_copies_it_had(self):
+        a = self.installed_a()
+        before = self.copy_path(a, "claude", "emulator").read_text(encoding="utf-8")
+        self.change(extra={"modules/sample-rules/sections/emulator.md": "Bad {{kit.nope}} placeholder.\n"}, message="break the section")
+        engine, report = a.sync()
+        self.assertTrue(any("nope" in error for error in report.errors), report.errors)
+        self.assertEqual(self.copy_path(a, "claude", "emulator").read_text(encoding="utf-8"), before)
+        self.assertEqual(len(self.installed(a)), 2)
+        self.assertIn("module:sample-rules", self.alerts(engine))
+
+    def test_an_app_the_section_no_longer_reaches_loses_its_copy(self):
+        a = self.installed_a()
+        codex = self.copy_path(a, "codex", "emulator")
+        self.assertTrue(codex.is_file())
+        data = a.machine_data()
+        data["apps"] = ["claude"]
+        a.write_machine(data)
+        a.sync()
+        self.assertTrue(self.copy_path(a, "claude", "emulator").is_file())
+        self.assertFalse(codex.exists())
+
+    def test_add_refuses_an_item_for_a_module_that_sets_projects_and_changes_nothing(self):
+        a = self.installed_a()
+        manifest = a.layout.config / "modules" / "sample-rules" / "module.toml"
+        before = manifest.read_bytes()
+        item = a.path("note.txt")
+        item.write_text("note\n", encoding="utf-8")
+        self.assertEqual(self.run_cli(a, "add", str(item), "--module", "sample-rules", "--kind", "file"), 1)
+        self.assertEqual(manifest.read_bytes(), before)
+        self.assertFalse((a.layout.config / "modules" / "sample-rules" / "files").exists())
+
     def test_a_deleted_copy_is_recreated_and_nothing_is_carried_to_the_config(self):
         a = self.installed_a()
         os.remove(self.copy_path(a, "claude", "emulator"))
