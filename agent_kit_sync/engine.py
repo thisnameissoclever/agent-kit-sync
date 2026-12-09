@@ -73,7 +73,7 @@ def same_line_breaks(edited: bytes, written: Optional[bytes]) -> bytes:
 
 
 def _tables_of(table: str) -> Tuple[str, ...]:
-    """The module.toml tables whose entries share names with `table`: a section is in `sections` or `project_sections`, never both."""
+    """The module.toml tables whose entries share names with `table`: a section is in exactly one of `sections` and `project_sections`."""
     return ("sections", SCOPED_TABLE) if table in ("sections", SCOPED_TABLE) else (table,)
 
 
@@ -3140,7 +3140,7 @@ class Engine:
                 continue  # Saved again with other line breaks, and nothing to update: leave it as saved.
             known = entry is not None or copy.key in self.carried
             if copy.scoped and entry is not None and current is not None and sha256(current) != expected and not breaks_only:
-                self._backup_scoped_edit(copy.path, current)   # Output only: rebuilt from the config repo, never carried back.
+                self._backup_scoped_edit(copy.path, current)   # Output only: rebuilt from the config repo.
                 expected = sha256(current)
             if known and current is not None and sha256(current) != expected and not breaks_only:
                 # Edited since this run started; the next run carries it back.
