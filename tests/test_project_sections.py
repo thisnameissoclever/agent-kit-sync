@@ -750,6 +750,20 @@ class LossTests(Case):
         self.assertTrue(any("nope" in error for error in report.errors), report.errors)
         self.assertIn("sample-app", self.index(a)["scope"]["projects"], "the failed module still needs the repository it was installed for")
 
+    def test_the_record_kept_for_a_failed_module_leaves_out_a_name_judged_lost(self):
+        from agent_kit_sync.plan import Plan
+        a = self.machine_with()
+        with a.env():
+            engine = Engine(a.layout)
+        folder = str(a.path("Projects"))
+        checkout = {"root": "/x", "common_dir": "/x/.git"}
+        engine.index.scope = {"folder": folder, "mount": False, "projects": {"lost": checkout, "needed": checkout}}
+        plan = Plan()
+        plan.failed = ["other-module"]
+        plan.scope = project_scope.Assessment(folder, (project_scope.Verdict("lost", project_scope.ABSENT, "no folder"),), (), {})
+        engine._record_scope(plan)
+        self.assertEqual(set(engine.index.scope["projects"]), {"needed"})
+
     def test_a_missing_projects_folder_keeps_the_copy(self):
         a = self.installed_a()
         remove_tree(a.path("Projects"))
