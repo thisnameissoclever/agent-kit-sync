@@ -687,6 +687,15 @@ class LossTests(Case):
         self.assertEqual(self.installed(a), [])
         self.assertEqual(self.alerts(engine), [])
 
+    def test_a_module_that_fails_keeps_the_record_of_the_repositories_it_needed(self):
+        a = self.installed_a("neighbor")
+        self.assertEqual(set(self.index(a)["scope"]["projects"]), {"sample-app"})
+        self.change(module_toml='projects = ["sample-backend"]\n[[project_sections]]\nname = "emulator"\nfile = "sections/emulator.md"\n',
+                    extra={"modules/sample-rules/sections/emulator.md": "Bad {{kit.nope}} placeholder.\n"}, message="name another repository and break the text")
+        engine, report = a.sync()
+        self.assertTrue(any("nope" in error for error in report.errors), report.errors)
+        self.assertIn("sample-app", self.index(a)["scope"]["projects"], "the failed module still needs the repository it was installed for")
+
     def test_a_missing_projects_folder_keeps_the_copy(self):
         a = self.installed_a()
         remove_tree(a.path("Projects"))

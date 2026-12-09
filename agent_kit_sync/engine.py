@@ -3071,12 +3071,18 @@ class Engine:
         The record is saved with the index after the copies are written, so the copies on disk and the record agree. A name
         whose checkout looks lost but whose loss is not confirmed keeps its earlier checkout, and an alert says why.
         """
-        self.index.scope = plan.scope.record if plan.scope is not None else {}
+        record = plan.scope.record if plan.scope is not None else {}
+        earlier = self.index.scope
+        if (plan.failed or self.held_back or self.frozen_fields) and earlier.get("projects") and (not record or record.get("folder") == earlier.get("folder")):
+            # A module kept as installed may still need a repository this plan no longer names, so its record stays until the module plans again.
+            record = {"folder": earlier.get("folder"), "mount": record.get("mount", earlier.get("mount", False)),
+                      "projects": {**earlier["projects"], **record.get("projects", {})}}
+        self.index.scope = record
         accepted = {d.key for d in plan.scoped if not d.earlier}
-        kept = set(self.index.scoped_items) & self._scoped_in_config
-        if accepted - set(self.index.scoped_items):
-            self.record.data["scoped"] = sorted(accepted - set(self.index.scoped_items))   # `undo` takes these back.
-        self.index.scoped_items = sorted(accepted | kept)
+        accepted_before = set(self.index.scoped_items)
+        if accepted - accepted_before:
+            self.record.data["scoped"] = sorted(accepted - accepted_before)   # `undo` takes these back.
+        self.index.scoped_items = sorted(accepted | (accepted_before & self._scoped_in_config))
         self._close_edited_notice("project-section-edited")   # The notice of an edited copy stays a day; a new edit raises it again.
         kept = {v.name: v.detail for v in (plan.scope.verdicts if plan.scope is not None else ()) if v.standing == project_scope.KEPT}
         for name, detail in kept.items():
@@ -3187,9 +3193,10 @@ class Engine:
                 if len(parts) > 2 and parts[2] in kept:
                     continue   # <profile>/<app>/<module>/<section>.md: the module is kept exactly as installed.
                 data = read_or_none(path)
-                if data is not None:
-                    self._backup_scoped_edit(path, data, label="orphan")
-                remove_file(path)
+                if data is None:
+                    continue
+                self._backup_scoped_edit(path, data, label="orphan")
+                remove_file(path, expect=sha256(data))   # A file that changed after it was saved stays for the next sync.
             except (OSError, ChangedUnderneath):
                 continue
             prune_empty_dirs(path.parent, base)
