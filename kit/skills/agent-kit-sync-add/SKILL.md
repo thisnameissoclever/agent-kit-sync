@@ -5,7 +5,7 @@ description: Add a skill, subagent definition, hook, instruction section, settin
 
 # Add something to agent-kit-sync
 
-Keep a repository-specific skill in its repository so it travels with a clone. When the user asks to create or update that skill, do the work in the repository. Ask about, suggest, or set up personal installation for the skill only when the user explicitly requests it.
+Keep a repository-specific skill in its repository so it travels with a clone. When the user asks to create or update that skill, do the work in the repository. Ask about, suggest, or set up personal installation for the skill only when the user explicitly requests it. Otherwise, skip the installation steps below.
 
 1. Ask the user which module it belongs to. A module groups items that work together, such as a rule's instruction section and the hook that enforces it. Recommend an existing module when one fits; otherwise suggest a short lowercase name with hyphens.
 2. Ask whether it should sync to every machine or stay on this one. Recommend a local module for anything about one employer, one machine, or one service only this machine runs.
