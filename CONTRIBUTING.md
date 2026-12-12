@@ -4,6 +4,8 @@ Every change arrives through a pull request. The main branch is protected, and p
 
 Before merging, default to running relevant checks locally and obtaining independent review with fresh context. Record the checked commit, base, commands, results, and any platform limits. Record any deliberate verification or review exception and its remaining risk.
 
+For changes to skill creation or installation guidance, review both the built-in rules and the `agent-kit-sync-add` skill. Does a repository-specific skill stay with its repository without a personal installation prompt? Does an explicit request for personal installation still reach the Agent Kit Sync setup steps?
+
 ## Run the tests
 
 Run local checks sequentially and select them by the affected behavior. Inspect available memory and active workloads before heavy execution, and bound runtime and output. Automated Windows child launches must use `agent_kit_sync.processes`, including calls in test helpers; the source contract test rejects direct subprocess launch bypasses. Use mocked startup checks before a native process check. Never reproduce a window or memory incident with visible terminal launches or a process stress loop. Open a visible interactive terminal only when the user expressly requests it. Tests and self-tests explicitly disable automatic sync.

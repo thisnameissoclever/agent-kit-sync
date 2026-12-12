@@ -1,9 +1,11 @@
 ---
 name: agent-kit-sync-add
-description: Add a skill, subagent definition, hook, instruction section, setting, or support file to the user's agent-kit-sync config so it syncs to every machine. Use when the user asks to sync something, or after creating a skill, hook, or subagent definition the user wants synced.
+description: Add a skill, subagent definition, hook, instruction section, setting, or support file to Agent Kit Sync when the user requests a shared or machine-local installation.
 ---
 
 # Add something to agent-kit-sync
+
+Keep a repository-specific skill in its repository so it travels with a clone. When the user asks to create or update that skill, do the work in the repository. Ask about, suggest, or set up personal installation for the skill only when the user explicitly requests it.
 
 1. Ask the user which module it belongs to. A module groups items that work together, such as a rule's instruction section and the hook that enforces it. Recommend an existing module when one fits; otherwise suggest a short lowercase name with hyphens.
 2. Ask whether it should sync to every machine or stay on this one. Recommend a local module for anything about one employer, one machine, or one service only this machine runs.
