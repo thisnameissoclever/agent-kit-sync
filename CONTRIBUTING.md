@@ -4,7 +4,7 @@ Every change arrives through a pull request. The main branch is protected, and p
 
 Before merging, default to running relevant checks locally and obtaining independent review with fresh context. Record the checked commit, base, commands, results, and any platform limits. Record any deliberate verification or review exception and its remaining risk.
 
-For changes to skill creation or installation guidance, review both the built-in rules and the `agent-kit-sync-add` skill. Does a repository-specific skill stay with its repository without a personal installation prompt? Does an explicit request for personal installation still reach the Agent Kit Sync setup steps?
+For changes to skill creation or installation guidance, review the built-in rules and the `agent-kit-sync-add` and `agent-kit-sync-setup` skills. Does a repository-specific skill stay with its repository without a personal installation prompt, even when setup finds a copy or link in a personal skills folder? Does an explicit request for personal installation still reach the usual installation steps?
 
 ## Run the tests
 
