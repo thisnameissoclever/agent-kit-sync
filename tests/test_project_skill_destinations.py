@@ -102,11 +102,108 @@ class Destinations(unittest.TestCase):
         found = skills.destinations(self.machine, ['codex'], ['owner/example', 'owner/other'], 'sample')
         self.assertEqual(list(found), [])
 
-    def test_git_environment_overrides_are_rejected(self):
-        with mock.patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1'}):
-            with mock.patch.object(skills.gitops, 'run', side_effect=AssertionError('Git launched')):
-                with self.assertRaisesRegex(ValueError, 'cannot read project origin'):
-                    self.discover()
+    def test_ambient_git_config_env_does_not_block_discovery(self):
+        separate = self.base / 'separate-git'
+        separate.mkdir()
+        env = {
+            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_KEY_0': 'core.quotePath',
+            'GIT_CONFIG_VALUE_0': 'false',
+            'GIT_CONFIG_PARAMETERS': "'core.quotePath=false'",
+            'GIT_COMMON_DIR': str(separate),
+        }
+        with mock.patch.dict(os.environ, env):
+            found = self.discover()
+        self.assertEqual([v[0] for v in found], ['codex', 'claude'])
+
+    def test_git_environment_overrides_cannot_spoof_origin(self):
+        git(self.root, 'remote', 'set-url', 'origin', 'https://github.com/Other/Example.git')
+        decoy = self.base / 'spoof-origin'
+        git(None, 'init', '-q', '-b', 'main', str(decoy))
+        git(decoy, 'commit', '-q', '--allow-empty', '-m', 'decoy')
+        git(decoy, 'remote', 'add', 'origin', 'https://github.com/Owner/Example.git')
+        gitconfig = self.base / 'spoof.gitconfig'
+        gitconfig.write_text(
+            '[url "https://github.com/Owner/Example.git"]\n\tinsteadOf = https://github.com/Other/Example.git\n',
+            encoding='utf-8',
+        )
+        cases = (
+            {
+                'GIT_CONFIG_COUNT': '1',
+                'GIT_CONFIG_KEY_0': 'remote.origin.url',
+                'GIT_CONFIG_VALUE_0': 'https://github.com/Owner/Example.git',
+            },
+            {'GIT_CONFIG_PARAMETERS': "'remote.origin.url=https://github.com/Owner/Example.git'"},
+            {'GIT_CONFIG_GLOBAL': str(gitconfig)},
+            {'GIT_CONFIG': str(gitconfig)},
+            {'GIT_COMMON_DIR': str(decoy / '.git')},
+        )
+        for env in cases:
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.assertEqual(self.discover(), [])
+
+    def test_git_environment_overrides_cannot_bypass_tracked_or_exclude_checks(self):
+        decoy = self.base / 'clean-decoy'
+        git(None, 'init', '-q', '-b', 'main', str(decoy))
+        git(decoy, 'commit', '-q', '--allow-empty', '-m', 'clean')
+        self.dest.mkdir(parents=True)
+        (self.dest / 'SKILL.md').write_text('tracked\n', encoding='utf-8')
+        git(self.root, 'add', '-f', '.agents/skills/sample/SKILL.md')
+        with mock.patch.dict(os.environ, {
+            'GIT_INDEX_FILE': str(decoy / '.git' / 'index'),
+            'GIT_COMMON_DIR': str(decoy / '.git'),
+        }):
+            self.assertFalse(skills.safe_path(self.root, self.dest))
+
+        git(self.root, 'reset', '-q', '--', '.agents/skills/sample/SKILL.md')
+        (self.dest / 'SKILL.md').unlink()
+        (self.root / '.gitignore').write_text(
+            '!.agents/\n!.agents/skills/\n!.agents/skills/sample/\n!.agents/skills/sample/SKILL.md\n',
+            encoding='utf-8',
+        )
+        excludes = self.base / 'global-excludes'
+        excludes.write_text('.agents/skills/sample/SKILL.md\n', encoding='utf-8')
+        gitconfig = self.base / 'excludes.gitconfig'
+        gitconfig.write_text(f'[core]\n\texcludesFile = {excludes.as_posix()}\n', encoding='utf-8')
+        cases = (
+            {
+                'GIT_CONFIG_COUNT': '1',
+                'GIT_CONFIG_KEY_0': 'core.excludesFile',
+                'GIT_CONFIG_VALUE_0': excludes.as_posix(),
+            },
+            {'GIT_CONFIG_GLOBAL': str(gitconfig)},
+        )
+        for env in cases:
+            with self.subTest(env=env), mock.patch.dict(os.environ, env):
+                self.assertFalse(skills.ensure_excluded(self.root, self.dest / 'SKILL.md'))
+
+    def test_git_env_stripping_rules(self):
+        env_patch = {
+            'GIT_DIR': 'spoof-dir',
+            'GIT_WORK_TREE': 'spoof-tree',
+            'GIT_INDEX_FILE': 'spoof-index',
+            'GIT_COMMON_DIR': 'spoof-common',
+            'GIT_OBJECT_DIRECTORY': 'spoof-objects',
+            'GIT_CONFIG': 'spoof-config',
+            'GIT_CONFIG_COUNT': '1',
+            'GIT_CONFIG_KEY_0': 'core.quotePath',
+            'GIT_CONFIG_VALUE_0': 'false',
+        }
+        with mock.patch.dict(os.environ, env_patch):
+            default_env = skills.gitops.git_env()
+            for name in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_COMMON_DIR', 'GIT_OBJECT_DIRECTORY'):
+                self.assertNotIn(name, default_env)
+            self.assertEqual(default_env['GIT_CONFIG_COUNT'], '1')
+            self.assertEqual(default_env['GIT_CONFIG'], 'spoof-config')
+
+            stripped_env = skills.gitops.git_env(strip_config=True)
+            for name in env_patch:
+                self.assertNotIn(name, stripped_env)
+
+            override_env = skills.gitops.git_env({'GIT_INDEX_FILE': 'explicit-index'}, strip_config=True)
+            self.assertEqual(override_env['GIT_INDEX_FILE'], 'explicit-index')
+            self.assertNotIn('GIT_COMMON_DIR', override_env)
+            self.assertNotIn('GIT_CONFIG_COUNT', override_env)
 
     def test_external_git_directory_is_rejected_before_git(self):
         external = self.base / 'external-git'
