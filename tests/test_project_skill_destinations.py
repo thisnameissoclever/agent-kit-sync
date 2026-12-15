@@ -70,7 +70,8 @@ class Destinations(unittest.TestCase):
             self.skipTest('symlink creation unavailable')
         self.assertFalse(skills.safe_path(self.root, self.dest))
         with mock.patch.object(skills.gitops, 'run', side_effect=skills.gitops.GitError([], -1, 'failed')):
-            self.assertEqual(self.discover(), [])
+            with self.assertRaisesRegex(ValueError, 'cannot read project origin'):
+                self.discover()
 
     def test_gitignore_negation_blocks_install(self):
         (self.root / '.gitignore').write_text('!.agents/\n!.agents/skills/\n!.agents/skills/sample/\n!.agents/skills/sample/SKILL.md\n', encoding='utf-8')
@@ -104,7 +105,8 @@ class Destinations(unittest.TestCase):
     def test_git_environment_overrides_are_rejected(self):
         with mock.patch.dict(os.environ, {'GIT_CONFIG_COUNT': '1'}):
             with mock.patch.object(skills.gitops, 'run', side_effect=AssertionError('Git launched')):
-                self.assertEqual(self.discover(), [])
+                with self.assertRaisesRegex(ValueError, 'cannot read project origin'):
+                    self.discover()
 
     def test_external_git_directory_is_rejected_before_git(self):
         external = self.base / 'external-git'
@@ -124,3 +126,36 @@ class Destinations(unittest.TestCase):
             self.skipTest('symlink creation unavailable')
         with mock.patch.object(skills.gitops, 'run', side_effect=AssertionError('Git launched')):
             self.assertEqual(self.discover(), [])
+
+    def test_missing_origin_is_a_confirmed_negative(self):
+        git(self.root, 'remote', 'remove', 'origin')
+        self.assertEqual(self.discover(), [])
+
+    def test_invalid_origin_encoding_reports_no_remote(self):
+        with mock.patch.object(skills, '_git', return_value=b'private-token-\xff'):
+            with self.assertRaisesRegex(ValueError, '^cannot read project origin$'):
+                self.discover()
+
+    def test_unknown_checkout_identity_fails_closed(self):
+        with mock.patch.object(skills.project_scope, 'identify_at', return_value=skills.project_scope.Lookup(skills.project_scope.UNKNOWN)):
+            with self.assertRaisesRegex(ValueError, '^cannot identify project checkout$'):
+                self.discover()
+
+    def test_planner_records_origin_read_failure(self):
+        from agent_kit_sync.model import Machine, load_module
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Planner
+        from agent_kit_sync.tree import Tree
+        source = self.base / 'module'
+        (source / 'skill').mkdir(parents=True)
+        (source / 'skill' / 'SKILL.md').write_text('content', encoding='utf-8')
+        (source / 'module.toml').write_text('[[project_skills]]\nname = "sample"\ndir = "skill"\nrepositories = ["owner/example"]\n', encoding='utf-8')
+        module = load_module(source, 'example', False)
+        machine = Machine('test', ['codex'], {'codex': self.base / 'home'}, [], 'python', self.projects, self.machine.worktrees, {}, {}, {})
+        planner = Planner(Layout(self.base / 'kit'), machine, [module], lambda m, i: Tree(m.root))
+        with mock.patch.object(skills.gitops, 'run', side_effect=skills.gitops.GitError([], -1, 'sensitive remote')):
+            plan = planner.build()
+        self.assertIn('example', plan.failed)
+        self.assertEqual(plan.copies, [])
+        self.assertTrue(any('cannot read project origin' in error for error in plan.errors))
+        self.assertFalse(any('sensitive remote' in error for error in plan.errors))

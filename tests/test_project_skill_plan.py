@@ -62,6 +62,24 @@ class ProjectSkillPlanTests(unittest.TestCase):
         self.assertTrue(all(c.project_root in c.path.parents for c in first.copies))
         self.assertFalse(one.exists())
 
+    def test_shared_destination_keeps_identity_when_app_changes(self):
+        module = self.load(self.entry('repositories = ["Example/Repo"]'))
+        root = self.root / "projects" / "Repo"
+        planner = Planner(Layout(self.root / "kit"), self.machine, [module], lambda m, i: Tree(m.root))
+        def copy_for(app, folder):
+            target = [(app, root, root / folder / "skills" / "AB-review")]
+            with mock.patch("agent_kit_sync.project_skills.destinations", return_value=target):
+                return planner.build().copies[0]
+        codex = copy_for("codex", ".agents")
+        cursor = copy_for("cursor", ".agents")
+        antigravity = copy_for("antigravity", ".agents")
+        claude = copy_for("claude", ".claude")
+        self.assertEqual(codex.key, cursor.key)
+        self.assertEqual(codex.key, antigravity.key)
+        self.assertNotEqual(codex.key, claude.key)
+        self.assertEqual([c.app for c in (codex, cursor, antigravity, claude)],
+                         ["codex", "cursor", "antigravity", "claude"])
+
     def test_global_pinned_version_is_suppressed(self):
         module = self.load(self.entry('', table="skills", name="review"))
         planner = Planner(Layout(self.root / "kit"), self.machine, [module], lambda m, i: Tree(m.root), project_skill_keys={"sample/review"})

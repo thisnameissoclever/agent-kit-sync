@@ -30,7 +30,7 @@ def _inside(base, path):
         return False
 
 
-def _no_links(base, path):
+def _no_links(base, path, *, report_error=False):
     base, path = Path(os.path.abspath(base)), Path(os.path.abspath(path))
     if not _inside(base, path):
         return False
@@ -43,6 +43,8 @@ def _no_links(base, path):
         except FileNotFoundError:
             continue
         except OSError:
+            if report_error:
+                raise ValueError("cannot inspect project checkout path") from None
             return False
         if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400):
             return False
@@ -52,8 +54,12 @@ def _no_links(base, path):
 def _origin(root, allowed):
     try:
         urls = _git(root, "remote", "get-url", "--all", "origin").decode("utf-8").splitlines()
+    except gitops.GitReadError as error:
+        if error.code == 2:
+            return False
+        raise ValueError("cannot read project origin") from None
     except (gitops.GitError, UnicodeError, OSError):
-        return False
+        raise ValueError("cannot read project origin") from None
     if len(urls) != 1:
         return False
     match = _ORIGIN.fullmatch(urls[0])
@@ -69,17 +75,25 @@ def destinations(machine, apps, repositories, name):
     basenames = {r.split("/", 1)[1] for r in allowed}
     try:
         entries = list(Path(machine.projects).iterdir())
-    except OSError:
+    except FileNotFoundError:
         return
+    except OSError:
+        raise ValueError("cannot list projects folder") from None
     seen = set()
     for entry in entries:
         if entry.name.casefold() not in basenames:
             continue
-        if not _no_links(Path(entry.absolute().anchor), entry.absolute()):
+        if not _no_links(Path(entry.absolute().anchor), entry.absolute(), report_error=True):
             continue
+        try:
+            entry.stat()
+        except OSError:
+            raise ValueError("cannot inspect project checkout") from None
         lookup = project_scope.identify_at(entry)
+        if lookup.state == project_scope.UNKNOWN:
+            raise ValueError("cannot identify project checkout")
         if (lookup.state != project_scope.FOUND or lookup.checkout.linked
-                or not _no_links(entry, entry / ".git")
+                or not _no_links(entry, entry / ".git", report_error=True)
                 or not (entry / ".git").is_dir()
                 or not project_scope.same_path(entry / ".git", lookup.checkout.common_dir)):
             continue

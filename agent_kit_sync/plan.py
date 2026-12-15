@@ -721,7 +721,7 @@ class Planner:
                 if local:
                     kind = "override-" + local + "-" + kind
                 plan.copies.append(Copy(
-                    key=(f"{app}|{item.key}|project:{len(str(root))}:{root}|{rel}" if root is not None else f"{app}|{item.key}|{rel}"), app=app, module=module.name, item=item.name, kind="skill",
+                    key=(f"project:{len(str(root))}:{root}|{dest.relative_to(root).parts[0]}|{item.key}|{rel}" if root is not None else f"{app}|{item.key}|{rel}"), app=app, module=module.name, item=item.name, kind="skill",
                     project_root=root, path=dest / Path(*PurePosixPath(rel).parts), source_rel=f"{rel_dir}/{rel}", data=data,
                     executable=executable, render_kind=kind, code=is_code_path(rel, "skill", raw, executable), local=module.local,
                 ))
