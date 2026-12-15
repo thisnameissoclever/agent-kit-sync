@@ -3147,7 +3147,6 @@ class Engine:
         seen_targets: Dict[Path, str] = {}
         journal = []
         checked: Dict[str, Optional[str]] = {}   # copy key: the hash of the file when it was checked
-        excluded: Set[Path] = set()
         rebased = False
         for copy in wanted.values():
             if copy.project_root and not project_skills.safe_path(copy.project_root, copy.path):
@@ -3191,11 +3190,9 @@ class Engine:
                 continue  # Deleted since this run found it; the next run carries the deletion.
             if current == copy.data:
                 if copy.project_root:
-                    skill_dir = copy.project_root.joinpath(*copy.path.relative_to(copy.project_root).parts[:3])
-                    if skill_dir not in excluded and not project_skills.ensure_excluded(copy.project_root, skill_dir):
+                    if not project_skills.ensure_excluded(copy.project_root, copy.path):
                         self.alerts.raise_(f"project-skill:{copy.key}", f"agent-kit-sync could not protect {copy.path} from Git. Check the destination and sync again.", "agent-kit-sync status")
                         continue
-                    excluded.add(skill_dir)
                     self.alerts.close(f"project-skill:{copy.key}")
                 if entry is None and copy.key not in self.carried and not copy.scoped:
                     # The file was already here, written by someone else: keep a copy so uninstall leaves it.
@@ -3213,11 +3210,9 @@ class Engine:
         for record in journal:
             copy = wanted[record["copy_key"]]
             if copy.project_root:
-                skill_dir = copy.project_root.joinpath(*copy.path.relative_to(copy.project_root).parts[:3])
-                if (skill_dir not in excluded and not project_skills.ensure_excluded(copy.project_root, skill_dir)) or not project_skills.safe_path(copy.project_root, copy.path):
+                if not project_skills.ensure_excluded(copy.project_root, copy.path) or not project_skills.safe_path(copy.project_root, copy.path):
                     self.alerts.raise_(f"project-skill:{copy.key}", f"agent-kit-sync could not safely install {copy.path} or protect it from Git. Check the destination and sync again.", "agent-kit-sync status")
                     continue
-                excluded.add(skill_dir)
             entry = self.index.copies.get(copy.key)
             current = read_or_none(copy.path)
             if (sha256(current) if current is not None else None) != checked[copy.key]:

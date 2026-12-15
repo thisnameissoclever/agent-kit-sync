@@ -150,13 +150,13 @@ def safe_path(root: Path, path: Path) -> bool:
     return True
 
 
-def ensure_excluded(root: Path, skill_dir: Path) -> bool:
+def ensure_excluded(root: Path, skill_file: Path) -> bool:
     """Add one anchored local exclude rule, preserving existing bytes and shared worktrees."""
-    root, skill_dir = Path(os.path.abspath(root)), Path(os.path.abspath(skill_dir))
-    if not safe_path(root, skill_dir):
+    root, skill_file = Path(os.path.abspath(root)), Path(os.path.abspath(skill_file))
+    if not safe_path(root, skill_file):
         return False
-    parts = skill_dir.relative_to(root).parts
-    if len(parts) != 3:
+    parts = skill_file.relative_to(root).parts
+    if len(parts) < 4 or any("\n" in part or "\r" in part for part in parts):
         return False
     found = project_scope.identify_at(root)
     if found.state != project_scope.FOUND:
@@ -167,7 +167,7 @@ def ensure_excluded(root: Path, skill_dir: Path) -> bool:
         return False
     # Escape ignore metacharacters, including backslash and trailing spaces.
     escaped = re.sub(r"([\\*?\[\]#! ])", r"\\\1", "/".join(parts))
-    rule = ("/" + escaped + "/").encode("utf-8")
+    rule = ("/" + escaped).encode("utf-8")
     try:
         old = fsutil.read_or_none(exclude)
         if old is None or rule not in old.splitlines():
@@ -175,7 +175,7 @@ def ensure_excluded(root: Path, skill_dir: Path) -> bool:
             if content and not content.endswith(b"\n"):
                 content += b"\n"
             fsutil.atomic_write(exclude, content + rule + b"\n", expect=None if old is None else fsutil.sha256(old))
-        probe = "/".join(parts) + "/SKILL.md"
+        probe = "/".join(parts)
         _git(root, "check-ignore", "--no-index", "-q", "--", probe)
         return True
     except (OSError, UnicodeError, fsutil.ChangedUnderneath, gitops.GitError):

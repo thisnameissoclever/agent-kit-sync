@@ -51,10 +51,10 @@ class Destinations(unittest.TestCase):
         self.assertFalse(skills.safe_path(self.root, self.root / 'other' / 'file'))
         exclude = self.root / '.git' / 'info' / 'exclude'
         exclude.write_bytes(b'existing without newline')
-        self.assertTrue(skills.ensure_excluded(self.root, self.dest))
-        expected = b'existing without newline\n/.agents/skills/sample/\n'
+        self.assertTrue(skills.ensure_excluded(self.root, self.dest / 'SKILL.md'))
+        expected = b'existing without newline\n/.agents/skills/sample/SKILL.md\n'
         self.assertEqual(exclude.read_bytes(), expected)
-        self.assertTrue(skills.ensure_excluded(self.root, self.dest))
+        self.assertTrue(skills.ensure_excluded(self.root, self.dest / 'SKILL.md'))
         self.assertEqual(exclude.read_bytes(), expected)
         self.dest.mkdir(parents=True)
         (self.dest / 'SKILL.md').write_text('hello', encoding='utf-8')
@@ -75,7 +75,7 @@ class Destinations(unittest.TestCase):
 
     def test_gitignore_negation_blocks_install(self):
         (self.root / '.gitignore').write_text('!.agents/\n!.agents/skills/\n!.agents/skills/sample/\n!.agents/skills/sample/SKILL.md\n', encoding='utf-8')
-        self.assertFalse(skills.ensure_excluded(self.root, self.dest))
+        self.assertFalse(skills.ensure_excluded(self.root, self.dest / 'SKILL.md'))
 
     def test_staged_deletion_remains_protected(self):
         self.dest.mkdir(parents=True)
@@ -94,7 +94,7 @@ class Destinations(unittest.TestCase):
             exclude.symlink_to(outside)
         except OSError:
             self.skipTest('symlink creation unavailable')
-        self.assertFalse(skills.ensure_excluded(self.root, self.dest))
+        self.assertFalse(skills.ensure_excluded(self.root, self.dest / 'SKILL.md'))
         self.assertEqual(outside.read_text(encoding='utf-8'), 'preserve')
 
     def test_allowed_origin_must_match_checkout_basename(self):

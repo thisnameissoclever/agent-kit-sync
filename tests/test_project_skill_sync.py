@@ -26,7 +26,7 @@ class ProjectSkillSyncTests(Case):
         machine.sync()
         self.assertEqual(path.read_text(encoding="utf-8"), "source\n")
         self.assertFalse((machine.home / ".agents" / "skills" / "example").exists())
-        self.assertIn(b"/.agents/skills/example/", (repo / ".git" / "info" / "exclude").read_bytes())
+        self.assertIn(b"/.agents/skills/example/SKILL.md", (repo / ".git" / "info" / "exclude").read_bytes())
         entry = next(e for e in self.index(machine)["copies"].values() if e.get("project_root"))
         self.assertEqual(Path(entry["project_root"]), repo)
         path.write_text("private edit\n", encoding="utf-8")
@@ -109,6 +109,8 @@ class ProjectSkillSyncTests(Case):
         machine.sync()
         neighbor = path.parent / "notes.txt"
         neighbor.write_text("keep\n", encoding="utf-8")
+        self.assertEqual(git(repo, "status", "--porcelain", "-uall").splitlines(), ["?? .agents/skills/example/notes.txt"])
         self.assertEqual(self.run_cli(machine, "uninstall", "--yes", "--without-sync"), 0)
         self.assertFalse(path.exists())
         self.assertEqual(neighbor.read_text(encoding="utf-8"), "keep\n")
+        self.assertIn("?? .agents/skills/example/notes.txt", git(repo, "status", "--porcelain", "-uall"))
