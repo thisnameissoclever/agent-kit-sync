@@ -41,6 +41,7 @@ class Copy:
     code: bool
     local: bool              # from a local module, which never syncs
     fixed_place: bool = False  # a file kept at a fixed place under the projects folder, not under installed/
+    project_root: Optional[Path] = None  # checkout containing a project skill
     scoped: bool = False       # an installed copy of a section meant for named repositories; see Planner._scoped_section
 
 
@@ -477,7 +478,7 @@ def scoped_routes(machine: Machine, apps: List[str]) -> List[Tuple[str, str]]:
 
 
 class Planner:
-    def __init__(self, layout: Layout, machine: Machine, modules: List[Module], tree_for, scope_last: Optional[dict] = None, scoped_keys: Optional[Set[str]] = None):
+    def __init__(self, layout: Layout, machine: Machine, modules: List[Module], tree_for, scope_last: Optional[dict] = None, scoped_keys: Optional[Set[str]] = None, *, project_skill_keys: Optional[Set[str]] = None):
         """`tree_for(module, item)` returns the Tree to read one item's files from.
 
         `scope_last` is the record of the last install's view of the repositories scoped sections name (`Index.scope`), which
@@ -487,6 +488,7 @@ class Planner:
         """
         self.scope_last = scope_last
         self.scoped_keys = scoped_keys or set()
+        self.project_skill_keys = project_skill_keys or set()
         self.layout = layout
         self.machine = machine
         self.modules = modules
@@ -696,8 +698,14 @@ class Planner:
         rel_dir = item.data["dir"].rstrip("/")
         templates = set(item.data.get("templates", []))
         files = tree.files(rel_dir, module.ignore)
-        for app in apps:
-            dest = skill_dest(self.machine, app, item.name)
+        if item.project_skill:
+            from . import project_skills
+            destinations = project_skills.destinations(self.machine, apps, item.data["repositories"], item.name)
+        elif item.key in self.project_skill_keys:
+            return
+        else:
+            destinations = [(app, None, skill_dest(self.machine, app, item.name)) for app in apps]
+        for app, root, dest in destinations:
             if dest is None:
                 continue
             for rel, executable in files:
@@ -713,8 +721,8 @@ class Planner:
                 if local:
                     kind = "override-" + local + "-" + kind
                 plan.copies.append(Copy(
-                    key=f"{app}|{item.key}|{rel}", app=app, module=module.name, item=item.name, kind="skill",
-                    path=dest / Path(*PurePosixPath(rel).parts), source_rel=f"{rel_dir}/{rel}", data=data,
+                    key=(f"{app}|{item.key}|project:{len(str(root))}:{root}|{rel}" if root is not None else f"{app}|{item.key}|{rel}"), app=app, module=module.name, item=item.name, kind="skill",
+                    project_root=root, path=dest / Path(*PurePosixPath(rel).parts), source_rel=f"{rel_dir}/{rel}", data=data,
                     executable=executable, render_kind=kind, code=is_code_path(rel, "skill", raw, executable), local=module.local,
                 ))
 
