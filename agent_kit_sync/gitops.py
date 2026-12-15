@@ -26,7 +26,48 @@ class GitReadError(GitError):
     so a caller must never treat it as missing or deleted."""
 
 
-def git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+_REPO_OVERRIDE_VARS = (
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_NAMESPACE",
+    "GIT_PREFIX",
+    "GIT_SUPER_PREFIX",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_CEILING_DIRECTORIES",
+    "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_REDIRECT_STDOUT",
+    "GIT_REDIRECT_STDERR",
+    "GIT_REDIRECT_STDIN",
+    "GIT_REFERENCE_BACKEND",
+)
+
+
+def _env_norm(name: str) -> str:
+    return name.upper() if os.name == "nt" else name
+
+
+def _strip_vars(env: Dict[str, str], names: Sequence[str], prefixes: Tuple[str, ...] = ()) -> None:
+    """Remove matching environment variables, ignoring case on Windows."""
+    targets = {_env_norm(name) for name in names}
+    norm_prefixes = tuple(_env_norm(prefix) for prefix in prefixes)
+    for key in list(env):
+        candidate = _env_norm(key)
+        if candidate in targets or (norm_prefixes and candidate.startswith(norm_prefixes)):
+            del env[key]
+
+
+def git_env(extra: Optional[Dict[str, str]] = None, *, strip_config: bool = False) -> Dict[str, str]:
     env = dict(os.environ)
     env.update({
         "GIT_TERMINAL_PROMPT": "0",
@@ -35,9 +76,9 @@ def git_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
         "SSH_ASKPASS": "",
         "LC_ALL": "C",
     })
-    env.pop("GIT_DIR", None)
-    env.pop("GIT_WORK_TREE", None)
-    env.pop("GIT_INDEX_FILE", None)
+    _strip_vars(env, _REPO_OVERRIDE_VARS)
+    if strip_config:
+        _strip_vars(env, ("GIT_CONFIG",), ("GIT_CONFIG_",))
     if extra:
         env.update(extra)
     return env
@@ -48,22 +89,22 @@ def messages(result: subprocess.CompletedProcess) -> str:
     return ((result.stderr or b"") + (result.stdout or b"")).decode("utf-8", "replace")
 
 
-def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None, strip_config: bool = False) -> subprocess.CompletedProcess:
     """Run Git. The result's stdout holds only Git's answer; warnings, progress, and trace lines go to
     its stderr, so they never become part of a name, a listing, or a file's contents."""
     cmd = ["git"]
     if repo is not None:
         cmd += ["-C", str(repo)]
     cmd += ["-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args]
-    if args and args[0] in ("fetch", "push", "clone", "ls-remote", "pull") and "GIT_SSH_COMMAND" not in os.environ and "GIT_SSH_COMMAND" not in (env or {}):
+    run_env = git_env(env, strip_config=strip_config)
+    if args and args[0] in ("fetch", "push", "clone", "ls-remote", "pull") and not any(_env_norm(key) == "GIT_SSH_COMMAND" for key in run_env):
         configured = None
         if repo is not None:
-            found = processes.run(["git", "-C", str(repo), "config", "--get", "core.sshCommand"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=LOCAL_TIMEOUT)
+            found = processes.run(["git", "-C", str(repo), "config", "--get", "core.sshCommand"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=LOCAL_TIMEOUT, env=run_env)
             configured = found.stdout.decode().strip() or None
-        env = dict(env or {})
-        env["GIT_SSH_COMMAND"] = (configured or "ssh") + " -o BatchMode=yes"
+        run_env["GIT_SSH_COMMAND"] = (configured or "ssh") + " -o BatchMode=yes"
     try:
-        result = processes.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=git_env(env), stdin=None if input_bytes is not None else subprocess.DEVNULL)
+        result = processes.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=run_env, stdin=None if input_bytes is not None else subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         raise GitError(args, -1, f"timed out after {timeout} seconds") from None
     except FileNotFoundError:

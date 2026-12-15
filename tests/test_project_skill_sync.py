@@ -21,6 +21,19 @@ class ProjectSkillSyncTests(Case):
         git(repo, "remote", "add", "origin", "https://github.com/example-owner/sample-app.git")
         return machine, repo, repo / ".agents" / "skills" / "example" / "SKILL.md"
 
+    def test_sync_succeeds_with_ambient_git_config_env(self):
+        import os
+        from unittest import mock
+        machine, _repo, path = self.setup_skill()
+        with mock.patch.dict(os.environ, {
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "core.quotePath",
+            "GIT_CONFIG_VALUE_0": "false",
+        }):
+            engine, _report = machine.sync()
+        self.assertEqual(path.read_text(encoding="utf-8"), "source\n")
+        self.assertEqual(engine.alerts.open(), [])
+
     def test_install_edit_missing_and_retirement(self):
         machine, repo, path = self.setup_skill()
         machine.sync()

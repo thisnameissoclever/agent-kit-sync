@@ -13,11 +13,9 @@ _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 def _git(root, *args):
-    # Git configuration and common-directory environment overrides can redirect reads.
-    for key in os.environ:
-        if key in ("GIT_CONFIG", "GIT_COMMON_DIR") or key.startswith("GIT_CONFIG_"):
-            raise gitops.GitReadError(args, -3, "Git environment override is set")
-    result = gitops.run(root, *args, check=False)
+    # Strip Git configuration and repository environment overrides so ambient caller settings
+    # neither redirect reads nor break checkout verification.
+    result = gitops.run(root, *args, check=False, strip_config=True)
     if result.returncode:
         raise gitops.GitReadError(args, result.returncode, gitops.messages(result))
     return result.stdout
