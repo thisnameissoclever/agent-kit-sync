@@ -174,6 +174,23 @@ name = "review"
 dir = "skills/review"
 ```
 
+A request to install a personal skill for specific repositories uses a separate table in a registered module's `module.toml`. For example, keep the skill source at `modules/review/skills/AB-review/SKILL.md` in the config repository and add this to `modules/review/module.toml`.
+
+```toml
+requires = { tags = ["personal"], exclude_tags = ["work"] }
+
+[[project_skills]]
+name = "AB-review"
+dir = "skills/AB-review"
+repositories = ["example-org/sample-app"]
+```
+
+Place `requires` before the item tables. The example includes machines tagged `personal` and excludes every machine tagged `work`, even when it has both tags. Set tags to match the intended machines or omit `requires`. Each repository must be a distinct literal GitHub `owner/repository` pair. Global `[[skills]]` entries cannot set `repositories`.
+
+The projects folder must contain a direct child named `sample-app`, ignoring case. Its effective Git origin must identify `example-org/sample-app`. The sync installs `AB-review` under `.claude/skills/` for Claude and under `.agents/skills/` for Codex, Cursor, and Antigravity when those apps are enabled. It installs in the verified main checkout. Other linked worktrees do not receive separate copies.
+
+Edit the source in the config repository. Sync leaves local edits in place and reports the conflict. It keeps a rule for each managed file in Git's local `info/exclude` so the copies stay out of repository status. Undo leaves the copies for the next sync. After syncing, check the provider's skill list in the intended repositories and an unrelated one. Run `agent-kit-sync status` to check for alerts.
+
 Every item of a module needs its own name, even when the items are of different kinds: a section and a hook cannot both be called `orchestrator-mode`. Every record of an item, such as its installed version, your approval, and a held change, is kept under `MODULE/NAME`, so a shared name would make the two items read each other's records as changes. A module that shares a name stops the sync with a `config` alert: installed items stay as they are, but nothing installs or is pushed until one item is renamed.
 
 Text in sections and subagent definitions can use placeholders, which become this machine's values: `{{kit.home}}`, `{{kit.projects}}`, `{{kit.worktrees}}`, `{{kit.module}}`, `{{kit.app}}`, `{{kit.os}}`, and `{{kit.cli}}`. `{{kit.hook MODULE/HOOK}}` becomes the command that runs one synced hook, for a hook that belongs inside a subagent definition. In a skill, placeholders are replaced only in the files listed under `templates`. A support file, which installs under the kit folder's `installed/MODULE/` for hooks and agents to read, works the same way: list its templates relative to its folder, or write `templates = true` when its `path` is a single file. `{{kit.app}}` has no value in a support file, because one copy serves every app. Write `{{kit.literal home}}` to show a placeholder literally.

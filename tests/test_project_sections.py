@@ -48,8 +48,9 @@ def make_repo(path, *args) -> Path:
 def module_text(root: Path, body: str) -> model.Module:
     folder = root / "module"
     (folder / "sections").mkdir(parents=True, exist_ok=True)
-    (folder / "sections" / "one.md").write_text("one\n", encoding="utf-8")
-    (folder / "sections" / "two.md").write_text("two\n", encoding="utf-8")
+    # The fingerprint assertions use the same literal bytes on every platform.
+    (folder / "sections" / "one.md").write_bytes(b"one\n")
+    (folder / "sections" / "two.md").write_bytes(b"two\n")
     (folder / "module.toml").write_text(body, encoding="utf-8")
     return load_module(folder, "sample-rules", local=True)
 

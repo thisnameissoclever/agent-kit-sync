@@ -15,7 +15,8 @@ ITEM_KINDS = ("sections", "skills", "agents", "hooks", "settings", "files")
 # The table that holds a section meant for named repositories only. Its entries are sections (kind "section"), and a
 # client that predates it ignores the whole table, so it installs none of them.
 SCOPED_TABLE = "project_sections"
-ITEM_TABLES = ("sections", SCOPED_TABLE) + ITEM_KINDS[1:]
+PROJECT_SKILLS_TABLE = "project_skills"
+ITEM_TABLES = ("sections", SCOPED_TABLE, "skills", PROJECT_SKILLS_TABLE) + ITEM_KINDS[2:]
 DEFAULT_IGNORE = (
     ".DS_Store", "Thumbs.db", "desktop.ini", "__pycache__", "*.pyc", ".pytest_cache",
     "node_modules", ".git", "*~", "*.swp",
@@ -62,6 +63,7 @@ class Item:
     data: dict
     scoped: bool = False                  # a section from [[project_sections]]
     projects: Optional[List[str]] = None  # the scoped section's own list; None takes the module's `projects`
+    project_skill: bool = False            # a skill from [[project_skills]]
 
     @property
     def key(self) -> str:
@@ -70,7 +72,7 @@ class Item:
     @property
     def table(self) -> str:
         """The module.toml table the item is written in."""
-        return SCOPED_TABLE if self.scoped else self.kind + "s"
+        return SCOPED_TABLE if self.scoped else PROJECT_SKILLS_TABLE if self.project_skill else self.kind + "s"
 
 
 @dataclass
@@ -124,6 +126,20 @@ def project_list(value, who: str) -> List[str]:
     return list(value)
 
 
+def repository_list(value, who: str) -> List[str]:
+    """Validate literal GitHub owner/repository identities without patterns or URLs."""
+    if not isinstance(value, list) or not value:
+        raise ConfigError(f"{who}: repositories must be a nonempty list of GitHub owner/repository pairs")
+    seen = set()
+    for pair in value:
+        if not isinstance(pair, str) or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?/[A-Za-z0-9_.-]+", pair) or pair.split("/")[1] in (".", ".."):
+            raise ConfigError(f"{who}: invalid GitHub owner/repository pair {pair!r}")
+        if pair.lower() in seen:
+            raise ConfigError(f"{who}: repositories lists {pair!r} twice")
+        seen.add(pair.lower())
+    return list(value)
+
+
 def load_module(root: Path, name: str, local: bool, source: Optional[str] = None, tree=None) -> Module:
     """Read a module. `tree`, when given, reads its files from a commit instead of disk."""
     check_name(name, "module name")
@@ -153,7 +169,7 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
     seen = set()
     named: Dict[str, str] = {}   # Lowercase item name: the kind that has it.
     for table in ITEM_TABLES:
-        kind = "sections" if table == SCOPED_TABLE else table
+        kind = "sections" if table == SCOPED_TABLE else "skills" if table == PROJECT_SKILLS_TABLE else table
         entries = data.get(table, [])
         if not isinstance(entries, list):
             raise ConfigError(f"module {name}: [[{table}]] must be a list of tables")
@@ -161,7 +177,15 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
             if not isinstance(entry, dict):
                 raise ConfigError(f"module {name}: each [[{table}]] entry must be a table")
             scoped = table == SCOPED_TABLE
-            item = Item(module=name, kind=kind[:-1], name=_item_name(kind, entry), data=entry, scoped=scoped)
+            project_skill = table == PROJECT_SKILLS_TABLE
+            skill_name = entry.get("name") if project_skill else None
+            if project_skill and (not isinstance(skill_name, str) or not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", skill_name) or skill_name.lower() in WINDOWS_DEVICE_NAMES):
+                raise ConfigError(f"module {name}: project skill name {skill_name!r} must be a safe hyphenated folder name")
+            item = Item(module=name, kind=kind[:-1], name=skill_name if project_skill else _item_name(kind, entry), data=entry, scoped=scoped, project_skill=project_skill)
+            if project_skill:
+                repository_list(entry.get("repositories"), f"module {name}: project skill {item.name}")
+            elif "repositories" in entry:
+                raise ConfigError(f"module {name}: {item.kind} {item.name} sets repositories outside [[project_skills]]")
             if scoped:
                 if item.name in WINDOWS_DEVICE_NAMES:
                     raise ConfigError(f"module {name}: section {item.name} is written as a file named {item.name}.md, and Windows reserves that name; give it another name")
@@ -186,6 +210,9 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
         if unscoped:
             raise ConfigError(f"module {name} sets projects for the whole module, so every item in it must be a [[project_sections]] entry, but {unscoped[0].kind} {unscoped[0].name} is not; "
                               "put it in another module, or give each section its own projects list instead of the module's")
+    excluded = module.requires.get("exclude_tags", [])
+    if not isinstance(excluded, list) or any(not isinstance(tag, str) or not tag for tag in excluded):
+        raise ConfigError(f"module {name}: requires.exclude_tags must be a list of nonempty strings")
     _check_files(module, tree)
     return module
 
@@ -529,6 +556,9 @@ def module_applies(module: Module, machine: Machine, runtimes: Dict[str, bool]) 
     systems = req.get("os")
     if systems and machine.os not in systems:
         return f"needs {', '.join(systems)}"
+    excluded_tags = [tag for tag in req.get("exclude_tags", []) if tag in machine.tags]
+    if excluded_tags:
+        return f"excluded by tag {', '.join(excluded_tags)}"
     missing_tags = [tag for tag in req.get("tags", []) if tag not in machine.tags]
     if missing_tags:
         return f"needs tag {', '.join(missing_tags)}"

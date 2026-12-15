@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from . import checks, gitops, project_scope, render, sections, settings, toml, tomledit
+from . import checks, gitops, project_scope, project_skills, render, sections, settings, toml, tomledit
 from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, inside_without_links, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
 from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
 from .paths import Layout, antigravity_plugin_dir, default_app_home
@@ -73,8 +73,12 @@ def same_line_breaks(edited: bytes, written: Optional[bytes]) -> bytes:
 
 
 def _tables_of(table: str) -> Tuple[str, ...]:
-    """The module.toml tables whose entries share names with `table`: a section is in exactly one of `sections` and `project_sections`."""
-    return ("sections", SCOPED_TABLE) if table in ("sections", SCOPED_TABLE) else (table,)
+    """Tables that share an item identity across global and project-scoped versions."""
+    if table in ("sections", SCOPED_TABLE):
+        return ("sections", SCOPED_TABLE)
+    if table in ("skills", "project_skills"):
+        return ("skills", "project_skills")
+    return (table,)
 
 
 def scope_of(module: Module, item: Item) -> tuple:
@@ -339,6 +343,7 @@ class Engine:
         self._own_built: Set[str] = set()      # items whose own version this run recorded
         self._earlier_own_alerts: Set[str] = set()  # own-version alerts open when the run started
         self._scoped_keys: Set[str] = set()     # keys of the sections the config repo scopes and this machine has accepted as scoped
+        self._project_skill_keys: Set[str] = set()
         self._scoped_in_config: Set[str] = set()   # keys of every section the config repo scopes
 
     # ------------------------------------------------------------ loading
@@ -632,6 +637,25 @@ class Engine:
         if not pending:
             return
         for entry in pending.get("entries", []):
+            project_root = entry.get("project_root") or entry.get("index", {}).get("project_root")
+            if project_root and not project_skills.safe_path(Path(project_root), Path(entry["path"])):
+                continue
+            if project_root and os.path.lexists(entry["path"]) and not Path(entry["path"]).is_file():
+                continue
+            if project_root and not entry.get("remove"):
+                previous = self.index.copies.get(entry.get("copy_key"), {})
+                incoming = entry.get("index", {})
+                # Matching bytes establish an update only when the prior index proves ownership.
+                if (not entry.get("previous_hash") or previous.get("hash") != entry["previous_hash"]
+                        or previous.get("path") != incoming.get("path")
+                        or previous.get("project_root") != incoming.get("project_root")
+                        or previous.get("item_key") != incoming.get("item_key")
+                        or not project_skills.safe_path(Path(project_root), Path(previous.get("path", "")))
+                        or real(Path(previous["path"])) != real(Path(entry["path"]))):
+                    current = read_or_none(Path(entry["path"]))
+                    if current is not None and sha256(current) == entry["hash"]:
+                        self.alerts.raise_(f"project-skill:{entry['copy_key']}", f"An interrupted sync left {entry['path']} with unconfirmed ownership. agent-kit-sync left it alone. Inspect the file and move or remove it before syncing again.", "agent-kit-sync status")
+                    continue
             current = read_or_none(Path(entry["path"]))
             if entry.get("remove"):
                 self._recover_removal(entry, current)
@@ -714,8 +738,8 @@ class Engine:
             item_key = entry["item_key"]
             if self.frozen(item_key) or self.forced(item_key):
                 continue
-            if entry.get("scoped"):
-                continue  # Output only: an edit is saved and the copy rebuilt when it is written; see _write_copies.
+            if entry.get("scoped") or entry.get("project_root"):
+                continue  # Both are output-only. Project skill edits remain in the checkout.
             path = Path(entry["path"])
             current = read_or_none(path)
             module, item = item_key.split("/", 1)
@@ -891,7 +915,7 @@ class Engine:
         found: List[LocalChange] = []
         folders: Dict[Tuple[str, str, str], Path] = {}
         for copy_key, entry in self.index.copies.items():
-            if entry.get("kind") != "skill":
+            if entry.get("kind") != "skill" or entry.get("project_root"):
                 continue
             rel = entry["source_rel"]
             module = modules.get(entry["item_key"].split("/", 1)[0])
@@ -2629,10 +2653,10 @@ class Engine:
             if not planners:
                 def tree_for(module: Module, item: Item) -> Tree:
                     return trees.get(item.key) or Tree(module.root)
-                real = Planner(self.layout, self.machine, result, tree_for, self.index.scope, self._scoped_keys)
+                real = Planner(self.layout, self.machine, result, tree_for, self.index.scope, self._scoped_keys, project_skill_keys=self._project_skill_keys)
                 # As if every runtime were present and nothing disabled, so a change that only hides behind
                 # them now is judged when they change, instead of being accepted unseen.
-                hypothetical = Planner(self.layout, self.machine, result, tree_for, self.index.scope, self._scoped_keys)
+                hypothetical = Planner(self.layout, self.machine, result, tree_for, self.index.scope, self._scoped_keys, project_skill_keys=self._project_skill_keys)
                 hypothetical.runtimes = {name: True for name in hypothetical.runtimes}
                 hypothetical.overrides = {key: value for key, value in self.machine.overrides.items() if value.get("kind") != "disable"}
                 planners.extend([real, hypothetical])
@@ -2970,7 +2994,7 @@ class Engine:
             return trees.get(item.key) or Tree(module.root)
 
         self._note_scoped(modules)
-        plan = Planner(self.layout, self.machine, effective, tree_for, self.index.scope, self._scoped_keys).build()
+        plan = Planner(self.layout, self.machine, effective, tree_for, self.index.scope, self._scoped_keys, project_skill_keys=self._project_skill_keys).build()
         self._preserve_migrated_references(plan, effective, trees)
         own_edits: Set[str] = set()  # Items of modules kept as installed whose copies now record this run's own edit.
         for name in set(self.held_back) | self.frozen_fields:
@@ -3073,6 +3097,7 @@ class Engine:
         accepted yet, because the move is held or was declined, keeps its global version until the machine accepts.
         """
         self._scoped_in_config = {item.key for module in modules for item in module.items if item.scoped}
+        self._project_skill_keys = {item.key for module in modules for item in module.items if item.project_skill}
         self._scoped_keys = self._scoped_in_config & set(self.index.scoped_items)
 
     def _record_scope(self, plan: Plan) -> None:
@@ -3124,12 +3149,21 @@ class Engine:
         checked: Dict[str, Optional[str]] = {}   # copy key: the hash of the file when it was checked
         rebased = False
         for copy in wanted.values():
+            if copy.project_root and not project_skills.safe_path(copy.project_root, copy.path):
+                self.alerts.raise_(f"project-skill:{copy.key}", f"agent-kit-sync left {copy.path} alone because its destination is linked, tracked, or unavailable. Fix the destination and sync again.", "agent-kit-sync status")
+                continue
             target = real(copy.path)
             if target in seen_targets:
                 continue
             seen_targets[target] = copy.key
             entry = self.index.copies.get(copy.key)
+            if copy.project_root and os.path.lexists(copy.path) and (entry is None or not copy.path.is_file()):
+                self.alerts.raise_(f"project-skill:{copy.key}", f"agent-kit-sync left {copy.path} alone because it did not install that file. Move or remove the conflicting file before syncing again.", "agent-kit-sync status")
+                continue
             current = read_or_none(copy.path)
+            if copy.project_root and entry is not None and current is not None and sha256(current) != entry["hash"]:
+                self.alerts.raise_(f"project-skill:{copy.key}", f"agent-kit-sync left the edited project skill file {copy.path} alone. Move or remove that edit before syncing again. Edit the source in the config checkout to share changes.", "agent-kit-sync status")
+                continue
             expected = entry["hash"] if entry else None
             if copy.key in self.carried:
                 expected = self.carried[copy.key]
@@ -3152,9 +3186,14 @@ class Engine:
                     self._settled(copy.key)
                     rebased = True
                 continue
-            if current is None and not copy.scoped and self._deleted_since_found(copy.key, entry, target, f"{copy.module}/{copy.item}", copy.data, self.index.rendered(copy.key)):
+            if current is None and not copy.scoped and not copy.project_root and self._deleted_since_found(copy.key, entry, target, f"{copy.module}/{copy.item}", copy.data, self.index.rendered(copy.key)):
                 continue  # Deleted since this run found it; the next run carries the deletion.
             if current == copy.data:
+                if copy.project_root:
+                    if not project_skills.ensure_excluded(copy.project_root, copy.path):
+                        self.alerts.raise_(f"project-skill:{copy.key}", f"agent-kit-sync could not protect {copy.path} from Git. Check the destination and sync again.", "agent-kit-sync status")
+                        continue
+                    self.alerts.close(f"project-skill:{copy.key}")
                 if entry is None and copy.key not in self.carried and not copy.scoped:
                     # The file was already here, written by someone else: keep a copy so uninstall leaves it.
                     self._backup_unmanaged(copy, current, None)
@@ -3163,24 +3202,31 @@ class Engine:
                 self._settled(copy.key)
                 continue
             checked[copy.key] = sha256(current) if current is not None else None
-            journal.append({"path": str(target), "hash": sha256(copy.data), "copy_key": copy.key, "index": self._copy_entry(copy), "rendered": True})
+            journal.append({"path": str(target), "hash": sha256(copy.data), "copy_key": copy.key, "index": self._copy_entry(copy), "rendered": True,
+                            **({"previous_hash": entry["hash"]} if copy.project_root and entry else {})})
         if rebased:
             self.index.save()  # Rebased entries do not depend on a write, so a crash below must not lose them.
         self.journal.begin(journal)
         for record in journal:
             copy = wanted[record["copy_key"]]
+            if copy.project_root:
+                if not project_skills.ensure_excluded(copy.project_root, copy.path) or not project_skills.safe_path(copy.project_root, copy.path):
+                    self.alerts.raise_(f"project-skill:{copy.key}", f"agent-kit-sync could not safely install {copy.path} or protect it from Git. Check the destination and sync again.", "agent-kit-sync status")
+                    continue
             entry = self.index.copies.get(copy.key)
             current = read_or_none(copy.path)
             if (sha256(current) if current is not None else None) != checked[copy.key]:
                 continue  # Changed since it was checked; the next run sees the change.
-            backup = None if copy.key in self.carried else self._backup_unmanaged(copy, current, entry)
+            backup = None if copy.project_root or copy.key in self.carried else self._backup_unmanaged(copy, current, entry)
             try:
                 atomic_write(copy.path, copy.data, executable=copy.executable, expect=checked[copy.key])
             except ChangedUnderneath:
                 if backup is not None:
                     backup.unlink()  # Nothing was replaced, so there is nothing to put back.
                 continue
-            self.record.file(real(copy.path), current)
+            self.record.file(real(copy.path), current, kind="project-skill" if copy.project_root else "copy")
+            if copy.project_root:
+                self.alerts.close(f"project-skill:{copy.key}")
             self.index.put_copy(copy.key, record["index"], copy.data)
             self._settled(copy.key)
             self.report.installed.append(copy.key)
@@ -3309,7 +3355,7 @@ class Engine:
         module = next((m for m in effective if m.name == name), None)
         if module is None or name not in self.frozen_fields or "apps" not in record:
             return plan
-        return Planner(self.layout, self.machine, effective, tree_for, self.index.scope, self._scoped_keys).plan_one(with_fields(module, record))
+        return Planner(self.layout, self.machine, effective, tree_for, self.index.scope, self._scoped_keys, project_skill_keys=self._project_skill_keys).plan_one(with_fields(module, record))
 
     def _record_own_edits(self, plan: Plan, name: str) -> Set[str]:
         """Record this run's own carried-back edits in a module kept as installed; returns their items.
@@ -3354,7 +3400,8 @@ class Engine:
         return {item_key for item_key in items if all(key in settled for key, owner in on_record if owner == item_key)}
 
     def _copy_entry(self, copy: Copy) -> dict:
-        return {"path": str(copy.path), "app": copy.app, "item_key": f"{copy.module}/{copy.item}", "kind": copy.kind,
+        project = {"project_root": str(copy.project_root)} if copy.project_root else {}
+        return {**project, "path": str(copy.path), "app": copy.app, "item_key": f"{copy.module}/{copy.item}", "kind": copy.kind,
                 "source_rel": copy.source_rel, "render_kind": copy.render_kind, "hash": sha256(copy.data),
                 "executable": copy.executable, "local": copy.local, "sig": None, **({"fixed_place": True} if copy.fixed_place else {}), **({"scoped": True} if copy.scoped else {})}
 
@@ -3364,6 +3411,8 @@ class Engine:
         fixed: Dict[str, Path] = {}
         for copy in wanted.values():
             group = f"{copy.app}|{copy.module}/{copy.item}"
+            if copy.project_root:
+                continue  # Project destinations never replace or adopt a file they did not install.
             # Files under installed/ belong to the tool; a file at a fixed place in the user's projects folder does not.
             approved = self.index.approvals.get("replace:" + group)
             if copy.fixed_place:
@@ -3417,22 +3466,32 @@ class Engine:
                 self.index.drop_copy(copy_key)
                 continue
             path = Path(entry["path"])
+            project_root = Path(entry["project_root"]) if entry.get("project_root") else None
+            if project_root and not project_skills.safe_path(project_root, path):
+                self.alerts.raise_(f"project-skill:{copy_key}", f"agent-kit-sync left {path} alone because its destination is linked, tracked, or unavailable. Check it before removing the file.", "agent-kit-sync status")
+                continue
+            if project_root and os.path.lexists(path) and not path.is_file():
+                self.alerts.raise_(f"project-skill:{copy_key}", f"agent-kit-sync left {path} alone because it is no longer a file. Check it before removing it.", "agent-kit-sync status")
+                continue
             current = read_or_none(path)
             expected = self.carried.get(copy_key, entry["hash"]) if copy_key in self.carried else entry["hash"]
-            breaks_only = current is not None and sha256(current) != expected and self._copy_line_breaks_only(copy_key, entry, current)
+            breaks_only = not project_root and current is not None and sha256(current) != expected and self._copy_line_breaks_only(copy_key, entry, current)
             if entry.get("scoped") and current is not None and sha256(current) != expected and not breaks_only:
                 self._backup_scoped_edit(path, current)   # Retired with the edit saved first.
                 breaks_only = True   # The edit is saved, so the file is removed as it stands.
             if current is not None and sha256(current) != expected and not breaks_only:
+                if project_root:
+                    self.alerts.raise_(f"project-skill:{copy_key}", f"agent-kit-sync left the edited project skill file {path} alone. Remove it by hand when it is no longer needed.", "agent-kit-sync status")
                 continue  # Edited by someone; leave it for the next run to carry back.
             # The user's own file comes back when the copy that replaced it is retired. When the copy is
             # already gone, someone deleted it, and bringing the older file back would undo that.
-            backup = self._backup_path(path)
+            backup = None if project_root else self._backup_path(path)
             if current is None and backup is not None and backup.exists():
                 self._set_aside(backup)
             saved = read_or_none(backup) if backup is not None and current is not None else None
             removals.append((copy_key, entry, path, current, breaks_only, backup if saved is not None else None,
                              {"path": str(path), "copy_key": copy_key, "remove": True,
+                              "project_root": str(project_root) if project_root else None,
                               "backup": str(backup) if saved is not None else None, "restored": sha256(saved) if saved is not None else None}))
         if not removals:
             return
@@ -3440,20 +3499,28 @@ class Engine:
         # its missing copies being read as deletions to carry to every machine.
         self.journal.begin([removal[-1] for removal in removals])
         for copy_key, entry, path, current, breaks_only, backup, _journal in removals:
+            project_root = Path(entry["project_root"]) if entry.get("project_root") else None
+            if project_root and not project_skills.safe_path(project_root, path):
+                continue
             if current is not None:
                 try:
                     remove_file(path, expect=sha256(current) if breaks_only else entry["hash"])
                 except ChangedUnderneath:
                     continue
-                if entry.get("kind") == "skill":
+                if project_root:
+                    skill_dir = project_root.joinpath(*path.relative_to(project_root).parts[:3])
+                    prune_empty_dirs(path.parent, skill_dir.parent)
+                elif entry.get("kind") == "skill":
                     prune_empty_dirs(path.parent, path.parent.parent.parent)
                 elif entry.get("scoped"):
                     prune_empty_dirs(path.parent, self.layout.project_sections)
                 else:
                     prune_empty_dirs(path.parent, self.layout.installed if entry["app"] == "kit" else path.parent.parent)
             restored = self._restore_backup(path, backup)
-            self.record.file(real(path), current, kind="remove", backup=restored)
+            self.record.file(real(path), current, kind="project-skill" if project_root else "remove", backup=restored)
             self.index.drop_copy(copy_key)
+            if project_root:
+                self.alerts.close(f"project-skill:{copy_key}")
             self.report.removed.append(copy_key)
         self.index.save()
         self.journal.finish()
