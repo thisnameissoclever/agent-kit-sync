@@ -62,6 +62,8 @@ The blocklist, `~/.agent-kit-sync/blocklist.txt`, holds terms that must never be
 
 ## 6. Find duplicates
 
+Keep repository-specific skills in their repositories so they travel with a clone. Read each discovered skill and follow any link to its source to check its scope. Exclude repository-specific skills from the comparisons and recommendations in steps 6 and 7 unless the user explicitly requests personal installation for that skill. Preserve any existing copies or links excluded from setup.
+
 Run `{{kit.cli}} setup report` and read the report it writes. For each pair under "Possible duplicates", read both versions and decide whether they do the same job. Names and wording may differ; two items are duplicates when an agent following either one would act the same way. Also compare every local skill, subagent definition, hook, and instruction-file heading that the report did not pair against the config repo's modules, because the tool's signals miss duplicates with different names and little shared text.
 
 For each duplicate, explain its purpose and the practical difference between the versions in the question. Show a short excerpt of each version that demonstrates the difference, and recommend one outcome:

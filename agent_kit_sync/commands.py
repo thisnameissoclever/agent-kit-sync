@@ -795,6 +795,11 @@ def cmd_undo(args, layout: Layout) -> int:
         touched = {str(Path(entry["path"])) for entry in record["files"]}
         for entry in reversed(record["files"]):
             path = Path(entry["path"])
+            if entry.get("kind") == "project-skill":
+                # A checkout may have changed ownership or contents since the recorded run.
+                say(f"agent-kit-sync left project skill file {path} alone during undo. Review it by hand. The next sync applies the current configuration safely.")
+                touched.discard(str(path))
+                continue
             if entry.get("kind") in ("instructions", "settings"):
                 continue  # Shared files: restored key by key and block by block below.
             if _escapes_scoped_folder(layout, path):
