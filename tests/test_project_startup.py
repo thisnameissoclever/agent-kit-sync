@@ -182,14 +182,17 @@ class ChangedCopyTests(Startup):
         self.copy_path(a, "claude", "emulator").unlink()
         self.assertNotIn(CLAUDE_TEXT, self.started(a, "claude", a.path("Projects", "sample-app")))
 
-    @unittest.skipIf(os.name == "nt", "creating a link needs a privilege on Windows")
     def test_a_copy_behind_a_link_is_not_delivered_even_when_its_text_matches(self):
         a = self.machine_synced()
         repo = a.path("Projects", "sample-app")
         profile = self.copy_path(a, "claude", "emulator").parent.parent.parent
         moved = a.path("stale-copies")
         profile.rename(moved)
-        profile.symlink_to(moved, target_is_directory=True)   # A parent below the folder of copies is a link.
+        try:
+            profile.symlink_to(moved, target_is_directory=True)
+        except (OSError, NotImplementedError) as error:
+            moved.rename(profile)
+            self.skipTest(f"Cannot create a directory link on this machine: {error}")
         self.assertNotIn(CLAUDE_TEXT, self.started(a, "claude", repo))
         profile.unlink()
         moved.rename(profile)
