@@ -60,6 +60,21 @@ class StartupFileTests(unittest.TestCase):
             with mock.patch.object(startup_sections.os, "fstat", return_value=SimpleNamespace(st_mode=stat.S_IFIFO)):
                 self.assertIsNone(startup_sections._read_regular(str(path), fsutil.sha256(b"text")))
 
+    def test_import_selection_respects_normalized_paths_and_fences(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "style.md"
+            data = b"Words.\n@/nested.md\n"
+            path.write_bytes(data)
+            entry = {"path": str(path), "hash": fsutil.sha256(data), "app": "kit", "kind": "file"}
+            index = {"copies": {"x": entry}}
+            variant = str(path.parent) + "/style.md"
+            expanded, opaque = startup_sections._expand("@" + variant + "\n", index)
+            self.assertIn("Words.", expanded)
+            self.assertTrue(opaque)
+            example = "```\n@" + variant + "\n```\n"
+            with mock.patch.object(startup_sections, "_read_regular", side_effect=AssertionError("read fenced import")):
+                self.assertEqual(startup_sections._expand(example, index), (example, False))
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "FIFO unavailable")
     def test_fifo_is_not_opened(self):
         with tempfile.TemporaryDirectory() as folder:

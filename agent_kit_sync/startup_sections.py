@@ -133,11 +133,14 @@ def _support(index: dict) -> Dict[str, dict]:
 
 def _expand(text: str, index: dict) -> tuple:
     """(text with each import of an installed support file replaced by that file's text, whether an import stayed as written)."""
-    from .cursor_rules import expand_imports
+    from .cursor_rules import _same, expand_imports, normalized
     support = _support(index)
+    text = normalized(text)
+    _, imports, _ = expand_imports(text, {})
+    requested = {_same(path) for path in imports}
     files: Dict[str, bytes] = {}
     for path, entry in support.items():
-        if path in text:
+        if _same(path) in requested:
             data = _read_regular(path, entry.get("hash"))
             if data is not None:
                 files[path] = data

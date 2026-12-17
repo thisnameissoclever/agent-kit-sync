@@ -552,8 +552,9 @@ class SizeAndImportTests(Startup):
         text = "See below.\n@{path}\n```\n@/abs/example/in/a/fence.md\n```\n"
         for imported, opaque in (("Plain words.\n```\nunclosed\n", False), ("Plain words.\n@/nowhere/nested.md\n", True)):
             path = str(a.path("style.md"))
-            Path(path).write_text(imported, encoding="utf-8")
-            index = {"copies": {"k": {"app": "kit", "kind": "file", "path": path, "hash": __import__("hashlib").sha256(imported.encode()).hexdigest()}}}
+            data = imported.encode("utf-8")
+            Path(path).write_bytes(data)
+            index = {"copies": {"k": {"app": "kit", "kind": "file", "path": path, "hash": __import__("hashlib").sha256(data).hexdigest()}}}
             expanded, standing = startup_sections._expand(text.format(path="" + path), index)
             self.assertEqual(standing, opaque, imported)
             self.assertIn("Plain words.", expanded)
