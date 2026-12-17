@@ -1,5 +1,12 @@
 # Lessons learned
 
+## 2026-12-16: Verify the installed bytes and the visible startup instructions
+
+1. A Windows test expected LF after sync restored a file that originally used CRLF. A long hook response could also hide the project's list of instruction files.
+2. The test assumed the original line endings. The dispatcher appended the list even when earlier output filled the app's context limit.
+3. Switch the fixture to the opposite line ending and compare the restored file with its original bytes. Put the list first when it would otherwise be cut off.
+4. From the tests directory, run `python -m unittest test_project_startup.ChangedCopyTests test_startup_context`.
+
 ## 2026-12-07: Give every item of a module its own name
 
 1. **What happened:** On one machine, `agent-kit-sync held resolve ID apply` printed "Approved" for the incoming hook `model-tiers/orchestrator-mode`, and the next sync held it again under a new identifier, at every sync. Its tests passed, and 12 other hooks approved the same way installed. The module also had a section named `orchestrator-mode`.

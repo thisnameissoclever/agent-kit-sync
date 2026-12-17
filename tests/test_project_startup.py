@@ -168,10 +168,13 @@ class ChangedCopyTests(Startup):
         a = self.machine_synced()
         repo = a.path("Projects", "sample-app")
         path = self.copy_path(a, "claude", "emulator")
-        path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+        original = path.read_bytes()
+        changed = original.replace(b"\r\n", b"\n") if b"\r\n" in original else original.replace(b"\n", b"\r\n")
+        self.assertNotEqual(changed, original)
+        path.write_bytes(changed)
         self.assertNotIn(CLAUDE_TEXT, self.started(a, "claude", repo))   # The hash no longer matches.
         a.sync()
-        self.assertEqual(path.read_bytes(), (CLAUDE_TEXT + "\n").encode("utf-8"))
+        self.assertEqual(path.read_bytes(), original)
         self.assertIn(CLAUDE_TEXT, self.started(a, "claude", repo))
 
     def test_a_missing_copy_is_not_delivered(self):

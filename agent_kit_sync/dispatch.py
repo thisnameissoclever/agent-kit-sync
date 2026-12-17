@@ -378,7 +378,7 @@ def alert_lines(event: str, alerts: list) -> tuple:
     return user, context
 
 
-def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny: bool, scoped: str = ""):
+def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny: bool, scoped: str = "", scoped_first: bool = False):
     """When one native hook ran and did not fail, return its own (exit code, stdout, stderr, delivered alerts).
 
     The output stays byte for byte what the hook printed unless alerts or the text of scoped sections (`scoped`) must be
@@ -413,10 +413,10 @@ def pass_through(app: str, event: str, results: list, alerts: list, ask_is_deny:
     if user:
         data["systemMessage"] = "\n".join(([str(data["systemMessage"])] if data.get("systemMessage") else []) + user)
     if scoped:
-        # What the hook said comes first, then the project's text, then the alert line, so an app that cuts the end cuts the project's text first.
         if specific is None:
             specific = data["hookSpecificOutput"] = {"hookEventName": APP_EVENTS.get(app, {}).get(event, event)}
-        specific["additionalContext"] = "\n\n".join(([str(specific["additionalContext"])] if specific.get("additionalContext") else []) + [scoped])
+        existing = [str(specific["additionalContext"])] if specific.get("additionalContext") else []
+        specific["additionalContext"] = "\n\n".join(([scoped] + existing) if scoped_first else (existing + [scoped]))
     if context and (event not in ("stop", "subagent_stop") or app == "claude"):
         if specific is None:
             specific = data["hookSpecificOutput"] = {"hookEventName": APP_EVENTS.get(app, {}).get(event, event)}
@@ -577,19 +577,26 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         fresh = unseen_alerts(state, session)
     cursor_ask_is_deny = calling == "cursor" or (app == "claude" and os.path.isdir(os.path.join(os.path.expanduser("~"), ".cursor")))
     scoped = ""
+    scoped_first = False
     if selection is not None and selection.sections:
         # The app cuts the whole added context, so the text takes only what the hooks' own context leaves.
         try:
-            scoped = startup_sections.render(selection, startup_sections.INLINE_LIMIT - startup_sections.MARGIN - context_length(results))
+            hook_length = context_length(results)
+            # Account for separators between hook contexts and the scoped text.
+            budget = startup_sections.INLINE_LIMIT - startup_sections.MARGIN - hook_length - 2 * len(results)
+            scoped = startup_sections.render(selection, budget)
+            scoped_length = len(scoped.encode("utf-16-le", "surrogatepass")) // 2
+            scoped_first = bool(scoped) and scoped_length > budget
         except Exception as error:
             startup_sections.record_failure(state, error)
     # Cursor and Antigravity get every answer through emit(), so stdout() reads one shape, not exit code 2 or plain text.
-    passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped)
+    passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped, scoped_first)
     if passed is None:
         combined = combine(app, event, results, bool(scoped))
         user, context = alert_lines(event, fresh)
         combined.user += user
-        combined.context = combined.context + ([scoped] if scoped else []) + context
+        scoped_context = [scoped] if scoped else []
+        combined.context = (scoped_context + combined.context if scoped_first else combined.context + scoped_context) + context
         delivered = fresh
     # Start a background sync when this event calls for one.
     want_sync = event == "session_start"

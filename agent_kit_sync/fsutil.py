@@ -48,7 +48,13 @@ def inside_without_links(base, path) -> bool:
     current = base
     for part in ("",) + parts:
         current = current / part if part else current
-        if current.is_symlink():
+        try:
+            info = current.lstat()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return False
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
             return False
     return True
 

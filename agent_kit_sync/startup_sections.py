@@ -13,6 +13,7 @@ A copy is read only when it passes three checks, so stale or tampered text is ne
 from __future__ import annotations
 
 import os
+import stat
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
@@ -105,12 +106,23 @@ def _read_copy(base: Path, entry: dict, profile: str, calling: str) -> Optional[
         return None
     if len(parts) < 4 or parts[0] != profile or parts[1] != calling or not inside_without_links(base, entry["path"]):
         return None
+    return _read_regular(entry["path"], entry.get("hash"))
+
+
+def _read_regular(path: str, expected_hash: str) -> Optional[bytes]:
+    """Read a regular file only, checking the opened descriptor before reading."""
     try:
-        with open(entry["path"], "rb") as handle:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return None
             data = handle.read()
     except OSError:
         return None
-    return data if sha256(data) == entry.get("hash") else None
+    return data if sha256(data) == expected_hash else None
 
 
 def _support(index: dict) -> Dict[str, dict]:
@@ -126,12 +138,8 @@ def _expand(text: str, index: dict) -> tuple:
     files: Dict[str, bytes] = {}
     for path, entry in support.items():
         if path in text:
-            try:
-                with open(path, "rb") as handle:
-                    data = handle.read()
-            except OSError:
-                continue
-            if sha256(data) == entry.get("hash"):
+            data = _read_regular(path, entry.get("hash"))
+            if data is not None:
                 files[path] = data
     expanded, unmatched, unreadable = expand_imports(text, files)
     # An imported file's own imports are not followed, so one standing outside a code fence in a file used here is read by the agent.
