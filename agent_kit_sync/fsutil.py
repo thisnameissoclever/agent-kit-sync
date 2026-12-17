@@ -28,6 +28,10 @@ def read_or_none(path) -> Optional[bytes]:
         return Path(path).read_bytes()
     except (FileNotFoundError, NotADirectoryError, IsADirectoryError):
         return None
+    except PermissionError:
+        if Path(path).is_dir():
+            return None
+        raise
 
 
 def real(path) -> Path:
