@@ -18,6 +18,7 @@ from unittest import mock
 from support import ROOT, git, remove_tree
 
 from agent_kit_sync import processes, project_scope
+from agent_kit_sync.fsutil import atomic_write
 from agent_kit_sync.project_scope import (
     ABSENT, FOUND, MATCH, NONE, NO_MATCH, PRESENT, REJECTED, UNKNOWN,
     Project, resolved_path, check_project_name, discover, identify, identify_at, match_session, path_key, same_path,
@@ -159,8 +160,10 @@ class MembershipTests(World):
         git_common = {}
         for label, folder, expected in self.expectations():
             if identify(folder).state == FOUND:
-                answer = Path(git(folder, "rev-parse", "--git-common-dir").strip())
-                git_common[label] = answer if answer.is_absolute() else Path(folder) / answer
+                # Let Git resolve parent components from the target of a directory link.
+                answer = Path(git(folder, "rev-parse", "--path-format=absolute", "--git-common-dir").strip())
+                self.assertTrue(answer.is_absolute(), answer)
+                git_common[label] = answer
         with no_process_launches():
             for launch in (processes.run, subprocess.run, subprocess.check_output):
                 with self.assertRaises(AssertionError):
@@ -351,7 +354,8 @@ class ChangeTests(unittest.TestCase):
         git_dir = next((main / ".git" / "worktrees").iterdir())
         self.assertTrue(git_dir.is_dir(), list((main / ".git" / "worktrees").iterdir()))
         relative_dir = os.path.relpath(git_dir, tree).replace(os.sep, "/")
-        (tree / ".git").write_bytes(("gitdir: " + relative_dir + "\r\n").encode())
+        # Git for Windows hides this file, which prevents truncating it in place.
+        atomic_write(tree / ".git", ("gitdir: " + relative_dir + "\r\n").encode())
         (git_dir / "commondir").write_bytes(b"../..\n")
         found = identify(tree)
         self.assertEqual(found.state, FOUND, found.detail)

@@ -747,7 +747,7 @@ class LossTests(Case):
         self.assertEqual(len(self.installed(a)), 2)
         os.remove(a.path("Projects", "sample-app", ".git"))
         self.assert_kept(a, "the repository data is still where the checkout recorded it")
-        shutil.rmtree(separate)
+        remove_tree(separate)
         engine, _report = a.sync()
         self.assertEqual(self.installed(a), [])
         self.assertEqual(self.alerts(engine), [])

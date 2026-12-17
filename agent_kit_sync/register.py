@@ -37,12 +37,18 @@ def claude_version() -> Optional[Tuple[int, ...]]:
     return tuple(int(part) for part in match.groups()) if match else None
 
 
-def needed(hooks: List[dict], app: str) -> Dict[str, dict]:
-    """The events to register for one app: each with its matcher and whether failure blocks."""
+def needed(hooks: List[dict], app: str, child_start: bool = False) -> Dict[str, dict]:
+    """The events to register for one app: each with its matcher and whether failure blocks.
+
+    `child_start` asks for the child agent's start event, which delivers scoped sections to a child; it is registered only when
+    the app has that event, and a hook that needs the event adds to the same entry.
+    """
     events: Dict[str, dict] = {}
     for event in TOOL_EVENTS:
         tools = WRITE_TOOLS.get(app) if event == "post_tool_use" else None
         events[event] = {"matcher": ("^(?:" + "|".join(tools) + ")$") if tools else "*", "closed": False, "names": set(tools or [])}
+    if child_start and "subagent_start" in APP_EVENTS.get(app, {}):
+        events["subagent_start"] = {"matcher": "*", "closed": False, "names": set()}
     for hook in hooks:
         if hook.get("apps") and app not in hook["apps"] and not (app == "claude" and "cursor" in hook["apps"]):
             continue
@@ -333,7 +339,9 @@ def update_antigravity_file(path: Path, layout: Layout, desired: Dict[str, dict]
 
 def desired_entries(layout: Layout, machine: Machine, app: str, hooks: List[dict], on_failure_supported: bool) -> Dict[str, dict]:
     result = {}
-    for event, spec in needed(hooks, app).items():
+    # A child agent's startup must deliver the scoped sections that apply to it, and no other hook asks for that event.
+    from .startup_sections import needs_child_event
+    for event, spec in needed(hooks, app, needs_child_event(layout, machine, app)).items():
         native = APP_EVENTS[app][event]
         parts = command_parts(layout, machine, app, event)
         if app == "claude":

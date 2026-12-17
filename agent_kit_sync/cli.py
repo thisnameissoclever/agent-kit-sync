@@ -226,14 +226,22 @@ def cmd_status(args, layout: Layout) -> int:
         _inventory, modules = engine.load_modules()
     except ConfigError as error:
         # Show the rest of the status; a config repo that cannot be read still fails the command.
-        config_error, skipped = str(error), {}
+        config_error, skipped, scoped_decisions = str(error), {}, []
     else:
         from .plan import Planner
         from .tree import Tree
-        config_error, skipped = None, Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root)).build().skipped
+        scoped_keys = {item.key for module in modules for item in module.items if item.scoped} & set(engine.index.scoped_items)
+        status_plan = Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root), engine.index.scope, scoped_keys).build()
+        config_error, skipped, scoped_decisions = None, status_plan.skipped, status_plan.scoped
     say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine._current_blocks())}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
     for name, reason in sorted(skipped.items()):
         say(f"Skipped module {name}: {reason}")
+    from .commands import scoped_report
+    scoped_notes, scoped_problems = scoped_report(layout, engine.machine, engine.index, scoped_decisions)
+    for line in scoped_notes:
+        say(line)
+    for line in scoped_problems:
+        say(f"Sections for named repositories: {line}")
     from .engine import fields_digest, module_fields
     current = {} if config_error else {module.name: fields_digest(module_fields(module)) for module in modules if not module.local}
     for name, record in sorted(engine.index.modules.items()):
