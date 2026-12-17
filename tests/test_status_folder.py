@@ -143,6 +143,7 @@ class SyncTests(TwoMachines):
     def config(self, exclusions="Excluded: example\n"):
         self.seed_files({
             "kit.toml": 'format = 1\n\n[[modules]]\nname = "status"\n',
+            ".gitattributes": "* text=auto eol=lf\n",
             "modules/status/module.toml": EXCLUSIONS_MODULE,
             "modules/status/exclusions.md": exclusions,
         })
@@ -254,12 +255,12 @@ class SyncTests(TwoMachines):
         engine, _report = b.sync()
         entries = [entry for entry in engine.held.all() if entry["kind"] == "merge-conflict"]
         self.assertEqual(len(entries), 1)
-        self.assertEqual(engine.held.blob(entries[0], "ours"), b"Excluded: from b\n")  # This machine's edit is kept, with a choice to restore it.
+        self.assertEqual(engine.held.blob(entries[0], "ours").replace(b"\r\n", b"\n"), b"Excluded: from b\n")  # This machine's edit is kept, with a choice to restore it.
 
     def test_projects_path_must_stay_inside_the_projects_folder_and_name_a_file(self):
         for where in ("../escape.md", "/abs.md", "C:/abs.md", "folder/", "_status\\\\exclusions.md"):
             with self.subTest(where=where):
-                root = self.tmp / ("module-" + where.replace("/", "_").replace(":", "_"))
+                root = self.tmp / ("module-" + where.replace("/", "_").replace(":", "_").replace("\\", "_"))
                 root.mkdir()
                 (root / "module.toml").write_text(f'[[files]]\nname = "x"\npath = "x.md"\nprojects_path = "{where}"\n', encoding="utf-8")
                 (root / "x.md").write_text("x\n", encoding="utf-8")
@@ -289,22 +290,245 @@ class SyncTests(TwoMachines):
             (root / "x.md").write_text("x\n", encoding="utf-8")
             load_module(root, "status", False)
 
-    def test_a_removed_item_or_a_changed_projects_path_leaves_the_file_and_stops_tracking_it(self):
+    def test_a_removed_item_or_a_changed_projects_path_removes_the_unmodified_file_and_stops_tracking_it(self):
+        from agent_kit_sync.state import Index
         self.config()
         a = self.machine("a")
         a.sync()
-        old = a.home / "Projects/_status/exclusions.md"
+        old = a.home / "Projects" / "_status" / "exclusions.md"
+        commitments = a.home / "Projects" / "_status" / "state" / "commitments.md"
         self.assertTrue(old.is_file())
         self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE.replace('projects_path = "_status/exclusions.md"', 'projects_path = "_status/moved.md"')}, message="Change the place")
         engine, _report = a.sync()
-        self.assertTrue(old.is_file())
-        self.assertEqual(old.read_text(), "Excluded: example\n")
-        self.assertTrue((a.home / "Projects/_status/moved.md").is_file())
+        self.assertFalse(old.exists())
+        self.assertTrue((a.home / "Projects" / "_status").is_dir())
+        self.assertTrue(commitments.is_file())
+        moved = a.home / "Projects" / "_status" / "moved.md"
+        self.assertTrue(moved.is_file())
+        self.assertEqual(moved.read_text(encoding="utf-8"), "Excluded: example\n")
         self.assertFalse(any(entry["path"] == str(old) for entry in engine.index.copies.values()))
         self.seed_files({"kit.toml": "format = 1\n"}, message="Remove the module")
         engine, _report = a.sync()
-        self.assertEqual((a.home / "Projects/_status/moved.md").read_text(), "Excluded: example\n")
+        self.assertFalse(moved.exists())
+        self.assertTrue((a.home / "Projects" / "_status").is_dir())
+        self.assertTrue(commitments.is_file())
         self.assertFalse(any("_status" in entry["path"] for entry in engine.index.copies.values()))
+        with a.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(a.layout).copies.values()))
+
+    def test_excluding_a_module_via_tags_removes_unmodified_fixed_place_file_and_keeps_repo_copy(self):
+        from agent_kit_sync.state import Index
+        self.config()
+        a = self.machine("a", tags=("group-b",))
+        b = self.machine("b", tags=("group-a",))
+        a.sync()
+        b.sync()
+        target_a = a.home / "Projects" / "_status" / "exclusions.md"
+        target_b = b.home / "Projects" / "_status" / "exclusions.md"
+        self.assertTrue(target_a.is_file())
+        self.assertTrue(target_b.is_file())
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE + '\n[requires]\ntags = ["group-a"]\nexclude_tags = ["group-b"]\n'}, message="Limit module tags")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertFalse(target_a.exists())
+        self.assertTrue((a.home / "Projects" / "_status" / "state" / "commitments.md").is_file())
+        self.assertFalse(any("_status" in entry["path"] for entry in engine.index.copies.values()))
+        with a.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(a.layout).copies.values()))
+        self.assertTrue((a.layout.config / "modules" / "status" / "exclusions.md").is_file())
+        self.assertEqual(self.remote_text("modules/status/exclusions.md"), "Excluded: example\n")
+        b.sync()
+        self.assertEqual(target_b.read_text(encoding="utf-8"), "Excluded: example\n")
+
+    def test_local_edit_carried_back_while_remote_excludes_module_removes_local_file(self):
+        self.config()
+        a = self.machine("a", tags=("group-b",))
+        b = self.machine("b", tags=("group-a",))
+        a.sync()
+        b.sync()
+        target_a = a.home / "Projects" / "_status" / "exclusions.md"
+        a.write(target_a, "Excluded: example\nExcluded: carried\n")
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE + '\n[requires]\ntags = ["group-a"]\nexclude_tags = ["group-b"]\n'}, message="Limit module tags")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertIn("status/exclusions", report.edits)
+        self.assertTrue(report.pushed)
+        self.assertFalse(target_a.exists())
+        self.assertTrue((a.home / "Projects" / "_status").is_dir())
+        self.assertFalse(any("_status" in entry["path"] for entry in engine.index.copies.values()))
+        self.assertEqual(self.remote_text("modules/status/exclusions.md"), "Excluded: example\nExcluded: carried\n")
+        b.sync()
+        self.assertEqual((b.home / "Projects" / "_status" / "exclusions.md").read_text(encoding="utf-8"), "Excluded: example\nExcluded: carried\n")
+
+    def test_unmanaged_file_outside_home_is_backed_up_and_restored_when_retired(self):
+        from agent_kit_sync.resolve import resolve
+        self.config()
+        a = self.machine("a", tags=("group-b",))
+        external_projects = self.tmp / "external-projects"
+        external_projects.mkdir()
+        data = a.machine_data()
+        data["projects"] = str(external_projects)
+        data["worktrees"] = str(external_projects / "_worktrees")
+        a.write_machine(data)
+        own = external_projects / "_status" / "exclusions.md"
+        a.write(own, "My own list\n")
+        engine, _report = a.sync()
+        collision = next(e for e in engine.held.all() if e["kind"] == "collision")
+        with a.env():
+            resolve(a.layout, collision["id"], "config-replaces-local")
+        a.sync()
+        self.assertEqual(own.read_text(encoding="utf-8"), "Excluded: example\n")
+        with a.env():
+            backup = Engine(a.layout)._backup_path(own)
+        self.assertIsNotNone(backup)
+        self.assertTrue(backup.is_file())
+        self.assertEqual(backup.read_text(encoding="utf-8"), "My own list\n")
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE + '\n[requires]\ntags = ["group-a"]\nexclude_tags = ["group-b"]\n'}, message="Limit module tags")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(own.read_text(encoding="utf-8"), "My own list\n")
+        self.assertFalse(backup.exists())
+        self.assertFalse(any("_status" in entry["path"] for entry in engine.index.copies.values()))
+
+    def test_edited_retired_fixed_place_file_is_kept_with_alert_and_tracking_dropped(self):
+        from agent_kit_sync.commands import cmd_uninstall
+        from agent_kit_sync.state import Alerts, Index
+        self.config()
+        a = self.machine("a", tags=("group-b",))
+        a.sync()
+        target = a.home / "Projects" / "_status" / "exclusions.md"
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE + '\n[requires]\ntags = ["group-a"]\nexclude_tags = ["group-b"]\n'}, message="Limit module tags")
+        with a.env():
+            engine = Engine(a.layout)
+            commit_local = engine.commit_local
+
+            def commit_then_edit(message):
+                commit_local(message)
+                a.write(target, "Excluded: local edit\n")
+
+            engine.commit_local = commit_then_edit
+            report = engine.run()
+        self.assertEqual(report.errors, [])
+        self.assertEqual(target.read_text(encoding="utf-8"), "Excluded: local edit\n")
+        with a.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(a.layout).copies.values()))
+        alerts = [alert for alert in engine.alerts.open() if alert["key"].startswith("fixed-place:")]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn(str(target), alerts[0]["message"])
+        # Matching again cleanly clears the fixed-place alert.
+        data = a.machine_data()
+        data["tags"] = ["group-a"]
+        a.write_machine(data)
+        target.write_bytes(b"Excluded: example\n")
+        engine, _report = a.sync()
+        self.assertEqual([alert for alert in engine.alerts.open() if alert["key"].startswith("fixed-place:")], [])
+
+        # Uninstall without a final sync also keeps uncarried local edits and drops tracking.
+        self.config()
+        b = self.machine("b")
+        b.sync()
+        target_b = b.home / "Projects" / "_status" / "exclusions.md"
+        b.write(target_b, "Excluded: kept on uninstall\n")
+        with b.env():
+            with mock.patch("agent_kit_sync.setup.restore_registrations"):
+                self.assertEqual(cmd_uninstall(SimpleNamespace(yes=True, without_sync=True), b.layout), 0)
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(b.layout).copies.values()))
+            alerts_b = [alert for alert in Alerts(b.layout).open() if alert["key"].startswith("fixed-place:")]
+        self.assertEqual(target_b.read_text(encoding="utf-8"), "Excluded: kept on uninstall\n")
+        self.assertEqual(len(alerts_b), 1)
+        self.assertIn(str(target_b), alerts_b[0]["message"])
+
+    def test_non_regular_retired_fixed_place_path_is_kept_with_alert_and_tracking_dropped(self):
+        from agent_kit_sync.state import Index
+        self.config()
+        a = self.machine("a", tags=("group-b",))
+        a.sync()
+        target = a.home / "Projects" / "_status" / "exclusions.md"
+        target.unlink()
+        target.mkdir()
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE + '\n[requires]\ntags = ["group-a"]\nexclude_tags = ["group-b"]\n'}, message="Limit module tags")
+        engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        self.assertTrue(target.is_dir())
+        self.assertEqual(self.remote_text("modules/status/exclusions.md"), "Excluded: example\n")
+        with a.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(a.layout).copies.values()))
+        alerts = [alert for alert in engine.alerts.open() if alert["key"].startswith("fixed-place:")]
+        self.assertEqual(len(alerts), 1)
+        self.assertIn(str(target), alerts[0]["message"])
+
+    def test_symlink_retired_fixed_place_path_is_kept_with_alert_and_tracking_dropped(self):
+        from agent_kit_sync.state import Index
+        self.config()
+        b = self.machine("b")
+        b.sync()
+        target_b = b.home / "Projects" / "_status" / "exclusions.md"
+        decoy = b.home / "decoy.md"
+        decoy.write_text("decoy\n", encoding="utf-8")
+        data_b = b.machine_data()
+        data_b.setdefault("overrides", {})["status"] = {"kind": "disable"}
+        b.write_machine(data_b)
+        target_b.unlink()
+        try:
+            os.symlink(decoy, target_b)
+        except (OSError, NotImplementedError) as error:
+            self.skipTest(f"symlinks are unavailable on this host: {error}")
+        engine_b, _report_b = b.sync()
+        self.assertTrue(target_b.is_symlink())
+        self.assertEqual(decoy.read_text(encoding="utf-8"), "decoy\n")
+        with b.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(b.layout).copies.values()))
+        self.assertTrue(any(alert["key"].startswith("fixed-place:") for alert in engine_b.alerts.open()))
+
+    def test_undo_reverses_retired_fixed_place_removal(self):
+        from agent_kit_sync.commands import cmd_undo
+        from agent_kit_sync.resolve import resolve
+        self.config()
+        a = self.machine("a")
+        a.sync()
+        target = a.home / "Projects" / "_status" / "exclusions.md"
+        self.seed_files({"kit.toml": "format = 1\n"}, message="Remove the module")
+        a.sync()
+        self.assertFalse(target.exists())
+        with a.env():
+            self.assertEqual(cmd_undo(SimpleNamespace(yes=True), a.layout), 0)
+        self.assertEqual(target.read_text(encoding="utf-8"), "Excluded: example\n")
+
+        self.config()
+        b = self.machine("b")
+        own = b.home / "Projects" / "_status" / "exclusions.md"
+        b.write(own, "My own list\n")
+        engine_b, _report_b = b.sync()
+        collision = next(e for e in engine_b.held.all() if e["kind"] == "collision")
+        with b.env():
+            resolve(b.layout, collision["id"], "config-replaces-local")
+        b.sync()
+        self.assertEqual(own.read_text(encoding="utf-8"), "Excluded: example\n")
+        self.seed_files({"kit.toml": "format = 1\n"}, message="Remove module after replacement")
+        b.sync()
+        self.assertEqual(own.read_text(encoding="utf-8"), "My own list\n")
+        b.write(own, "My own list, edited\n")
+        with b.env():
+            self.assertEqual(cmd_undo(SimpleNamespace(yes=True), b.layout), 0)
+        self.assertEqual(own.read_text(encoding="utf-8"), "Excluded: example\n")
+        with b.env():
+            backup = Engine(b.layout)._backup_path(own)
+        self.assertEqual(backup.read_text(encoding="utf-8"), "My own list, edited\n")
+
+    def test_uninstall_removes_unmodified_fixed_place_file_and_keeps_folder(self):
+        from agent_kit_sync.commands import cmd_uninstall
+        self.config()
+        a = self.machine("a")
+        a.sync()
+        target = a.home / "Projects" / "_status" / "exclusions.md"
+        commitments = a.home / "Projects" / "_status" / "state" / "commitments.md"
+        self.assertTrue(target.is_file())
+        with a.env():
+            with mock.patch("agent_kit_sync.setup.restore_registrations"):
+                self.assertEqual(cmd_uninstall(SimpleNamespace(yes=True, without_sync=True), a.layout), 0)
+        self.assertFalse(target.exists())
+        self.assertTrue((a.home / "Projects" / "_status").is_dir())
+        self.assertTrue(commitments.is_file())
 
     def test_item_without_a_projects_folder_fails_its_module_only(self):
         self.config()
