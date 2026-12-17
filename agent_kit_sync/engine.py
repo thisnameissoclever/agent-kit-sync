@@ -14,9 +14,9 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from . import checks, gitops, project_scope, project_skills, render, sections, settings, toml, tomledit
 from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, inside_without_links, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
-from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module
+from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module, module_applies
 from .paths import Layout, antigravity_plugin_dir, default_app_home
-from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, values_for
+from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, runtimes_available, values_for
 from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord
 from .tree import CommitTree, Tree
 
@@ -337,6 +337,8 @@ class Engine:
         self.replace_existing: Set[str] = set() # "app|module/item" allowed to overwrite unmanaged files
         self.carried: Dict[str, Optional[str]] = {}  # copy or block keys carried back, with their hash when found
         self.carried_text: Dict[str, str] = {}       # the same keys, with the hash of the text that was carried back
+        self._carried_fixed_source: Dict[str, Tuple[str, str, bytes]] = {}  # fixed-place copy_key: (item_key, source_rel, carried bytes)
+        self._current_modules: List[Module] = []
         self.restoring = False                  # uninstall: put back files the tool replaced
         self._own_only: Set[str] = set()       # items whose config repo version is only this machine's own work; see record_own_version
         self._carried_from: Dict[str, str] = {}  # items carried back this run: the version installed before the run
@@ -733,6 +735,7 @@ class Engine:
 
     def find_local_changes(self, modules: List[Module]) -> List[LocalChange]:
         known = {module.name: module for module in modules}
+        runtimes: Optional[Dict[str, bool]] = None
         changes: List[LocalChange] = []
         for copy_key, entry in sorted(self.index.copies.items()):
             item_key = entry["item_key"]
@@ -741,8 +744,14 @@ class Engine:
             if entry.get("scoped") or entry.get("project_root"):
                 continue  # Both are output-only. Project skill edits remain in the checkout.
             path = Path(entry["path"])
-            if entry.get("fixed_place") and os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
-                continue  # A folder or link in the file's place is not a local edit or deletion to carry back.
+            if entry.get("fixed_place"):
+                module_obj, item_obj = self._module_item(modules, item_key)
+                if runtimes is None:
+                    runtimes = runtimes_available()
+                if self._disabled_here(item_key) or module_obj is None or item_obj is None or module_applies(module_obj, self.machine, runtimes) is not None:
+                    continue  # Retired locally: let _remove_stale remove unmodified copies and keep edited ones.
+                if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+                    continue  # A folder or link in the file's place is not a local edit or deletion to carry back.
             current = read_or_none(path)
             module, item = item_key.split("/", 1)
             if current is None and entry.get("fixed_place") and not path.parent.is_dir():
@@ -1129,6 +1138,12 @@ class Engine:
                     prune_empty_dirs(target.parent, module.root)
             else:
                 atomic_write(target, data, executable=self._executable_for(changes, source_rel))
+        for change in winners:
+            if change.kind == "edit" and self.index.copies.get(change.copy_key, {}).get("fixed_place"):
+                source_rel = self._source_rel(change)
+                carried_data = new_files.get(source_rel)
+                if carried_data is not None:
+                    self._carried_fixed_source[change.copy_key] = (item.key, source_rel, carried_data)
         if base is not None:
             # The source files are written, so a failure here must not stop the carry-back; it is reported.
             alert = f"own-version:{item.key}"
@@ -2981,8 +2996,21 @@ class Engine:
                 problem = f"references missing directory {unsafe.path}{where}. Inspect receipt {references.receipt} for the recorded source directories, and inspect {selected}. The active source must refer to {references.canonical}."
             plan.errors.append(f"module {module}: {item} {problem} {action} Existing installed configuration is preserved.")
 
+    def _carried_fixed_survived(self, copy_key: str) -> bool:
+        """Whether a fixed-place edit carried back earlier in this run still lives in the active config checkout."""
+        carried = self._carried_fixed_source.get(copy_key)
+        if carried is None:
+            return True
+        item_key, source_rel, data = carried
+        module, item = self._module_item(self._current_modules, item_key)
+        if module is None or item is None:
+            return False
+        current = read_or_none(module.root / Path(*PurePosixPath(source_rel).parts))
+        return current is not None and same_line_breaks(current, data) == data
+
     def install(self, modules: List[Module], incoming: bool) -> bool:
         """Install the modules; False, with nothing installed, when Git cannot say what to install."""
+        self._current_modules = list(modules)
         try:
             head = self._current_head()  # Read once, before anything is written.
             effective, trees = self._effective_modules(modules, incoming, head)
@@ -3143,6 +3171,7 @@ class Engine:
         if not any(c.scoped and not self._inside_scoped_folder(c.path) for c in plan.copies):
             self.alerts.close("project-section-link")
         collisions = self._collisions(wanted)
+        collided_fixed = {copy_key for copy_key, copy in wanted.items() if copy.fixed_place and f"{copy.app}|{copy.module}/{copy.item}" in collisions}
         for copy_key in list(wanted):
             if f"{wanted[copy_key].app}|{wanted[copy_key].module}/{wanted[copy_key].item}" in collisions:
                 del wanted[copy_key]
@@ -3246,6 +3275,7 @@ class Engine:
         self.index.save()
         self.journal.finish()
         self._remove_stale(set(wanted), plan)
+        self._close_retired_fixed_place_alerts(set(wanted), collided_fixed)
         self._sweep_scoped_orphans(plan)
 
     def _inside_scoped_folder(self, path: Path) -> bool:
@@ -3476,6 +3506,9 @@ class Engine:
                 self.alerts.raise_(f"project-skill:{copy_key}", f"agent-kit-sync left {path} alone because it is no longer a file. Check it before removing it.", "agent-kit-sync status")
                 continue
             if fixed_place and os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
+                backup = self._backup_path(path)
+                if backup is not None and backup.is_file():
+                    self._set_aside(backup)
                 self.index.drop_copy(copy_key)
                 dropped = True
                 self.alerts.raise_(f"fixed-place:{copy_key}", f"agent-kit-sync stopped syncing {path} and left it alone because it is no longer a regular file. Check it before removing it.", "agent-kit-sync status")
@@ -3486,10 +3519,14 @@ class Engine:
             if entry.get("scoped") and current is not None and sha256(current) != expected and not breaks_only:
                 self._backup_scoped_edit(path, current)   # Retired with the edit saved first.
                 breaks_only = True   # The edit is saved, so the file is removed as it stands.
-            if current is not None and sha256(current) != expected and not breaks_only:
+            unpreserved_fixed = fixed_place and current is not None and not self._carried_fixed_survived(copy_key)
+            if current is not None and ((sha256(current) != expected and not breaks_only) or unpreserved_fixed):
                 if project_root:
                     self.alerts.raise_(f"project-skill:{copy_key}", f"agent-kit-sync left the edited project skill file {path} alone. Remove it by hand when it is no longer needed.", "agent-kit-sync status")
                 elif fixed_place:
+                    backup = self._backup_path(path)
+                    if backup is not None and backup.is_file():
+                        self._set_aside(backup)
                     # Leave edited data in the projects folder and stop tracking it, rather than carrying edits back or overwriting user data.
                     self.index.drop_copy(copy_key)
                     dropped = True
@@ -3544,6 +3581,27 @@ class Engine:
             self.report.removed.append(copy_key)
         self.index.save()
         self.journal.finish()
+
+    def _close_retired_fixed_place_alerts(self, wanted: Set[str], collided_fixed: Set[str]) -> None:
+        """Close retired fixed-place alerts once the path is gone, superseded by a collision, or shown for a day."""
+        now = time.time()
+        for alert in self.alerts.open():
+            key = alert.get("key", "")
+            if not key.startswith("fixed-place:"):
+                continue
+            copy_key = key[len("fixed-place:"):]
+            if copy_key in collided_fixed:
+                self.alerts.close(key)
+                continue
+            if copy_key in wanted or copy_key in self.index.copies:
+                continue
+            if "|at:" in copy_key:
+                at_path = Path(copy_key.split("|at:", 1)[1])
+                if not os.path.lexists(at_path):
+                    self.alerts.close(key)
+                    continue
+            if now - float(alert.get("time", 0)) > 86400:
+                self.alerts.close(key)
 
     def _backup_path(self, path: Path) -> Optional[Path]:
         """Where `_backup_unmanaged` keeps the file the user had at `path` before agent-kit-sync."""

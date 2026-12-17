@@ -1,5 +1,6 @@
 """Sync creates the projects folder's `_status` folders, and a files item can keep one file there."""
 
+import json
 import os
 import tempfile
 import unittest
@@ -529,6 +530,163 @@ class SyncTests(TwoMachines):
         self.assertFalse(target.exists())
         self.assertTrue((a.home / "Projects" / "_status").is_dir())
         self.assertTrue(commitments.is_file())
+
+    def test_pre_sync_edit_with_local_disable_or_tag_change_preserves_edit(self):
+        from agent_kit_sync.state import Index
+        self.config()
+        a = self.machine("a")
+        a.sync()
+        target_a = a.home / "Projects" / "_status" / "exclusions.md"
+        a.write(target_a, "Excluded: edited locally\n")
+        data_a = a.machine_data()
+        data_a.setdefault("overrides", {})["status"] = {"kind": "disable"}
+        a.write_machine(data_a)
+        engine_a, report_a = a.sync()
+        self.assertEqual(report_a.errors, [])
+        self.assertEqual(target_a.read_text(encoding="utf-8"), "Excluded: edited locally\n")
+        self.assertEqual(self.remote_text("modules/status/exclusions.md"), "Excluded: example\n")
+        with a.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(a.layout).copies.values()))
+        self.assertEqual(len([alert for alert in engine_a.alerts.open() if alert["key"].startswith("fixed-place:")]), 1)
+
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE + '\n[requires]\ntags = ["group-a"]\n'}, message="Require group-a")
+        b = self.machine("b", tags=("group-a",))
+        b.sync()
+        target_b = b.home / "Projects" / "_status" / "exclusions.md"
+        b.write(target_b, "Excluded: edited on b\n")
+        data_b = b.machine_data()
+        data_b["tags"] = ["group-b"]
+        b.write_machine(data_b)
+        engine_b, report_b = b.sync()
+        self.assertEqual(report_b.errors, [])
+        self.assertEqual(target_b.read_text(encoding="utf-8"), "Excluded: edited on b\n")
+        self.assertEqual(self.remote_text("modules/status/exclusions.md"), "Excluded: example\n")
+        with b.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(b.layout).copies.values()))
+        self.assertEqual(len([alert for alert in engine_b.alerts.open() if alert["key"].startswith("fixed-place:")]), 1)
+
+    def test_pre_sync_edit_when_remote_removes_module_preserves_edit(self):
+        from agent_kit_sync.state import Index
+        self.config()
+        a = self.machine("a")
+        a.sync()
+        target_a = a.home / "Projects" / "_status" / "exclusions.md"
+        a.write(target_a, "Excluded: from a\n")
+        self.seed_files({"kit.toml": "format = 1\n"}, message="Remove status module from manifest")
+        engine_a, report_a = a.sync()
+        self.assertEqual(report_a.errors, [])
+        self.assertEqual(target_a.read_text(encoding="utf-8"), "Excluded: from a\n")
+        with a.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(a.layout).copies.values()))
+        self.assertEqual(len([alert for alert in engine_a.alerts.open() if alert["key"].startswith("fixed-place:")]), 1)
+
+    def test_pre_sync_edit_when_remote_conflicts_and_excludes_tag_preserves_edit(self):
+        from agent_kit_sync.state import Index
+        self.config()
+        b = self.machine("b", tags=("group-b",))
+        b.sync()
+        target_b = b.home / "Projects" / "_status" / "exclusions.md"
+        b.write(target_b, "Excluded: from b\n")
+        self.seed_files({
+            "modules/status/exclusions.md": "Excluded: from remote\n",
+            "modules/status/module.toml": EXCLUSIONS_MODULE + '\n[requires]\ntags = ["group-a"]\nexclude_tags = ["group-b"]\n',
+        }, message="Update exclusions and exclude group-b")
+        engine_b, report_b = b.sync()
+        self.assertEqual(report_b.errors, [])
+        self.assertEqual(target_b.read_text(encoding="utf-8"), "Excluded: from b\n")
+        with b.env():
+            self.assertFalse(any("_status" in entry["path"] for entry in Index(b.layout).copies.values()))
+        self.assertEqual(len([alert for alert in engine_b.alerts.open() if alert["key"].startswith("fixed-place:")]), 1)
+        conflicts = [entry for entry in engine_b.held.all() if entry["kind"] == "merge-conflict"]
+        self.assertEqual(len(conflicts), 1)
+        self.assertEqual(engine_b.held.blob(conflicts[0], "ours").replace(b"\r\n", b"\n"), b"Excluded: from b\n")
+
+    def test_retired_fixed_place_alert_closes_when_path_is_removed(self):
+        self.config()
+        a = self.machine("a", tags=("group-b",))
+        a.sync()
+        target_a = a.home / "Projects" / "_status" / "exclusions.md"
+        target_a.unlink()
+        target_a.mkdir()
+        self.seed_files({"modules/status/module.toml": EXCLUSIONS_MODULE + '\n[requires]\ntags = ["group-a"]\nexclude_tags = ["group-b"]\n'}, message="Limit module tags")
+        engine_a, _report_a = a.sync()
+        self.assertEqual(len([alert for alert in engine_a.alerts.open() if alert["key"].startswith("fixed-place:")]), 1)
+        target_a.rmdir()
+        engine_a, _report_a = a.sync()
+        self.assertEqual([alert for alert in engine_a.alerts.open() if alert["key"].startswith("fixed-place:")], [])
+
+    def test_retired_fixed_place_alert_closes_on_collision_or_age(self):
+        self.config()
+        b = self.machine("b")
+        b.sync()
+        target_b = b.home / "Projects" / "_status" / "exclusions.md"
+        b.write(target_b, "Excluded: mine\n")
+        data_b = b.machine_data()
+        data_b.setdefault("overrides", {})["status"] = {"kind": "disable"}
+        b.write_machine(data_b)
+        engine_b, _report_b = b.sync()
+        self.assertEqual(len([alert for alert in engine_b.alerts.open() if alert["key"].startswith("fixed-place:")]), 1)
+        data_b = b.machine_data()
+        data_b.get("overrides", {}).pop("status", None)
+        b.write_machine(data_b)
+        engine_b, _report_b = b.sync()
+        self.assertTrue(any(entry["kind"] == "collision" for entry in engine_b.held.all()))
+        self.assertEqual(target_b.read_text(encoding="utf-8"), "Excluded: mine\n")
+        self.assertEqual([alert for alert in engine_b.alerts.open() if alert["key"].startswith("fixed-place:")], [])
+
+        c = self.machine("c")
+        c.sync()
+        target_c = c.home / "Projects" / "_status" / "exclusions.md"
+        c.write(target_c, "Excluded: keep\n")
+        data_c = c.machine_data()
+        data_c.setdefault("overrides", {})["status"] = {"kind": "disable"}
+        c.write_machine(data_c)
+        engine_c, _report_c = c.sync()
+        self.assertEqual(len([alert for alert in engine_c.alerts.open() if alert["key"].startswith("fixed-place:")]), 1)
+        alerts_file = c.layout.state / "alerts.json"
+        saved_alerts = json.loads(alerts_file.read_text(encoding="utf-8"))
+        for item in saved_alerts:
+            if item.get("key", "").startswith("fixed-place:"):
+                item["time"] = float(item.get("time", 0)) - 90000
+        alerts_file.write_text(json.dumps(saved_alerts), encoding="utf-8")
+        engine_c, _report_c = c.sync()
+        self.assertEqual(target_c.read_text(encoding="utf-8"), "Excluded: keep\n")
+        self.assertEqual([alert for alert in engine_c.alerts.open() if alert["key"].startswith("fixed-place:")], [])
+
+    def test_pre_existing_backup_is_set_aside_when_retired_with_edit(self):
+        from agent_kit_sync.resolve import resolve
+        self.config()
+        a = self.machine("a")
+        own = a.home / "Projects" / "_status" / "exclusions.md"
+        a.write(own, "Original list\n")
+        engine, _report = a.sync()
+        collision = next(e for e in engine.held.all() if e["kind"] == "collision")
+        with a.env():
+            resolve(a.layout, collision["id"], "config-replaces-local")
+        a.sync()
+        with a.env():
+            backup = Engine(a.layout)._backup_path(own)
+        self.assertEqual(backup.read_text(encoding="utf-8"), "Original list\n")
+        a.write(own, "Edited list\n")
+        data = a.machine_data()
+        data.setdefault("overrides", {})["status"] = {"kind": "disable"}
+        a.write_machine(data)
+        a.sync()
+        self.assertEqual(own.read_text(encoding="utf-8"), "Edited list\n")
+        self.assertFalse(backup.exists())
+        kept = sorted(backup.parent.glob("exclusions.md.deleted-*"))
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0].read_text(encoding="utf-8"), "Original list\n")
+        data = a.machine_data()
+        data.get("overrides", {}).pop("status", None)
+        a.write_machine(data)
+        engine, _report = a.sync()
+        collision = next(e for e in engine.held.all() if e["kind"] == "collision")
+        with a.env():
+            resolve(a.layout, collision["id"], "config-replaces-local")
+        a.sync()
+        self.assertEqual(own.read_text(encoding="utf-8"), "Excluded: example\n")
+        self.assertEqual(backup.read_text(encoding="utf-8"), "Edited list\n")
 
     def test_item_without_a_projects_folder_fails_its_module_only(self):
         self.config()
