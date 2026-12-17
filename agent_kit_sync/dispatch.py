@@ -554,8 +554,9 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         # The sections meant for the repositories this session opened. A failure here costs only their text, and `doctor` reports it.
         try:
             from . import startup_sections
-        except Exception:
+        except Exception as error:
             startup_sections = None
+            print(f"agent-kit-sync: could not load startup sections: {error}", file=sys.stderr)
         if startup_sections is not None:
             try:
                 selection = startup_sections.selection_for(layout_root, index, app, calling, event, raw_payload, payload)

@@ -629,9 +629,12 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
     `decisions` are the planner's `ScopedDecision`s, which say why a section installs or does not. The check reads the
     installed copies and each app's hook registration; it starts no session.
     """
-    from .startup_sections import needs_child_event
     notes: List[str] = []
     problems: List[str] = []
+    try:
+        from .startup_sections import needs_child_event
+    except Exception as error:
+        return notes, [f"Cannot load startup sections: {error}"]
     entries = [entry for entry in index.copies.values() if entry.get("scoped")]
     decisions = list(decisions or [])
     if not entries and not decisions:
@@ -651,7 +654,12 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
     if "antigravity" in machine.apps:
         registered["antigravity"] = _antigravity_registered(_json(antigravity_plugin_dir(machine.app_homes["antigravity"]) / "hooks.json"), layout)
     names = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
-    failure = read_or_none(layout.state / "startup-error.txt")
+    try:
+        failure_path = layout.state / "startup-error.txt"
+        failure = read_or_none(failure_path) if failure_path.is_file() else None
+    except OSError as error:
+        failure = None
+        problems.append(f"Cannot read startup error record: {error}")
     if failure is not None:
         problems.append(f"The last attempt to deliver sections for named repositories failed: {failure.decode('utf-8', 'replace')}")
     from .paths import default_app_home
@@ -687,7 +695,14 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
         if not inside_without_links(base, path):
             problems.append(f"The installed copy {path} is behind a link, so it is not delivered. Remove the link; the next sync writes the copy.")
             continue
-        data = read_or_none(path)
+        try:
+            if path.exists() and not path.is_file():
+                problems.append(f"The installed copy {path} must be a regular file. Check what occupies that path before syncing again.")
+                continue
+            data = read_or_none(path)
+        except OSError as error:
+            problems.append(f"Cannot read installed copy {path}: {error}")
+            continue
         if data is None:
             problems.append(f"The installed copy {path} is missing, so it is not delivered. The next sync writes it again.")
         elif sha256(data) != entry.get("hash"):

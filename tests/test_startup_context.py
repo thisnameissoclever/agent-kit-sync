@@ -3,6 +3,8 @@ import io
 import json
 import os
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from support import ROOT
@@ -17,7 +19,8 @@ class StartupContextTests(unittest.TestCase):
         selection = startup_sections.Selection([startup_sections.Section("sample", "/project/rules.md", "rules", False)])
         stdin = mock.Mock(buffer=io.BytesIO(b"{}"))
         stdin.isatty.return_value = False
-        stdout, stderr = mock.Mock(buffer=io.BytesIO()), mock.Mock(buffer=io.BytesIO())
+        stdout = mock.Mock(buffer=io.BytesIO())
+        stderr = io.TextIOWrapper(io.BytesIO(), encoding="utf-8", write_through=True)
         with mock.patch("builtins.open", mock.mock_open(read_data=json.dumps(index))), \
                 mock.patch.object(dispatch.sys, "stdin", stdin), mock.patch.object(dispatch.sys, "stdout", stdout), \
                 mock.patch.object(dispatch.sys, "stderr", stderr), \
@@ -53,3 +56,31 @@ class StartupContextTests(unittest.TestCase):
         result = self.native("blocked", code=2)
         code, output, _ = self.run_dispatch([result])
         self.assertEqual((code, output), (2, result["stdout"]))
+
+    def test_missing_startup_module_preserves_hook_context_and_reports_error(self):
+        original_import = __import__
+
+        def fail_startup(name, globals=None, locals=None, fromlist=(), level=0):
+            if fromlist and "startup_sections" in fromlist:
+                raise ImportError("module unavailable")
+            return original_import(name, globals, locals, fromlist, level)
+
+        with mock.patch("builtins.__import__", side_effect=fail_startup):
+            code, output, error = self.run_dispatch([self.native("ordinary hook context")])
+        self.assertEqual(code, 0)
+        self.assertEqual(output, b"ordinary hook context")
+        self.assertIn(b"module unavailable", error)
+
+    def test_scoped_report_does_not_read_nonregular_copy(self):
+        from agent_kit_sync import commands
+
+        layout = SimpleNamespace(state=Path("state"), project_sections=Path("sections"))
+        machine = SimpleNamespace(apps=[], app_homes={})
+        index = SimpleNamespace(copies={"sample": {"scoped": True, "path": "sections/special"}})
+        with mock.patch.object(commands, "inside_without_links", return_value=True), \
+                mock.patch.object(Path, "exists", return_value=True), \
+                mock.patch.object(Path, "is_file", return_value=False), \
+                mock.patch.object(commands, "read_or_none") as read:
+            _, problems = commands.scoped_report(layout, machine, index)
+        read.assert_not_called()
+        self.assertTrue(any("regular file" in problem for problem in problems), problems)
