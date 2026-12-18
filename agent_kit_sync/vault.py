@@ -210,6 +210,38 @@ def safe_target_rel(target: str) -> bool:
     return True
 
 
+def _origin_matches(root: Path, allowed: Set[str]) -> bool:
+    """Return True when `root`'s single `origin` remote resolves to a repo in `allowed`, ignoring folder name."""
+    try:
+        urls = project_skills._git(root, "remote", "get-url", "--all", "origin").decode("utf-8").splitlines()
+    except (gitops.GitError, UnicodeError, OSError):
+        return False
+    if len(urls) != 1:
+        return False
+    match = project_skills._ORIGIN.fullmatch(urls[0])
+    return bool(match and (match.group(1) + "/" + match.group(2)).casefold() in allowed)
+
+
+def _verified_primary_checkout(resolved_projects: Path, entry: Path, allowed: Set[str]) -> Optional[Path]:
+    if not project_skills._no_links(Path(entry.absolute().anchor), entry.absolute()):
+        return None
+    try:
+        if not entry.is_dir():
+            return None
+    except OSError:
+        return None
+    lookup = project_scope.identify_at(entry)
+    if (lookup.state != project_scope.FOUND or lookup.checkout.linked
+            or not project_skills._no_links(entry, entry / ".git")
+            or not (entry / ".git").is_dir()
+            or not project_scope.same_path(entry / ".git", lookup.checkout.common_dir)):
+        return None
+    main = lookup.checkout
+    if not project_skills._inside(resolved_projects, main.root):
+        return None
+    return main.root if _origin_matches(main.root, allowed) else None
+
+
 def find_primary_checkout(machine: Machine, repository: str) -> Optional[Path]:
     """Return the verified primary checkout root for `repository`, or None when absent on this machine."""
     if machine.projects is None or not project_skills._REPOSITORY.fullmatch(repository):
@@ -223,30 +255,13 @@ def find_primary_checkout(machine: Machine, repository: str) -> Optional[Path]:
         return None
     repo_name = repository.split("/", 1)[1].casefold()
     allowed = {repository.casefold()}
-    for entry in entries:
-        if entry.name.casefold() != repo_name:
-            continue
-        if not project_skills._no_links(Path(entry.absolute().anchor), entry.absolute()):
-            continue
-        try:
-            if not entry.is_dir():
-                continue
-        except OSError:
-            continue
-        lookup = project_scope.identify_at(entry)
-        if (lookup.state != project_scope.FOUND or lookup.checkout.linked
-                or not project_skills._no_links(entry, entry / ".git")
-                or not (entry / ".git").is_dir()
-                or not project_scope.same_path(entry / ".git", lookup.checkout.common_dir)):
-            continue
-        main = lookup.checkout
-        if not project_skills._inside(project_scope.resolved_path(projects_dir), main.root):
-            continue
-        try:
-            if project_skills._origin(main.root, allowed):
-                return main.root
-        except ValueError:
-            continue
+    resolved_projects = project_scope.resolved_path(projects_dir)
+    preferred = [e for e in entries if e.name.casefold() == repo_name]
+    fallback = [e for e in entries if e.name.casefold() != repo_name and not e.name.startswith(".")]
+    for entry in preferred + fallback:
+        matched = _verified_primary_checkout(resolved_projects, entry, allowed)
+        if matched is not None:
+            return matched
     return None
 
 

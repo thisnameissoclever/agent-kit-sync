@@ -322,6 +322,34 @@ class VaultTests(unittest.TestCase):
         self.assertEqual([(e["kind"], e.get("item_key")) for e in held_offline], [("vault-conflict", "creds/shared")])
         self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v8-offline\n")
 
+    def test_custom_folder_name_checkout_discovery(self) -> None:
+        a = self._machine("a")
+        b = self._machine("b")
+        checkout_a = _create_repo_checkout(a, self.base / "repos", "custom-folder-a", "example-org/sample-app")
+        checkout_b = Path(b.machine_data()["projects"]) / "different-local-name"
+        checkout_b.parent.mkdir(parents=True, exist_ok=True)
+        git(None, "clone", "-q", str(self.base / "repos" / "custom-folder-a.git"), str(checkout_b))
+        git(checkout_b, "remote", "set-url", "origin", "https://github.com/example-org/sample-app.git")
+
+        env_a = checkout_a / ".env.local"
+        env_a.write_text("CUSTOM_DIR=ok\n", encoding="utf-8")
+        with a.env():
+            keychain.set_passphrase(a.layout, PASSPHRASE)
+            code = cli_main(
+                ["vault", "add", str(env_a), "--module", "creds", "--repository", "example-org/sample-app", "--target", ".env.local", "--name", "custom-env"],
+                launcher=a.layout.launcher,
+            )
+            self.assertEqual(code, 0)
+        _, rep_a = a.sync()
+        self.assertEqual(rep_a.errors, [])
+
+        with b.env():
+            keychain.set_passphrase(b.layout, PASSPHRASE)
+        _, rep_b = b.sync()
+        self.assertEqual(rep_b.errors, [])
+        self.assertEqual((checkout_b / ".env.local").read_text(encoding="utf-8"), "CUSTOM_DIR=ok\n")
+        self.assertFalse((Path(b.machine_data()["projects"]) / "sample-app").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
