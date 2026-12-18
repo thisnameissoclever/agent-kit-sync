@@ -66,6 +66,8 @@ class Index:
         # The sections this machine has accepted as scoped, which an older global version (a pin, a restore, an undo of
         # a later change) must never put back into the instruction files.
         self.scoped_items: List[str] = list(raw.get("scoped_items", []))
+        self.vault: Dict[str, dict] = dict(raw.get("vault", {}))
+        self.mcp: Dict[str, dict] = dict(raw.get("mcp", {}))
         self.last_fetch: float = float(raw.get("last_fetch", 0))
         self._dropped_approvals: set = set()
         self._cleared_force: set = set()
@@ -144,6 +146,8 @@ class Index:
             "last_fetch": self.last_fetch,
             **({"scope": self.scope} if self.scope else {}),
             **({"scoped_items": sorted(set(self.scoped_items))} if self.scoped_items else {}),
+            **({"vault": self.vault} if self.vault else {}),
+            **({"mcp": self.mcp} if self.mcp else {}),
         })
 
 

@@ -30,6 +30,7 @@ def dispatch(args, layout: Layout, launcher: Path) -> int:
     handler = {
         "add": cmd_add, "remember": cmd_remember, "forget": cmd_forget, "doctor": cmd_doctor, "repair": cmd_repair,
         "undo": cmd_undo, "uninstall": cmd_uninstall, "update": cmd_update, "setup": cmd_setup, "install": cmd_install,
+        "vault": cmd_vault,
     }[args.command]
     return handler(args, layout)
 
@@ -942,6 +943,9 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.write_cursor_rules(plan, everything_removed=True)
             engine._write_settings(plan)
             engine.index.save()
+            from . import mcp_sync
+            mcp_sync.sync_mcp_servers(layout, machine, [], engine.index, engine.alerts, removing=True)
+            engine.index.save()
             unregister(layout, machine)
             engine.write_antigravity_plugin(plan, everything_removed=True)
             from .setup import restore_registrations
@@ -1003,6 +1007,312 @@ def _not_pushed(layout: Layout, machine) -> Optional[str]:
         return f"agent-kit-sync could not tell whether this machine's commits reached the config repo: {error}"
     alert = next((alert["message"] for alert in Alerts(layout).open() if alert["key"] == "push"), "")
     return f"Commits in the config repo checkout, {layout.config}, are not pushed. {alert}".rstrip()
+
+
+# ---------------------------------------------------------------- vault
+
+
+def _read_passphrase(args, *, confirm: bool = False) -> Optional[str]:
+    if getattr(args, "passphrase_stdin", False):
+        line = sys.stdin.readline().rstrip("\r\n")
+        return line or None
+    env_val = os.environ.get("AGENT_KIT_SYNC_VAULT_PASSPHRASE")
+    if env_val:
+        return env_val
+    if not sys.stdin.isatty():
+        say("Passphrase required. Run interactively in a terminal or pass --passphrase-stdin.")
+        return None
+    import getpass
+    first = getpass.getpass(f"Passphrase for vault '{args.vault}': ")
+    if not first:
+        say("Passphrase must not be empty.")
+        return None
+    if confirm:
+        second = getpass.getpass(f"Confirm passphrase for vault '{args.vault}': ")
+        if first != second:
+            say("Passphrases do not match.")
+            return None
+    return first
+
+
+def _vault_unlock(args, layout: Layout) -> int:
+    from . import keychain, vault
+    from .engine import Engine
+    from .state import Alerts
+    engine = Engine(layout)
+    bundles: List[Path] = []
+    try:
+        _inv, modules = engine.load_modules()
+        for module in modules:
+            for item in module.items:
+                if item.kind == "vault_file" and item.data.get("vault", "default") == args.vault:
+                    candidate = module.root / Path(*PurePosixPath(item.data["bundle"]).parts)
+                    if candidate.is_file():
+                        bundles.append(candidate)
+    except Exception:
+        pass
+    passphrase = _read_passphrase(args, confirm=not bundles)
+    if not passphrase:
+        return 2
+    if bundles:
+        try:
+            vault.decrypt_bytes(bundles[0].read_bytes(), passphrase)
+        except vault.VaultAuthError:
+            say(f"Passphrase failed authentication against {bundles[0].name}. Nothing was stored.")
+            return 1
+        except vault.VaultError as error:
+            say(f"Could not verify passphrase against {bundles[0].name}: {error}")
+            return 1
+    try:
+        used_backend = keychain.set_passphrase(layout, passphrase, vault=args.vault)
+    except keychain.KeychainError as error:
+        say(f"Could not store passphrase for vault '{args.vault}': {error}")
+        return 1
+    Alerts(layout).close("vault-passphrase")
+    say(f"Stored passphrase for vault '{args.vault}' ({used_backend}).")
+    return 0
+
+
+def _vault_lock(args, layout: Layout) -> int:
+    from . import keychain
+    try:
+        removed = keychain.delete_passphrase(layout, vault=args.vault)
+    except keychain.KeychainError as error:
+        say(f"Could not remove passphrase for vault '{args.vault}': {error}")
+        return 1
+    if removed:
+        say(f"Removed passphrase for vault '{args.vault}'.")
+    else:
+        say(f"No passphrase was stored for vault '{args.vault}'.")
+    return 0
+
+
+def _vault_status(args, layout: Layout) -> int:
+    from . import keychain, vault
+    from .engine import Engine
+    from .model import ConfigError
+    unlocked = False
+    try:
+        unlocked = bool(keychain.get_passphrase(layout, vault=args.vault))
+    except keychain.KeychainError as error:
+        say(f"Keychain error ({keychain.backend_name(layout)}): {error}")
+    say(f"Vault '{args.vault}' ({keychain.backend_name(layout)}): {'unlocked' if unlocked else 'locked'}")
+    engine = Engine(layout)
+    try:
+        _inv, modules = engine.load_modules()
+    except ConfigError as error:
+        say(f"Config repo error: {error}")
+        return 1
+    items = [(m, item) for m in modules for item in m.items if item.kind == "vault_file" and item.data.get("vault", "default") == args.vault]
+    if not items:
+        say("No [[vault_files]] declared for this vault.")
+        return 0
+    for _module, item in items:
+        target = item.data["target"]
+        repository = item.data.get("repository")
+        _root, dest, status = vault.resolve_destination(layout, engine.machine, target, repository)
+        if status == "ok" and dest is not None:
+            state = "present" if dest.exists() else "missing on disk (sync to decrypt)"
+        else:
+            state = status
+        where = f"{repository}:{target}" if repository else f"local:{target}"
+        say(f"  {item.key} -> {where} [{state}]")
+    return 0
+
+
+def _owner_repo_from_url(url: str) -> Optional[str]:
+    text = url.strip()
+    if not text:
+        return None
+    if text.endswith(".git"):
+        text = text[:-4]
+    text = text.rstrip("/")
+    m = re.search(r"[:/]([^/:]+/[^/:]+)$", text)
+    if m:
+        return m.group(1)
+    return None
+
+
+def _vault_add(args, layout: Layout) -> int:
+    from . import keychain, project_scope, project_skills, vault
+    from .model import ConfigError, load_machine, load_module
+    from .state import Index, LockBusy, run_lock
+    source = Path(args.path).expanduser().resolve()
+    if not source.is_file():
+        say(f"{source} does not exist or is not a file.")
+        return 2
+    if _refused_while_unfinished(layout):
+        return 1
+    machine = load_machine(layout)
+    repository = args.repository or ""
+    target = args.target or ""
+    if repository and not project_skills._REPOSITORY.fullmatch(repository):
+        say(f"Invalid repository {repository!r}; expected OWNER/REPO.")
+        return 2
+    if not target:
+        if repository:
+            root_dest = vault.find_primary_checkout(machine, repository)
+            if root_dest is None:
+                say(f"Repository {repository} is not cloned on this machine; pass --target explicitly.")
+                return 2
+            try:
+                target = real(source).relative_to(real(root_dest)).as_posix()
+            except ValueError:
+                say(f"{source} is outside {root_dest}; pass --target explicitly.")
+                return 2
+        else:
+            found = project_scope.identify(source.parent)
+            if found.state == project_scope.FOUND:
+                res = gitops.run(found.checkout.root, "config", "--get", "remote.origin.url", check=False, strip_config=True)
+                inferred = _owner_repo_from_url(res.stdout.decode("utf-8", "replace")) if res.returncode == 0 else None
+                if inferred:
+                    try:
+                        target = real(source).relative_to(real(found.checkout.root)).as_posix()
+                        repository = inferred
+                    except ValueError:
+                        target = source.name
+                else:
+                    target = source.name
+            else:
+                target = source.name
+    if not vault.safe_target_rel(target):
+        say(f"Unsafe target path {target!r}; use a relative path inside the repository or local secrets directory.")
+        return 2
+    passphrase = keychain.get_passphrase(layout, vault=args.vault)
+    if not passphrase:
+        say(f"Vault '{args.vault}' is locked on this machine. Run `agent-kit-sync vault unlock` first.")
+        return 1
+    if repository:
+        repo_root = vault.find_primary_checkout(machine, repository)
+        if repo_root is not None:
+            if vault._is_git_tracked(repo_root, target):
+                say(f"Refusing {target}: it is tracked by Git in {repo_root}.")
+                return 1
+            if not vault._ensure_git_ignored(repo_root, target):
+                say(f"Could not add {target} to .git/info/exclude in {repo_root}.")
+                return 1
+    try:
+        root = _ensure_module(layout, args.module, False)
+    except ConfigError as error:
+        say(f"agent-kit-sync: {error}")
+        return 1
+    manifest = root / "module.toml"
+    text = manifest.read_text(encoding="utf-8")
+    try:
+        if "projects" in toml.loads(text):
+            say(f"Module {args.module} sets projects, so it holds only sections for named repositories; add vault files to another module.")
+            return 1
+    except toml.TOMLDecodeError:
+        pass
+    default_name = slug(f"{repository.split('/', 1)[1]}-{target}" if repository else target)
+    name = args.name or default_name
+    if _name_taken(text, name):
+        say(_name_taken_message(args.module, name))
+        return 2
+    plain = source.read_bytes()
+    try:
+        bundle_bytes = vault.encrypt_bytes(plain, passphrase)
+    except vault.VaultError as error:
+        say(f"Could not encrypt {source}: {error}")
+        return 1
+    bundle_rel = f"vault/{name}.enc"
+    atomic_write(root / Path(*PurePosixPath(bundle_rel).parts), bundle_bytes)
+    entry = {"name": name, "bundle": bundle_rel, "target": target}
+    if repository:
+        entry["repository"] = repository
+    if args.vault != "default":
+        entry["vault"] = args.vault
+    text = tomledit.append_entry(text, "vault_files", entry)
+    toml.loads(text)
+    atomic_write(manifest, text.encode("utf-8"))
+    try:
+        load_module(root, args.module, False)
+    except ConfigError as error:
+        say(f"The module no longer loads: {error}")
+        return 1
+    try:
+        with run_lock(layout, wait=60):
+            index = Index(layout)
+            bundle_sha = sha256(bundle_bytes)
+            index.vault[f"{args.module}/{name}"] = {
+                "plain_sha256": sha256(plain),
+                "bundle_sha256": bundle_sha,
+                "carried_bundle_sha256": bundle_sha,
+                "target": target,
+                "repository": repository,
+            }
+            index.save()
+    except LockBusy:
+        pass
+    say(f"Encrypted {source} into {args.module}/{name}. Run agent-kit-sync sync to commit and share.")
+    return 0
+
+
+def _vault_diff(args, layout: Layout) -> int:
+    from . import keychain, vault
+    from .engine import Engine
+    from .model import ConfigError
+    engine = Engine(layout)
+    try:
+        _inv, modules = engine.load_modules()
+    except ConfigError as error:
+        say(f"Config repo error: {error}")
+        return 1
+    passphrases: Dict[str, Optional[str]] = {}
+    matched = 0
+    for module in modules:
+        for item in module.items:
+            if item.kind != "vault_file":
+                continue
+            if args.target and item.key != args.target:
+                continue
+            matched += 1
+            vault_name = item.data.get("vault", "default")
+            target = item.data["target"]
+            repository = item.data.get("repository")
+            _root, dest, status = vault.resolve_destination(layout, engine.machine, target, repository)
+            if status != "ok" or dest is None:
+                say(f"{item.key}: {status}")
+                continue
+            bundle_path = module.root / Path(*PurePosixPath(item.data["bundle"]).parts)
+            bundle_bytes = read_or_none(bundle_path)
+            if bundle_bytes is None:
+                say(f"{item.key}: missing encrypted bundle {bundle_path}")
+                continue
+            if vault_name not in passphrases:
+                passphrases[vault_name] = keychain.get_passphrase(layout, vault=vault_name)
+            passphrase = passphrases[vault_name]
+            if not passphrase:
+                say(f"{item.key}: vault '{vault_name}' is locked")
+                continue
+            try:
+                remote_plain = vault.decrypt_bytes(bundle_bytes, passphrase)
+            except vault.VaultError as error:
+                say(f"{item.key}: {error}")
+                continue
+            local_bytes = read_or_none(dest)
+            if local_bytes is None:
+                say(f"{item.key}: missing local file ({dest})")
+            elif sha256(local_bytes) == sha256(remote_plain):
+                say(f"{item.key}: in sync")
+            else:
+                say(f"{item.key}: {vault.safe_diff_summary(target, local_bytes, remote_plain)}")
+    if not matched:
+        say("No matching [[vault_files]] items.")
+    return 0
+
+
+def cmd_vault(args, layout: Layout) -> int:
+    action = args.vault_command
+    if action == "unlock":
+        return _vault_unlock(args, layout)
+    if action == "lock":
+        return _vault_lock(args, layout)
+    if action == "status":
+        return _vault_status(args, layout)
+    if action == "add":
+        return _vault_add(args, layout)
+    return _vault_diff(args, layout)
 
 
 # ---------------------------------------------------------------- update

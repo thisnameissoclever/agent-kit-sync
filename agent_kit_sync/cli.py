@@ -202,6 +202,12 @@ def cmd_run_hook(args, layout: Layout) -> int:
     return result.returncode
 
 
+def cmd_run_mcp(args, layout: Layout) -> int:
+    """Run one synced MCP server directly with injected runtime secrets."""
+    from . import mcp_sync
+    return mcp_sync.run_mcp(layout, args.server)
+
+
 # ---------------------------------------------------------------- status and held
 
 
@@ -234,6 +240,7 @@ def cmd_status(args, layout: Layout) -> int:
         status_plan = Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root), engine.index.scope, scoped_keys).build()
         config_error, skipped, scoped_decisions = None, status_plan.skipped, status_plan.scoped
     say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine._current_blocks())}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
+    say(f"Vault files tracked: {len(engine.index.vault)}; managed MCP servers: {len(engine.index.mcp)}")
     for name, reason in sorted(skipped.items()):
         say(f"Skipped module {name}: {reason}")
     from .commands import scoped_report
@@ -465,6 +472,26 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("run-hook", help="Run one synced hook (internal)")
     p.add_argument("hook")
     p.add_argument("rest", nargs=argparse.REMAINDER)
+    p = sub.add_parser("run-mcp", help="Run one synced MCP server with injected secrets (internal)")
+    p.add_argument("server")
+    p = sub.add_parser("vault", help="Manage the encrypted credential vault")
+    vsub = p.add_subparsers(dest="vault_command", required=True)
+    vp = vsub.add_parser("unlock", help="Store a vault passphrase in this machine's credential store")
+    vp.add_argument("--vault", default="default")
+    vp.add_argument("--passphrase-stdin", action="store_true", help="Read the passphrase from standard input")
+    vp = vsub.add_parser("lock", help="Remove a vault passphrase from this machine's credential store")
+    vp.add_argument("--vault", default="default")
+    vp = vsub.add_parser("status", help="Show vault unlock state and declared vault files")
+    vp.add_argument("--vault", default="default")
+    vp = vsub.add_parser("add", help="Encrypt a credential file into a module's [[vault_files]]")
+    vp.add_argument("path")
+    vp.add_argument("--module", required=True)
+    vp.add_argument("--name")
+    vp.add_argument("--repository", help="Repository owner/name or remote fragment when the target lives in a repository checkout")
+    vp.add_argument("--target", help="Target path relative to the repository root (or local secrets folder)")
+    vp.add_argument("--vault", default="default")
+    vp = vsub.add_parser("diff", help="Show safe key or size differences between local files and encrypted bundles")
+    vp.add_argument("target", nargs="?")
     sub.add_parser("status", help="Show the last run, alerts, held changes, and unsynced items")
     p = sub.add_parser("held", help="List held changes, show what one saves, or resolve one")
     p.add_argument("action", nargs="?", choices=["list", "show", "resolve"], default="list")
@@ -547,6 +574,8 @@ def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> i
         return cmd_hook(args, layout, launcher)
     if args.command == "run-hook":
         return cmd_run_hook(args, layout)
+    if args.command == "run-mcp":
+        return cmd_run_mcp(args, layout)
     # Hook commands are left out: their standard output is the app's hook protocol.
     tolerate_console_encoding()
     if args.command == "sync":

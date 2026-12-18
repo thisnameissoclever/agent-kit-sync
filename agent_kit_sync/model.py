@@ -11,12 +11,12 @@ from . import FORMAT, toml
 from .paths import APPS, Layout, os_name
 
 NAME = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
-ITEM_KINDS = ("sections", "skills", "agents", "hooks", "settings", "files")
+ITEM_KINDS = ("sections", "skills", "agents", "hooks", "settings", "files", "vault_files", "mcp_servers")
 # The table that holds a section meant for named repositories only. Its entries are sections (kind "section"), and a
 # client that predates it ignores the whole table, so it installs none of them.
 SCOPED_TABLE = "project_sections"
 PROJECT_SKILLS_TABLE = "project_skills"
-ITEM_TABLES = ("sections", SCOPED_TABLE, "skills", PROJECT_SKILLS_TABLE) + ITEM_KINDS[2:]
+ITEM_TABLES = ("sections", SCOPED_TABLE, "skills", PROJECT_SKILLS_TABLE, "agents", "hooks", "settings", "files", "vault_files", "mcp_servers")
 DEFAULT_IGNORE = (
     ".DS_Store", "Thumbs.db", "desktop.ini", "__pycache__", "*.pyc", ".pytest_cache",
     "node_modules", ".git", "*~", "*.swp",
@@ -107,6 +107,10 @@ def _item_name(kind: str, entry: dict) -> str:
         return check_name(entry.get("name") or re.sub(r"[^a-z0-9]+", "-", f"{entry.get('app', '')}-{entry.get('key', '')}".lower()).strip("-"), "setting name")
     if kind == "files":
         return check_name(entry.get("name") or re.sub(r"[^a-z0-9]+", "-", str(entry.get("path", "")).lower()).strip("-"), "file name")
+    if kind == "vault_files":
+        return check_name(entry.get("name"), "vault_file name")
+    if kind == "mcp_servers":
+        return check_name(entry.get("name"), "mcp_server name")
     return check_name(entry.get("name"), kind[:-1] + " name")
 
 
@@ -181,7 +185,8 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
             skill_name = entry.get("name") if project_skill else None
             if project_skill and (not isinstance(skill_name, str) or not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", skill_name) or skill_name.lower() in WINDOWS_DEVICE_NAMES):
                 raise ConfigError(f"module {name}: project skill name {skill_name!r} must be a safe hyphenated folder name")
-            item = Item(module=name, kind=kind[:-1], name=skill_name if project_skill else _item_name(kind, entry), data=entry, scoped=scoped, project_skill=project_skill)
+            item_kind = "vault_file" if kind == "vault_files" else "mcp_server" if kind == "mcp_servers" else kind[:-1]
+            item = Item(module=name, kind=item_kind, name=skill_name if project_skill else _item_name(kind, entry), data=entry, scoped=scoped, project_skill=project_skill)
             if project_skill:
                 repository_list(entry.get("repositories"), f"module {name}: project skill {item.name}")
             elif "repositories" in entry:
@@ -269,6 +274,54 @@ def _check_files(module: Module, tree=None) -> None:
             for required in ("app", "key", "value"):
                 if required not in item.data:
                     raise ConfigError(f"module {module.name}: setting {item.name} has no {required}")
+            continue
+        if item.kind == "vault_file":
+            from . import vault
+            bundle = item.data.get("bundle")
+            target = item.data.get("target")
+            if not isinstance(bundle, str) or not bundle or not safe_rel(bundle):
+                raise ConfigError(f"module {module.name}: vault_file {item.name} has an invalid bundle path")
+            if not _exists(module, tree, bundle):
+                raise ConfigError(f"module {module.name}: vault_file {item.name} lists {bundle}, which does not exist")
+            if not vault.safe_target_rel(target):
+                raise ConfigError(f"module {module.name}: vault_file {item.name} has an invalid target path {target!r}")
+            repo = item.data.get("repository")
+            if repo is not None:
+                repository_list([repo], f"module {module.name}: vault_file {item.name}")
+            vault_name = item.data.get("vault", "default")
+            if not isinstance(vault_name, str) or not vault_name or any(ch.isspace() for ch in vault_name):
+                raise ConfigError(f"module {module.name}: vault_file {item.name} has an invalid vault name {vault_name!r}")
+            continue
+        if item.kind == "mcp_server":
+            from . import mcp_sync
+            transport = item.data.get("transport")
+            if transport not in ("stdio", "http"):
+                raise ConfigError(f"module {module.name}: mcp_server {item.name} transport must be 'stdio' or 'http'")
+            if "apps" in item.data:
+                apps_val = item.data["apps"]
+                if not isinstance(apps_val, list) or any(a not in mcp_sync.MCP_APPS for a in apps_val):
+                    raise ConfigError(f"module {module.name}: mcp_server {item.name} apps must be a subset of {', '.join(mcp_sync.MCP_APPS)}")
+            if transport == "stdio":
+                cmd = item.data.get("command")
+                if not isinstance(cmd, str) or not cmd.strip():
+                    raise ConfigError(f"module {module.name}: mcp_server {item.name} needs a non-empty command")
+                args_val = item.data.get("args", [])
+                if not isinstance(args_val, list) or any(not isinstance(a, str) for a in args_val):
+                    raise ConfigError(f"module {module.name}: mcp_server {item.name} args must be a list of strings")
+                for dict_field in ("env", "secret_env"):
+                    val = item.data.get(dict_field, {})
+                    if not isinstance(val, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in val.items()):
+                        raise ConfigError(f"module {module.name}: mcp_server {item.name} {dict_field} must be a table of string values")
+                for env_k, ref in item.data.get("secret_env", {}).items():
+                    if mcp_sync.parse_secret_ref(ref) is None:
+                        raise ConfigError(f"module {module.name}: mcp_server {item.name} secret_env.{env_k} must be '<file>:<KEY>'")
+            else:
+                url = item.data.get("url")
+                if not isinstance(url, str) or not (url.startswith("https://") or url.startswith("http://")):
+                    raise ConfigError(f"module {module.name}: mcp_server {item.name} url must start with https:// or http://")
+                headers = item.data.get("headers", {})
+                if not isinstance(headers, dict) or any(not isinstance(k, str) or not isinstance(v, str) for k, v in headers.items()):
+                    raise ConfigError(f"module {module.name}: mcp_server {item.name} headers must be a table of string values")
             continue
         if not isinstance(rel, str) or not rel:
             raise ConfigError(f"module {module.name}: {item.kind} {item.name} has no file")

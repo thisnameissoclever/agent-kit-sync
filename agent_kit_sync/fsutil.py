@@ -112,11 +112,13 @@ def private_dir(path) -> None:
         pass
 
 
-def atomic_write(path, data: bytes, *, executable: Optional[bool] = None, expect=ANY) -> Path:
+def atomic_write(path, data: bytes, *, executable: Optional[bool] = None, expect=ANY, mode: Optional[int] = None) -> Path:
     """Write through any symbolic link to its target, by temporary file and rename.
 
     `expect` is the SHA-256 the file must still have just before the rename, or None
     when it must not exist; the write raises ChangedUnderneath otherwise.
+    When `mode` is given on POSIX, the temp file is created with that mode so secrets
+    never sit readable on disk before the rename.
     """
     target = real(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -126,13 +128,21 @@ def atomic_write(path, data: bytes, *, executable: Optional[bool] = None, expect
         existing = None
     tmp = target.with_name("." + target.name + ".aks-" + secrets.token_hex(4) + ".tmp")
     try:
-        with open(tmp, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        mode = _mode_for(existing, executable)
-        if mode is not None:
+        if mode is not None and not WINDOWS:
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
             os.chmod(tmp, mode)
+        else:
+            with open(tmp, "wb") as handle:
+                handle.write(data)
+                handle.flush()
+                os.fsync(handle.fileno())
+            chosen_mode = _mode_for(existing, executable)
+            if chosen_mode is not None:
+                os.chmod(tmp, chosen_mode)
         if expect is not ANY:
             current = read_or_none(target)
             current_hash = None if current is None else sha256(current)

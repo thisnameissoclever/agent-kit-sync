@@ -116,12 +116,14 @@ def item_source_files(module: Module, item: Item, tree: Tree) -> List[str]:
         base = data["path"].rstrip("/")
         found = tree.files(base, module.ignore)
         return [f"{base}/{rel}" for rel, _x in found] if found else [base]
+    if item.kind == "vault_file":
+        return [data["bundle"]]
     return []
 
 
 def item_is_code(module: Module, item: Item, tree: Tree) -> bool:
     from .plan import is_code_setting
-    if item.kind == "hook":
+    if item.kind in ("hook", "vault_file", "mcp_server"):
         return True
     if item.kind == "setting":
         return is_code_setting(item.data.get("app", ""), item.data.get("key", ""))
@@ -347,6 +349,7 @@ class Engine:
         self._scoped_keys: Set[str] = set()     # keys of the sections the config repo scopes and this machine has accepted as scoped
         self._project_skill_keys: Set[str] = set()
         self._scoped_in_config: Set[str] = set()   # keys of every section the config repo scopes
+        self._vault_carried: Set[str] = set()      # vault item keys encrypted locally before merge in this run
 
     # ------------------------------------------------------------ loading
 
@@ -446,6 +449,8 @@ class Engine:
             for item_key in self.report.deletions:
                 self.index.items.pop(item_key, None)
             self.index.save()  # The own versions recorded for the edits, which a later failure must not lose.
+        self._vault_carried = set()
+        self._carry_back_vault(modules)
         try:
             self.commit_local("Sync edits from " + self.machine.name)
         except gitops.GitReadError as error:
@@ -1058,6 +1063,19 @@ class Engine:
                 # A GitReadError: the version installed here could not be read, so the edit cannot be told
                 # apart from a change to it that is not installed here.
                 self._hold_edit(module, item, item_changes, f"agent-kit-sync could not carry this edit back exactly: {error}")
+
+    def _carry_back_vault(self, modules: List[Module]) -> None:
+        from . import vault
+        res = vault.carry_back_vault(self.layout, self.machine, modules, self.index, self.held, self.alerts)
+        self._vault_carried = set(res.encrypted)
+        if res.encrypted:
+            for key in res.encrypted:
+                if key not in self.report.edits:
+                    self.report.edits.append(key)
+            self.index.save()
+        for err in res.errors:
+            if err not in self.report.errors:
+                self.report.errors.append(err)
 
     def _carry_item(self, module: Module, item: Item, changes: List[LocalChange]) -> None:
         if module.source == "builtin":
@@ -2070,6 +2088,9 @@ class Engine:
                     theirs = gitops.conflict_side(self.checkout, 3, path)
                     merged = self._union_manifest(ours, theirs)
                     atomic_write(target, merged)
+                elif self._is_vault_bundle_conflict(path, ours):
+                    # Concurrent vault bundle conflicts resolve cleanly via vault-conflict after decrypt.
+                    gitops.run(self.checkout, "checkout", "--theirs", "--", path)
                 else:
                     take_back.append(self._record_conflict(path, ours))
                     gitops.run(self.checkout, "checkout", "--theirs", "--", path)
@@ -2092,6 +2113,24 @@ class Engine:
                     gitops.run(self.checkout, "rm", "-q", "--", path)
                 else:
                     gitops.run(self.checkout, "rm", "-q", "--cached", "--", path, check=False)
+
+    def _is_vault_bundle_conflict(self, path: str, ours: bytes) -> bool:
+        parts = PurePosixPath(path).parts
+        if len(parts) < 3 or parts[0] != "modules" or not path.lower().endswith(".enc"):
+            return False
+        manifest = self.checkout / "modules" / parts[1] / "module.toml"
+        raw = read_or_none(manifest)
+        if raw is None:
+            return False
+        try:
+            data = toml.loads(raw.decode("utf-8"))
+        except (toml.TOMLDecodeError, UnicodeDecodeError):
+            return False
+        rel = "/".join(parts[2:])
+        if not any(isinstance(e, dict) and e.get("bundle") == rel for e in data.get("vault_files", [])):
+            return False
+        from . import vault
+        return vault.is_valid_envelope(ours)
 
     @staticmethod
     def _resolution_order(conflict: Tuple[str, str]) -> Tuple[int, str]:
@@ -2182,7 +2221,7 @@ class Engine:
             for array in tuple(table for table in ITEM_TABLES if table != "settings"):
                 for entry in old_data.get(array, []):
                     name = entry.get("name")
-                    rel = entry.get("file") or entry.get("dir") or entry.get("path")
+                    rel = entry.get("file") or entry.get("dir") or entry.get("path") or entry.get("bundle")
                     if covering is not None and rel and not (covering + "/").startswith(rel.rstrip("/") + "/"):
                         continue
                     if name and (_tables_of(array)[0], name) not in names and rel and (self.checkout / "modules" / module / rel).exists():
@@ -2206,11 +2245,22 @@ class Engine:
             added = True
         return added
 
+    def _clear_pushed_vault_carried(self) -> None:
+        held_keys = {entry.get("item_key") for entry in self.held.all() if entry.get("kind") in ("incoming", "vault-conflict")}
+        changed = False
+        for item_key, rec in self.index.vault.items():
+            if "carried_bundle_sha256" in rec and item_key not in held_keys:
+                rec.pop("carried_bundle_sha256", None)
+                changed = True
+        if changed:
+            self.index.save()
+
     def push(self) -> None:
         try:
             local = gitops.head(self.checkout)
             remote = gitops.rev(self.checkout, gitops.upstream(self.checkout))
             if local is None or local == remote or (remote and gitops.is_ancestor(self.checkout, local, remote)):
+                self._clear_pushed_vault_carried()
                 return
         except gitops.GitReadError as error:
             self._history_unread(error, "nothing was pushed this time")
@@ -2223,6 +2273,7 @@ class Engine:
                     self.report.pushed = True
                     self.record.data["pushed"] = True
                     self.alerts.close("push")
+                    self._clear_pushed_vault_carried()
                     return
             except gitops.GitReadError as error:
                 self._history_unread(error, "nothing was pushed this time")
@@ -2629,6 +2680,8 @@ class Engine:
             return True
         if any(entry.get("item_key") == item_key and is_code_setting(entry["app"], entry["key"]) for entry in self.index.settings.values()):
             return True
+        if item_key in self.index.vault or any(entry.get("item_key") == item_key for entry in self.index.mcp.values()):
+            return True
         return any(entry["item_key"] == item_key and copy_is_code(entry) for entry in self.index.copies.values())
 
     def _keep_unread(self, module_name: str, error: gitops.GitError) -> None:
@@ -2781,6 +2834,10 @@ class Engine:
         for hook in plan.hooks:
             for app in hook.apps:
                 outputs[("hook", hook.name, app)] = (hook.name, True)
+        for spec in plan.vault_files:
+            outputs[("vault_file", spec.item_key)] = (spec.item_key.split("/", 1)[1], True)
+        for spec in plan.mcp_servers:
+            outputs[("mcp_server", spec.item_key)] = (spec.item_key.split("/", 1)[1], True)
         return outputs
 
     def _field_reason(self, module: Module, gained, lost) -> Optional[str]:
@@ -3069,6 +3126,7 @@ class Engine:
         self.write_cursor_rules(plan)
         self.write_antigravity_plugin(plan)
         self._write_settings(plan)
+        self._sync_vault_and_mcp(plan, effective, trees, incoming=incoming)
         self.index.save()
         for module in effective:
             if module.name in self.failed_modules and not any(item.key in own_edits for item in module.items):
@@ -3114,11 +3172,46 @@ class Engine:
                 continue
             if item_key not in present and not self.index.items[item_key].get("frozen") and not (self.restoring and self.index.items[item_key].get("adopted")):
                 del self.index.items[item_key]
+        for item_key in list(self.index.vault):
+            if item_key.split("/", 1)[0] in self.failed_modules:
+                continue
+            if item_key not in present and not self.index.items.get(item_key, {}).get("frozen"):
+                del self.index.vault[item_key]
         if self.config_modules is not None:
             for name in [name for name in self.index.modules if name not in self.config_modules]:
                 del self.index.modules[name]  # No longer a module of the config repo.
         self.index.save()
         return True
+
+    def _sync_vault_and_mcp(self, plan: Plan, effective: List[Module], trees: Dict[str, Tree], *, incoming: bool = True) -> None:
+        from . import mcp_sync, vault
+        vault_res = vault.apply_vault(
+            self.layout,
+            self.machine,
+            effective,
+            plan.vault_files,
+            self.index,
+            self.held,
+            self.alerts,
+            trees=trees,
+            carried_this_run=self._vault_carried,
+            clear_carried=False,
+        )
+        for entry in vault_res.conflicts:
+            entry_id = entry.get("id")
+            if entry_id and entry_id not in self.report.held:
+                self.report.held.append(entry_id)
+        mcp_errors = mcp_sync.sync_mcp_servers(
+            self.layout,
+            self.machine,
+            plan.mcp_servers,
+            self.index,
+            self.alerts,
+            kept_modules=self.failed_modules,
+        )
+        for err in vault_res.errors + mcp_errors:
+            if err not in self.report.errors:
+                self.report.errors.append(err)
 
     def _note_scoped(self, modules: List[Module]) -> None:
         """Remember which sections the config repo scopes and this machine has accepted as scoped.
