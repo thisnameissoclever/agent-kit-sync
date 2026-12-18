@@ -1233,9 +1233,11 @@ def _vault_add(args, layout: Layout) -> int:
     try:
         with run_lock(layout, wait=60):
             index = Index(layout)
+            bundle_sha = sha256(bundle_bytes)
             index.vault[f"{args.module}/{name}"] = {
                 "plain_sha256": sha256(plain),
-                "bundle_sha256": sha256(bundle_bytes),
+                "bundle_sha256": bundle_sha,
+                "carried_bundle_sha256": bundle_sha,
                 "target": target,
                 "repository": repository,
             }

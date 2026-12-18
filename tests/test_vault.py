@@ -287,6 +287,41 @@ class VaultTests(unittest.TestCase):
         self.assertEqual([(e["kind"], e.get("item_key")) for e in held_after], [("vault-conflict", "creds/shared")])
         self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v4\n")
 
+        # Resolving with use-local and having A push v6 before B syncs must still raise vault-conflict (never overwrite v4).
+        with b.env():
+            self.assertEqual(cli_main(["held", "resolve", held_after[0]["id"], "use-local"], launcher=b.layout.launcher), 0)
+        secret_a.write_text("KEY=v6\n", encoding="utf-8")
+        a.sync()
+        b.sync()
+        with b.env():
+            held_final = Held(b.layout).all()
+        self.assertEqual([(e["kind"], e.get("item_key")) for e in held_final], [("incoming", "creds/shared")])
+        self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v4\n")
+        with b.env():
+            self.assertEqual(cli_main(["held", "resolve", held_final[0]["id"], "apply"], launcher=b.layout.launcher), 0)
+        b.sync()
+        with b.env():
+            held_final2 = Held(b.layout).all()
+        self.assertEqual([(e["kind"], e.get("item_key")) for e in held_final2], [("vault-conflict", "creds/shared")])
+        self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v4\n")
+
+        # Switch back to apply, resolve use-local, edit offline, have A push v7, then B syncs online -> still vault-conflict.
+        data_b["policy"]["code_changes"] = "apply"
+        b.write_machine(data_b)
+        with b.env():
+            self.assertEqual(cli_main(["held", "resolve", held_final2[0]["id"], "use-local"], launcher=b.layout.launcher), 0)
+        b.sync()
+        a.sync()
+        local_b.write_text("KEY=v8-offline\n", encoding="utf-8")
+        b.sync(network=False)
+        secret_a.write_text("KEY=v7-remote\n", encoding="utf-8")
+        a.sync()
+        b.sync(network=True)
+        with b.env():
+            held_offline = Held(b.layout).all()
+        self.assertEqual([(e["kind"], e.get("item_key")) for e in held_offline], [("vault-conflict", "creds/shared")])
+        self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v8-offline\n")
+
 
 if __name__ == "__main__":
     unittest.main()

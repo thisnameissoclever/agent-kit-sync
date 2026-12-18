@@ -2245,11 +2245,22 @@ class Engine:
             added = True
         return added
 
+    def _clear_pushed_vault_carried(self) -> None:
+        held_keys = {entry.get("item_key") for entry in self.held.all() if entry.get("kind") in ("incoming", "vault-conflict")}
+        changed = False
+        for item_key, rec in self.index.vault.items():
+            if "carried_bundle_sha256" in rec and item_key not in held_keys:
+                rec.pop("carried_bundle_sha256", None)
+                changed = True
+        if changed:
+            self.index.save()
+
     def push(self) -> None:
         try:
             local = gitops.head(self.checkout)
             remote = gitops.rev(self.checkout, gitops.upstream(self.checkout))
             if local is None or local == remote or (remote and gitops.is_ancestor(self.checkout, local, remote)):
+                self._clear_pushed_vault_carried()
                 return
         except gitops.GitReadError as error:
             self._history_unread(error, "nothing was pushed this time")
@@ -2262,6 +2273,7 @@ class Engine:
                     self.report.pushed = True
                     self.record.data["pushed"] = True
                     self.alerts.close("push")
+                    self._clear_pushed_vault_carried()
                     return
             except gitops.GitReadError as error:
                 self._history_unread(error, "nothing was pushed this time")
@@ -3183,7 +3195,7 @@ class Engine:
             self.alerts,
             trees=trees,
             carried_this_run=self._vault_carried,
-            clear_carried=incoming,
+            clear_carried=False,
         )
         for entry in vault_res.conflicts:
             entry_id = entry.get("id")
