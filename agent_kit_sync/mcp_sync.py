@@ -168,6 +168,15 @@ def manifest_path(layout: Layout) -> Path:
     return layout.state / "mcp-servers.json"
 
 
+def _std_stream(stream):
+    """Return `stream` when it backs an OS file descriptor, else None."""
+    try:
+        stream.fileno()
+        return stream
+    except (AttributeError, OSError, ValueError):
+        return None
+
+
 def run_mcp(layout: Layout, server_key: str) -> int:
     """Launch a managed stdio MCP server with its `secret_env` resolved at spawn time."""
     raw = read_or_none(manifest_path(layout))
@@ -199,7 +208,13 @@ def run_mcp(layout: Layout, server_key: str) -> int:
         child_env[str(k)] = str(v)
     args = [str(a) for a in (spec.get("args") or [])]
     try:
-        proc = processes.popen([resolved, *args], env=child_env)
+        proc = processes.popen(
+            [resolved, *args],
+            env=child_env,
+            stdin=_std_stream(sys.stdin),
+            stdout=_std_stream(sys.stdout),
+            stderr=_std_stream(sys.stderr),
+        )
     except OSError as error:
         sys.stderr.write(f"agent-kit-sync run-mcp {server_key}: could not start {resolved!r}: {error}\n")
         return 2

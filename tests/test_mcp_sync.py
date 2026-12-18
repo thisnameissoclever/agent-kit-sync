@@ -177,6 +177,55 @@ class McpSyncTests(unittest.TestCase):
             open_keys = {al["key"] for al in Alerts(m.layout).open()}
         self.assertIn("mcp:codex", open_keys)
 
+    def test_run_mcp_forwards_stdio_pipes_through_cli(self) -> None:
+        import os
+        import subprocess
+        from agent_kit_sync import processes
+        from support import ROOT
+
+        m = self._machine()
+        probe_script = self.base / "mcp_stdio_probe.py"
+        probe_script.write_text(
+            "import json, os, sys\n"
+            "req = json.loads(sys.stdin.readline())\n"
+            "sys.stdout.write(json.dumps({'echo': req, 'tok': os.environ.get('SUPABASE_ACCESS_TOKEN')}) + '\\n')\n"
+            "sys.stdout.flush()\n",
+            encoding="utf-8",
+        )
+        secrets_dir = m.layout.local / "secrets"
+        secrets_dir.mkdir(parents=True, exist_ok=True)
+        (secrets_dir / "supabase.env").write_text("SUPABASE_ACCESS_TOKEN=stdio-secret-token\n", encoding="utf-8")
+        spec_manifest = {
+            "version": 1,
+            "servers": {
+                "tools/probe": {
+                    "name": "probe",
+                    "transport": "stdio",
+                    "command": sys.executable,
+                    "args": [str(probe_script)],
+                    "env": {},
+                    "secret_env": {"SUPABASE_ACCESS_TOKEN": "supabase.env:SUPABASE_ACCESS_TOKEN"},
+                }
+            },
+        }
+        mcp_sync.manifest_path(m.layout).parent.mkdir(parents=True, exist_ok=True)
+        mcp_sync.manifest_path(m.layout).write_text(json.dumps(spec_manifest), encoding="utf-8")
+
+        env = {k: v for k, v in os.environ.items() if k.upper() != "SUPABASE_ACCESS_TOKEN"}
+        env["AGENT_KIT_SYNC_HOME"] = str(m.layout.root)
+        env["PYTHONPATH"] = str(ROOT)
+        result = processes.run(
+            [sys.executable, "-m", "agent_kit_sync", "run-mcp", "tools/probe"],
+            input=b'{"ping":1}\n',
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            timeout=15,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr.decode("utf-8", "replace"))
+        payload = json.loads(result.stdout.decode("utf-8"))
+        self.assertEqual(payload, {"echo": {"ping": 1}, "tok": "stdio-secret-token"})
+
 
 if __name__ == "__main__":
     unittest.main()
