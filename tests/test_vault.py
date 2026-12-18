@@ -229,6 +229,64 @@ class VaultTests(unittest.TestCase):
             open_keys = {al["key"] for al in Alerts(b.layout).open()}
         self.assertNotIn("vault-passphrase", open_keys)
 
+    def test_empty_file_roundtrip_and_validation(self) -> None:
+        bundle = vault.encrypt_bytes(b"", PASSPHRASE)
+        self.assertTrue(vault.is_valid_envelope(bundle))
+        self.assertEqual(vault.decrypt_bytes(bundle, PASSPHRASE), b"")
+        self.assertEqual(checks.Checker([]).file("modules/creds/vault/empty.enc", bundle, own=True, systems=("linux", "macos", "windows")), [])
+
+    def test_concurrent_edits_avoid_duplicate_merge_conflict_and_preserve_ask_policy(self) -> None:
+        a = self._machine("a")
+        b = self._machine("b")
+        local_a = a.home / "shared.env"
+        local_a.write_text("KEY=v1\n", encoding="utf-8")
+        with a.env():
+            keychain.set_passphrase(a.layout, PASSPHRASE)
+            self.assertEqual(cli_main(["vault", "add", str(local_a), "--module", "creds", "--target", "shared.env", "--name", "shared"], launcher=a.layout.launcher), 0)
+        a.sync()
+        secret_a = a.layout.local / "secrets" / "shared.env"
+
+        with b.env():
+            keychain.set_passphrase(b.layout, PASSPHRASE)
+        b.sync()
+        local_b = b.layout.local / "secrets" / "shared.env"
+        self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v1\n")
+
+        # Concurrent edit under code_changes="apply": A pushes v2, then B edits to v3 and syncs.
+        secret_a.write_text("KEY=v2\n", encoding="utf-8")
+        a.sync()
+        local_b.write_text("KEY=v3\n", encoding="utf-8")
+        b.sync()
+        with b.env():
+            held_b = Held(b.layout).all()
+        self.assertEqual([(e["kind"], e.get("item_key")) for e in held_b], [("vault-conflict", "creds/shared")])
+        self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v3\n")
+        with b.env():
+            self.assertEqual(cli_main(["held", "resolve", held_b[0]["id"], "use-local"], launcher=b.layout.launcher), 0)
+        b.sync()
+        a.sync()
+        self.assertEqual(secret_a.read_text(encoding="utf-8"), "KEY=v3\n")
+
+        # Concurrent edit under code_changes="ask": B edits local to v4, A pushes v5, B syncs, applies incoming, then gets vault-conflict.
+        data_b = b.machine_data()
+        data_b["policy"]["code_changes"] = "ask"
+        b.write_machine(data_b)
+        secret_a.write_text("KEY=v5\n", encoding="utf-8")
+        a.sync()
+        local_b.write_text("KEY=v4\n", encoding="utf-8")
+        b.sync()
+        with b.env():
+            held_ask = Held(b.layout).all()
+        self.assertEqual([(e["kind"], e.get("item_key")) for e in held_ask], [("incoming", "creds/shared")])
+        self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v4\n")
+        with b.env():
+            self.assertEqual(cli_main(["held", "resolve", held_ask[0]["id"], "apply"], launcher=b.layout.launcher), 0)
+        b.sync()
+        with b.env():
+            held_after = Held(b.layout).all()
+        self.assertEqual([(e["kind"], e.get("item_key")) for e in held_after], [("vault-conflict", "creds/shared")])
+        self.assertEqual(local_b.read_text(encoding="utf-8"), "KEY=v4\n")
+
 
 if __name__ == "__main__":
     unittest.main()

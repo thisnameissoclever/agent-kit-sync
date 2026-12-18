@@ -104,9 +104,11 @@ class VaultSyncResult:
     locked: bool = False
 
 
-def _b64_exact(value, expected_len: Optional[int] = None) -> bool:
-    if not isinstance(value, str) or not value:
+def _b64_exact(value, expected_len: Optional[int] = None, *, allow_empty: bool = False) -> bool:
+    if not isinstance(value, str):
         return False
+    if not value:
+        return allow_empty and expected_len is None
     try:
         decoded = base64.b64decode(value.encode("ascii"), validate=True)
     except Exception:
@@ -132,7 +134,7 @@ def is_valid_envelope(data: bytes) -> bool:
         _b64_exact(obj.get("salt"), 16)
         and _b64_exact(obj.get("iv"), 12)
         and _b64_exact(obj.get("tag"), 16)
-        and _b64_exact(obj.get("data"))
+        and _b64_exact(obj.get("data"), allow_empty=True)
     )
 
 
@@ -203,7 +205,7 @@ def safe_target_rel(target: str) -> bool:
     parts = target.split("/")
     if any(part in ("", ".", "..") for part in parts):
         return False
-    if parts[0].lower() == ".git":
+    if any(part.lower() == ".git" for part in parts):
         return False
     return True
 
@@ -496,10 +498,12 @@ def carry_back_vault(layout: Layout, machine: Machine, modules: List[Module], in
                 }
                 continue
             new_bundle = encrypt_bytes(local_bytes, passphrase)
+            new_bundle_sha = sha256(new_bundle)
             atomic_write(bundle_path, new_bundle)
             index.vault[item.key] = {
                 "plain_sha256": local_sha,
-                "bundle_sha256": sha256(new_bundle),
+                "bundle_sha256": new_bundle_sha,
+                "carried_bundle_sha256": new_bundle_sha,
                 "target": target,
                 "repository": repository or "",
             }
@@ -526,6 +530,7 @@ def apply_vault(
     *,
     trees=None,
     carried_this_run: Optional[Set[str]] = None,
+    clear_carried: bool = True,
 ) -> VaultSyncResult:
     """Decrypt updated or missing vault bundles into present primary checkouts and local secrets."""
     result = VaultSyncResult()
@@ -604,17 +609,23 @@ def apply_vault(
         if local_sha == remote_sha:
             if root is not None:
                 _ensure_git_ignored(root, target)
-            index.vault[item.key] = {
+            entry_rec = {
                 "plain_sha256": remote_sha,
                 "bundle_sha256": bundle_sha,
                 "target": target,
                 "repository": repository or "",
             }
+            if (tree is not None or not clear_carried) and rec and rec.get("carried_bundle_sha256"):
+                entry_rec["carried_bundle_sha256"] = rec["carried_bundle_sha256"]
+            index.vault[item.key] = entry_rec
             _clear_vault_conflict(held, alerts, item.key)
             continue
 
         if rec is not None and local_sha == rec.get("plain_sha256"):
-            if carried_this_run and item.key in carried_this_run and bundle_sha != rec.get("bundle_sha256"):
+            local_carried = bool(carried_this_run and item.key in carried_this_run) or (
+                rec.get("carried_bundle_sha256") is not None and rec.get("carried_bundle_sha256") == rec.get("bundle_sha256")
+            )
+            if local_carried and bundle_sha != rec.get("bundle_sha256"):
                 entry = _hold_vault_conflict(held, alerts, item.key, target, repository, local_bytes, remote_plain)
                 result.conflicts.append(entry)
                 continue

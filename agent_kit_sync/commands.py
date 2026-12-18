@@ -1064,12 +1064,12 @@ def _vault_unlock(args, layout: Layout) -> int:
             say(f"Could not verify passphrase against {bundles[0].name}: {error}")
             return 1
     try:
-        keychain.set_passphrase(layout, passphrase, vault=args.vault)
+        used_backend = keychain.set_passphrase(layout, passphrase, vault=args.vault)
     except keychain.KeychainError as error:
         say(f"Could not store passphrase for vault '{args.vault}': {error}")
         return 1
     Alerts(layout).close("vault-passphrase")
-    say(f"Stored passphrase for vault '{args.vault}' ({keychain.backend_name(layout)}).")
+    say(f"Stored passphrase for vault '{args.vault}' ({used_backend}).")
     return 0
 
 
@@ -1198,6 +1198,12 @@ def _vault_add(args, layout: Layout) -> int:
         return 1
     manifest = root / "module.toml"
     text = manifest.read_text(encoding="utf-8")
+    try:
+        if "projects" in toml.loads(text):
+            say(f"Module {args.module} sets projects, so it holds only sections for named repositories; add vault files to another module.")
+            return 1
+    except toml.TOMLDecodeError:
+        pass
     default_name = slug(f"{repository.split('/', 1)[1]}-{target}" if repository else target)
     name = args.name or default_name
     if _name_taken(text, name):

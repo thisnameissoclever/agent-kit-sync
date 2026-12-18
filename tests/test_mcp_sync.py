@@ -160,10 +160,22 @@ class McpSyncTests(unittest.TestCase):
         self.assertFalse(out_marker.exists())
 
         (secrets_dir / "supabase.env").write_text("SUPABASE_ACCESS_TOKEN=runtime-secret-token\n", encoding="utf-8")
-        self.assertEqual(mcp_sync.run_mcp(m.layout, "tools/probe"), 0)
+        with m.env():
+            self.assertEqual(mcp_sync.run_mcp(m.layout, "tools/probe"), 0)
         captured = json.loads(out_marker.read_text(encoding="utf-8"))
         self.assertEqual(captured["tok"], "runtime-secret-token")
         self.assertEqual(captured["env"], "test-mode")
+
+    def test_codex_multiline_args_raises_alert_instead_of_crashing(self) -> None:
+        m = self._machine()
+        codex_cfg = m.home / ".codex" / "config.toml"
+        codex_cfg.write_text('[mcp_servers.supabase]\ncommand = "echo"\nargs = [\n  "one",\n  "two"\n]\n', encoding="utf-8")
+        _, rep = m.sync()
+        self.assertTrue(any("spans several lines" in e for e in rep.errors), rep.errors)
+        from agent_kit_sync.state import Alerts
+        with m.env():
+            open_keys = {al["key"] for al in Alerts(m.layout).open()}
+        self.assertIn("mcp:codex", open_keys)
 
 
 if __name__ == "__main__":

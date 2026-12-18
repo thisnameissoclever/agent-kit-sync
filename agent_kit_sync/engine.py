@@ -2088,6 +2088,9 @@ class Engine:
                     theirs = gitops.conflict_side(self.checkout, 3, path)
                     merged = self._union_manifest(ours, theirs)
                     atomic_write(target, merged)
+                elif self._is_vault_bundle_conflict(path, ours):
+                    # Concurrent vault bundle conflicts resolve cleanly via vault-conflict after decrypt.
+                    gitops.run(self.checkout, "checkout", "--theirs", "--", path)
                 else:
                     take_back.append(self._record_conflict(path, ours))
                     gitops.run(self.checkout, "checkout", "--theirs", "--", path)
@@ -2110,6 +2113,24 @@ class Engine:
                     gitops.run(self.checkout, "rm", "-q", "--", path)
                 else:
                     gitops.run(self.checkout, "rm", "-q", "--cached", "--", path, check=False)
+
+    def _is_vault_bundle_conflict(self, path: str, ours: bytes) -> bool:
+        parts = PurePosixPath(path).parts
+        if len(parts) < 3 or parts[0] != "modules" or not path.lower().endswith(".enc"):
+            return False
+        manifest = self.checkout / "modules" / parts[1] / "module.toml"
+        raw = read_or_none(manifest)
+        if raw is None:
+            return False
+        try:
+            data = toml.loads(raw.decode("utf-8"))
+        except (toml.TOMLDecodeError, UnicodeDecodeError):
+            return False
+        rel = "/".join(parts[2:])
+        if not any(isinstance(e, dict) and e.get("bundle") == rel for e in data.get("vault_files", [])):
+            return False
+        from . import vault
+        return vault.is_valid_envelope(ours)
 
     @staticmethod
     def _resolution_order(conflict: Tuple[str, str]) -> Tuple[int, str]:
@@ -2200,7 +2221,7 @@ class Engine:
             for array in tuple(table for table in ITEM_TABLES if table != "settings"):
                 for entry in old_data.get(array, []):
                     name = entry.get("name")
-                    rel = entry.get("file") or entry.get("dir") or entry.get("path")
+                    rel = entry.get("file") or entry.get("dir") or entry.get("path") or entry.get("bundle")
                     if covering is not None and rel and not (covering + "/").startswith(rel.rstrip("/") + "/"):
                         continue
                     if name and (_tables_of(array)[0], name) not in names and rel and (self.checkout / "modules" / module / rel).exists():
@@ -3093,7 +3114,7 @@ class Engine:
         self.write_cursor_rules(plan)
         self.write_antigravity_plugin(plan)
         self._write_settings(plan)
-        self._sync_vault_and_mcp(plan, effective, trees)
+        self._sync_vault_and_mcp(plan, effective, trees, incoming=incoming)
         self.index.save()
         for module in effective:
             if module.name in self.failed_modules and not any(item.key in own_edits for item in module.items):
@@ -3150,7 +3171,7 @@ class Engine:
         self.index.save()
         return True
 
-    def _sync_vault_and_mcp(self, plan: Plan, effective: List[Module], trees: Dict[str, Tree]) -> None:
+    def _sync_vault_and_mcp(self, plan: Plan, effective: List[Module], trees: Dict[str, Tree], *, incoming: bool = True) -> None:
         from . import mcp_sync, vault
         vault_res = vault.apply_vault(
             self.layout,
@@ -3162,7 +3183,12 @@ class Engine:
             self.alerts,
             trees=trees,
             carried_this_run=self._vault_carried,
+            clear_carried=incoming,
         )
+        for entry in vault_res.conflicts:
+            entry_id = entry.get("id")
+            if entry_id and entry_id not in self.report.held:
+                self.report.held.append(entry_id)
         mcp_errors = mcp_sync.sync_mcp_servers(
             self.layout,
             self.machine,

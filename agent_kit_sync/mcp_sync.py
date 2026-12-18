@@ -198,7 +198,11 @@ def run_mcp(layout: Layout, server_key: str) -> int:
     for k, v in secrets_map.items():
         child_env[str(k)] = str(v)
     args = [str(a) for a in (spec.get("args") or [])]
-    proc = processes.popen([resolved, *args], env=child_env)
+    try:
+        proc = processes.popen([resolved, *args], env=child_env)
+    except OSError as error:
+        sys.stderr.write(f"agent-kit-sync run-mcp {server_key}: could not start {resolved!r}: {error}\n")
+        return 2
 
     def _forward(_signum, _frame):
         if proc.poll() is None:
@@ -326,38 +330,45 @@ def _update_codex_toml(path: Path, layout: Layout, machine: Machine, desired: Di
     except settings.SettingsError as error:
         return f"{path}: {error}"
     updated = text
-    for name in remove_names:
-        existing = ((parsed.get("mcp_servers") or {}).get(name) or {}) if isinstance(parsed.get("mcp_servers"), dict) else {}
-        if not isinstance(existing, dict):
-            continue
-        for key in list(existing.keys()):
-            if key in MANAGED_HEADER_FIELDS or key == "enabled":
-                if key == "http_headers" and isinstance(existing.get("http_headers"), dict):
+    try:
+        for name in remove_names:
+            existing = ((parsed.get("mcp_servers") or {}).get(name) or {}) if isinstance(parsed.get("mcp_servers"), dict) else {}
+            if not isinstance(existing, dict):
+                continue
+            for key in list(existing.keys()):
+                if key in MANAGED_HEADER_FIELDS or key == "enabled":
+                    if key == "http_headers" and isinstance(existing.get("http_headers"), dict):
+                        for hk in list(existing["http_headers"].keys()):
+                            updated = settings.toml_set(updated, ["mcp_servers", name, "http_headers", hk], settings.MISSING)
+                        updated = _remove_empty_toml_table(updated, ["mcp_servers", name, "http_headers"])
+                    else:
+                        updated = settings.toml_set(updated, ["mcp_servers", name, key], settings.MISSING)
+            updated = _remove_empty_toml_table(updated, ["mcp_servers", name])
+        for name, spec in desired.items():
+            existing = ((parsed.get("mcp_servers") or {}).get(name) or {}) if isinstance(parsed.get("mcp_servers"), dict) else {}
+            if spec.transport == "stdio":
+                cmd, args = _launcher_stdio_entry(layout, machine, spec)
+                updated = settings.toml_set(updated, ["mcp_servers", name, "url"], settings.MISSING)
+                if isinstance(existing, dict) and isinstance(existing.get("http_headers"), dict):
                     for hk in list(existing["http_headers"].keys()):
                         updated = settings.toml_set(updated, ["mcp_servers", name, "http_headers", hk], settings.MISSING)
                     updated = _remove_empty_toml_table(updated, ["mcp_servers", name, "http_headers"])
-                else:
-                    updated = settings.toml_set(updated, ["mcp_servers", name, key], settings.MISSING)
-        updated = _remove_empty_toml_table(updated, ["mcp_servers", name])
-    for name, spec in desired.items():
-        if spec.transport == "stdio":
-            cmd, args = _launcher_stdio_entry(layout, machine, spec)
-            updated = settings.toml_set(updated, ["mcp_servers", name, "url"], settings.MISSING)
-            updated = settings.toml_set(updated, ["mcp_servers", name, "command"], cmd)
-            updated = settings.toml_set(updated, ["mcp_servers", name, "args"], args)
-        else:
-            updated = settings.toml_set(updated, ["mcp_servers", name, "command"], settings.MISSING)
-            updated = settings.toml_set(updated, ["mcp_servers", name, "args"], settings.MISSING)
-            updated = settings.toml_set(updated, ["mcp_servers", name, "url"], spec.url)
-            existing = ((parsed.get("mcp_servers") or {}).get(name) or {}) if isinstance(parsed.get("mcp_servers"), dict) else {}
-            old_headers = existing.get("http_headers") if isinstance(existing, dict) and isinstance(existing.get("http_headers"), dict) else {}
-            for old_hk in list(old_headers.keys()):
-                if old_hk not in spec.headers:
-                    updated = settings.toml_set(updated, ["mcp_servers", name, "http_headers", old_hk], settings.MISSING)
-            for hk, hv in sorted(spec.headers.items()):
-                updated = settings.toml_set(updated, ["mcp_servers", name, "http_headers", hk], str(hv))
-            if not spec.headers:
-                updated = _remove_empty_toml_table(updated, ["mcp_servers", name, "http_headers"])
+                updated = settings.toml_set(updated, ["mcp_servers", name, "command"], cmd)
+                updated = settings.toml_set(updated, ["mcp_servers", name, "args"], args)
+            else:
+                updated = settings.toml_set(updated, ["mcp_servers", name, "command"], settings.MISSING)
+                updated = settings.toml_set(updated, ["mcp_servers", name, "args"], settings.MISSING)
+                updated = settings.toml_set(updated, ["mcp_servers", name, "url"], spec.url)
+                old_headers = existing.get("http_headers") if isinstance(existing, dict) and isinstance(existing.get("http_headers"), dict) else {}
+                for old_hk in list(old_headers.keys()):
+                    if old_hk not in spec.headers:
+                        updated = settings.toml_set(updated, ["mcp_servers", name, "http_headers", old_hk], settings.MISSING)
+                for hk, hv in sorted(spec.headers.items()):
+                    updated = settings.toml_set(updated, ["mcp_servers", name, "http_headers", hk], str(hv))
+                if not spec.headers:
+                    updated = _remove_empty_toml_table(updated, ["mcp_servers", name, "http_headers"])
+    except settings.SettingsError as error:
+        return f"{path}: {error}"
     if updated == text:
         return None
     atomic_write(path, updated.encode("utf-8"))
