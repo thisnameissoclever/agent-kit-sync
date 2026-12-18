@@ -17,6 +17,7 @@ SECRET_PATTERNS = [
     ("private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----")),
     ("Slack token", re.compile(r"\bxox[abprs]-[A-Za-z0-9-]{10,}\b")),
     ("API key", re.compile(r"\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{32,}|AIza[0-9A-Za-z_-]{35})\b")),
+    ("Supabase token", re.compile(r"\bsbp_[A-Za-z0-9]{20,}\b")),
 ]
 USER_ROOTS = re.compile(r"(?<![\w.~-])(?:/Users/[^/\s\"'`]+|/home/[^/\s\"'`]+|[A-Za-z]:[\\/]+Users[\\/]+[^\\/\s\"'`]+)(?=[/\\\s\"'`),;:]|$)")
 DRIVE = re.compile(r"(?<![\w%$])[A-Za-z]:[\\/](?=[\w.\-])")
@@ -303,6 +304,10 @@ class Checker:
             # Binary: look for blocked terms and secrets in the printable runs only.
             text = "\n".join(re.findall(r"[\x20-\x7e]{6,}", text))
             added_lines = None
+        if PurePosixPath(path).suffix.lower() == ".enc":
+            from . import vault
+            if vault.is_valid_envelope(data):
+                return findings
         findings += self.text_findings(path, text, own=own, lines=added_lines)
         if own and systems and not binary and is_code(path, data):
             findings += portability_findings(path, text, systems, added_lines)

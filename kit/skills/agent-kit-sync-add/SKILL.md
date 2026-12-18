@@ -47,3 +47,20 @@ value = "1"
 ```
 
 Use `mode = "contains"` with a list value for a list that other software also adds to.
+
+## Encrypted credential vault and MCP servers
+
+To sync ignored secret files (`.env`, `.env.local`, signing keys, or shared credentials across machines), unlock the vault once per machine with `{{kit.cli}} vault unlock` and add a file with `{{kit.cli}} vault add PATH --module MODULE` (pass `--repository OWNER/REPO --target RELPATH` for files belonging to repositories not yet cloned locally). Repositories not cloned on a machine are skipped cleanly without creating empty directories.
+
+For cross-app MCP servers, declare `[[mcp_servers]]` in `module.toml` and reference decrypted secrets from `~/.agent-kit-sync/local/secrets/` with `secret_env`:
+
+```toml
+[[mcp_servers]]
+name = "supabase"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@supabase/mcp-server-supabase@latest"]
+secret_env = { SUPABASE_ACCESS_TOKEN = "supabase.env:SUPABASE_ACCESS_TOKEN" }
+```
+
+Managed `stdio` servers run through `{{kit.cli}} run-mcp MODULE/NAME`, injecting `secret_env` at launch time without writing plaintext credentials into agent config files.

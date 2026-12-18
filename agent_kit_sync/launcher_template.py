@@ -50,6 +50,11 @@ def main():
         # The path every hook takes: skip the command-line parser to start faster.
         from agent_kit_sync.dispatch import main as dispatch_main
         return dispatch_main(KIT, launcher, sys.argv[2], sys.argv[3])
+    if len(sys.argv) == 3 and sys.argv[1] == "run-mcp":
+        from pathlib import Path
+        from agent_kit_sync.mcp_sync import run_mcp
+        from agent_kit_sync.paths import Layout
+        return run_mcp(Layout(Path(KIT)), sys.argv[2])
     from pathlib import Path
     from agent_kit_sync.cli import main as cli_main
     return cli_main(sys.argv[1:], launcher=Path(launcher))

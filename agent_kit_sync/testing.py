@@ -18,7 +18,7 @@ LOAD_WAIT_SECONDS = 300     # The longest a timed-out test waits for the machine
 LOAD_POLL_SECONDS = 5
 TIMED_OUT = "timed-out"     # A test that ran past TEST_SECONDS twice while the load was high or unknown.
 EXIT_TIMED_OUT = 3          # What `agent-kit-sync test` exits with when no test failed and some timed out.
-HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "T3CODE_HOME")
 TEST_DETAIL_LINE_CHARS = 116
 
 
@@ -49,7 +49,15 @@ def _output_excerpt(output: Optional[bytes], *, progress: bool = False) -> str:
 
 def isolated_env(home: Path) -> dict:
     env = {k: v for k, v in os.environ.items() if k not in HOME_VARS and not k.startswith(("AGENT_KIT_SYNC", "ANTIGRAVITY_"))}
-    env.update({"HOME": str(home), "USERPROFILE": str(home), "AGENT_KIT_SYNC_TEST": "1", "AGENT_KIT_SYNC_NO_BACKGROUND": "1"})
+    env.update({
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "T3CODE_HOME": str(home / ".t3"),
+        "AGENT_KIT_SYNC_TEST": "1",
+        "AGENT_KIT_SYNC_NO_BACKGROUND": "1",
+        "AGENT_KIT_SYNC_KEYCHAIN_BACKEND": "file",
+        "AGENT_KIT_SYNC_KEYCHAIN_FILE": str(home / ".agent-kit-sync" / "state" / "test-keychain.json"),
+    })
     return env
 
 

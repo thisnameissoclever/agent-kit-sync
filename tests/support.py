@@ -20,7 +20,11 @@ from agent_kit_sync import gitops, toml  # noqa: E402
 from agent_kit_sync.engine import Engine  # noqa: E402
 from agent_kit_sync.paths import Layout  # noqa: E402
 
-HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_GEMINI_DIR", "AGENT_KIT_SYNC_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME")
+HOME_VARS = (
+    "HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_GEMINI_DIR",
+    "AGENT_KIT_SYNC_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
+    "T3CODE_HOME", "AGENT_KIT_SYNC_KEYCHAIN_BACKEND", "AGENT_KIT_SYNC_KEYCHAIN_FILE", "AGENT_KIT_SYNC_VAULT_PASSPHRASE",
+)
 IDENTITY = {"name": "Test Person", "email": "test@example.com"}
 
 
@@ -54,6 +58,9 @@ def as_home(home: Path):
             os.environ.pop(name, None)
         os.environ["HOME"] = str(home)
         os.environ["USERPROFILE"] = str(home)
+        os.environ["T3CODE_HOME"] = str(home / ".t3")
+        os.environ["AGENT_KIT_SYNC_KEYCHAIN_BACKEND"] = "file"
+        os.environ["AGENT_KIT_SYNC_KEYCHAIN_FILE"] = str(home / ".agent-kit-sync" / "state" / "test-keychain.json")
         yield
     finally:
         for name, value in saved.items():

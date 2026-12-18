@@ -9,7 +9,7 @@ from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from . import gitops, sections, toml
-from .fsutil import atomic_write, prune_empty_dirs, read_or_none, real, sha256
+from .fsutil import ChangedUnderneath, atomic_write, private_dir, prune_empty_dirs, read_or_none, real, sha256
 from .model import ConfigError, load_machine
 from .paths import Layout
 from .plan import INSTRUCTION_FILES
@@ -34,7 +34,7 @@ def resolve(layout: Layout, held_id: str, choice: str) -> int:
         print(f"{choice} is not a choice for this change. Choices: {', '.join(entry['choices'])}")
         return 2
     machine = load_machine(layout)
-    approving = choice in ("approve", "apply", "keep-and-sync", "use-this", "config-replaces-local", "local-replaces-config", "delete-everywhere", "retry")
+    approving = choice in ("approve", "apply", "keep-and-sync", "use-this", "use-local", "use-remote", "config-replaces-local", "local-replaces-config", "delete-everywhere", "retry")
     if approving and machine.policy.get("approval") == "terminal" and not _confirm_in_terminal(entry["summary"]):
         print("This machine requires approval typed in an interactive terminal outside any agent session. Run the same command there.")
         return 3
@@ -47,7 +47,8 @@ def resolve(layout: Layout, held_id: str, choice: str) -> int:
 ALERT_KEYS = {
     "edit": "held:{item_key}", "outgoing": "held:{item_key}", "setting": "setting:{setting_key}",
     "incoming": "incoming:{item_key}", "new-item": "incoming:{item_key}", "removal": "incoming:{item_key}",
-    "collision": "collision:{app}|{item_key}", "deletion": "deletions", "checkout-edit": "checkout:{path}", "edit-conflict": "edit-conflict:{item_key}",
+    "collision": "collision:{app}|{item_key}", "deletion": "deletions", "checkout-edit": "checkout:{path}",
+    "edit-conflict": "edit-conflict:{item_key}", "vault-conflict": "vault:{item_key}",
 }
 
 
@@ -61,7 +62,7 @@ def alert_key(entry: dict):
 # The choices, by kind of held change, whose handler writes in the config repo checkout.
 WRITES_CHECKOUT = {
     "edit": ("approve",), "outgoing": ("approve",), "setting": ("keep-and-sync",), "deletion": ("delete-everywhere",),
-    "merge-conflict": ("use-this",), "checkout-edit": ("use-this",),
+    "merge-conflict": ("use-this",), "checkout-edit": ("use-this",), "vault-conflict": ("use-local",),
 }
 
 
@@ -466,10 +467,74 @@ def _collision(layout, machine, index, entry, choice):
     return "Use agent-kit-sync add with the existing file to replace or merge the config repo's version, then resolve this again with config-replaces-local."
 
 
+def _vault_conflict(layout, machine, index, entry, choice):
+    from . import keychain, vault
+    from .engine import Engine
+    item_key = entry["item_key"]
+    _inv, modules = Engine(layout).load_modules()
+    module = next((m for m in modules if m.name == item_key.split("/", 1)[0]), None)
+    item = next((i for i in module.items if i.kind == "vault_file" and i.key == item_key), None) if module else None
+    if module is None or item is None:
+        return f"Vault item {item_key} is no longer in the config repo."
+    target = item.data["target"]
+    repository = item.data.get("repository")
+    vault_name = item.data.get("vault", "default")
+    root, dest, status = vault.resolve_destination(layout, machine, target, repository)
+    if status != "ok" or dest is None:
+        raise Refused(f"Target destination for {item_key} is unavailable on this machine ({status}).")
+    passphrase = keychain.get_passphrase(layout, vault=vault_name)
+    if not passphrase:
+        raise Refused(f"Vault '{vault_name}' is locked on this machine. Run `agent-kit-sync vault unlock` first.")
+    bundle_path = module.root / Path(*PurePosixPath(item.data["bundle"]).parts)
+    if choice == "use-local":
+        local_bytes = read_or_none(dest)
+        if local_bytes is None:
+            raise Refused(f"Local target {dest} does not exist.")
+        try:
+            bundle_bytes = vault.encrypt_bytes(local_bytes, passphrase)
+        except vault.VaultError as error:
+            raise Refused(str(error)) from None
+        atomic_write(bundle_path, bundle_bytes)
+        index.vault[item_key] = {
+            "plain_sha256": sha256(local_bytes),
+            "bundle_sha256": sha256(bundle_bytes),
+            "target": target,
+            "repository": repository or "",
+        }
+        return f"Encrypted the local copy of {item_key} into the vault."
+    bundle_bytes = read_or_none(bundle_path)
+    if bundle_bytes is None:
+        raise Refused(f"Encrypted bundle {bundle_path} is missing.")
+    try:
+        remote_plain = vault.decrypt_bytes(bundle_bytes, passphrase)
+    except vault.VaultError as error:
+        raise Refused(str(error)) from None
+    local_bytes = read_or_none(dest)
+    recorded_local = entry.get("local_sha256")
+    if local_bytes is not None and recorded_local and sha256(local_bytes) != recorded_local:
+        raise Refused(f"{dest} changed since this conflict was held. Save any changes first or sync again.")
+    if root is None:
+        (layout.local / "secrets").mkdir(parents=True, exist_ok=True)
+        private_dir(layout.local / "secrets")
+    elif not vault._ensure_git_ignored(root, target):
+        raise Refused(f"Could not add {target} to .git/info/exclude in {root}.")
+    try:
+        atomic_write(dest, remote_plain, mode=0o600, expect=None if local_bytes is None else sha256(local_bytes))
+    except (OSError, ChangedUnderneath) as error:
+        raise Refused(str(error)) from None
+    index.vault[item_key] = {
+        "plain_sha256": sha256(remote_plain),
+        "bundle_sha256": sha256(bundle_bytes),
+        "target": target,
+        "repository": repository or "",
+    }
+    return f"Decrypted the vault bundle for {item_key} onto {dest}."
+
+
 HANDLERS = {
     "edit": _edit, "outgoing": _edit, "setting": _setting, "incoming": _incoming, "new-item": _incoming, "removal": _incoming,
     "deletion": _deletion, "merge-conflict": _merge, "edit-conflict": _edit_conflict, "collision": _collision,
-    "checkout-edit": _checkout_edit,
+    "checkout-edit": _checkout_edit, "vault-conflict": _vault_conflict,
 }
 
 

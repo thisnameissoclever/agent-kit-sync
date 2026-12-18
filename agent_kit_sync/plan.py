@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import gitops, project_scope, render
+from .mcp_sync import MCP_APPS, McpSpec
 from .model import Inventory, Item, Machine, Module, module_applies
 from .paths import Layout, antigravity_plugin_dir, os_name
 from .tree import Tree
@@ -99,11 +100,26 @@ class HookSpec:
 
 
 @dataclass
+class VaultSpec:
+    module: str
+    name: str
+    item_key: str
+    bundle: str
+    target: str
+    repository: Optional[str] = None
+    vault: str = "default"
+    code: bool = True
+    local: bool = False
+
+
+@dataclass
 class Plan:
     copies: List[Copy] = field(default_factory=list)
     sections: List[SectionBlock] = field(default_factory=list)
     settings: List[SettingWrite] = field(default_factory=list)
     hooks: List[HookSpec] = field(default_factory=list)
+    vault_files: List[VaultSpec] = field(default_factory=list)
+    mcp_servers: List[McpSpec] = field(default_factory=list)
     skipped: Dict[str, str] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)   # modules that could not be rendered
@@ -122,6 +138,8 @@ class Plan:
         self.sections = [s for s in self.sections if s.key.split("/", 1)[0] != name]
         self.settings = [s for s in self.settings if s.item_key.split("/", 1)[0] != name]
         self.hooks = [h for h in self.hooks if h.module != name]
+        self.vault_files = [v for v in self.vault_files if v.module != name]
+        self.mcp_servers = [m for m in self.mcp_servers if m.module != name]
         self.cursor_blocks = [b for b in self.cursor_blocks if b[0] != name]
         self.antigravity_blocks = [b for b in self.antigravity_blocks if b[0] != name]
         self.scoped = [d for d in self.scoped if d.module != name]
@@ -315,7 +333,7 @@ def change_is_code(kind: str, old_files: Dict[str, FileState], new_files: Dict[s
     subagent definition, and a skill's SKILL.md, count when the parts that make them code
     differ; see markdown_code_signature. Settings are judged by `is_code_setting`, not here.
     """
-    if kind == "hook":
+    if kind in ("hook", "vault_file", "mcp_server"):
         return True
     if kind == "section":
         return False
@@ -562,13 +580,13 @@ class Planner:
             if reason is not None:
                 plan.skipped[module.name] = reason
                 continue
-            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped))
+            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.vault_files), len(plan.mcp_servers), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped))
             try:
                 self._module(plan, module, order)
             except (render.RenderError, gitops.GitError, OSError, ValueError, UnicodeDecodeError) as error:
                 # Drop whatever this module planned, so the engine keeps its previous copies. A file of a
                 # pinned or held version that Git could not read fails the module with Git's own error.
-                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.cursor_blocks[before[4]:], plan.antigravity_blocks[before[5]:], plan.scoped[before[6]:]
+                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.vault_files[before[4]:], plan.mcp_servers[before[5]:], plan.cursor_blocks[before[6]:], plan.antigravity_blocks[before[7]:], plan.scoped[before[8]:]
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)
                 plan.skipped[module.name] = f"error: {error}"
@@ -627,6 +645,10 @@ class Planner:
                 self._file(plan, module, item, tree)
             elif item.kind == "setting":
                 self._setting(plan, module, item)
+            elif item.kind == "vault_file":
+                self._vault_file(plan, module, item)
+            elif item.kind == "mcp_server":
+                self._mcp_server(plan, module, item)
 
     def _values(self, module: Module, app: str) -> render.Values:
         return values_for(self.layout, self.machine, module.name, app, self.hook_commands)
@@ -831,4 +853,37 @@ class Planner:
         plan.settings.append(SettingWrite(
             app=app, key=item.data["key"], item_key=item.key, value=item.data["value"],
             mode=item.data.get("mode", "set"), code=is_code_setting(app, item.data["key"]), local=module.local,
+        ))
+
+    def _vault_file(self, plan: Plan, module: Module, item: Item) -> None:
+        if module.local:
+            return
+        plan.vault_files.append(VaultSpec(
+            module=module.name,
+            name=item.name,
+            item_key=item.key,
+            bundle=item.data["bundle"],
+            target=item.data["target"],
+            repository=item.data.get("repository"),
+            vault=item.data.get("vault", "default"),
+            code=True,
+            local=module.local,
+        ))
+
+    def _mcp_server(self, plan: Plan, module: Module, item: Item) -> None:
+        apps = [a for a in item.data.get("apps", MCP_APPS) if a in MCP_APPS]
+        plan.mcp_servers.append(McpSpec(
+            name=item.name,
+            item_key=item.key,
+            module=module.name,
+            transport=item.data["transport"],
+            command=str(item.data.get("command", "")),
+            args=[str(a) for a in item.data.get("args", [])],
+            env={str(k): str(v) for k, v in dict(item.data.get("env", {})).items()},
+            secret_env={str(k): str(v) for k, v in dict(item.data.get("secret_env", {})).items()},
+            url=str(item.data.get("url", "")),
+            headers={str(k): str(v) for k, v in dict(item.data.get("headers", {})).items()},
+            apps=apps,
+            code=True,
+            local=module.local,
         ))
