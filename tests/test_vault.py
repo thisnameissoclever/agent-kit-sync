@@ -551,6 +551,77 @@ class VaultTests(unittest.TestCase):
             self.assertEqual(keychain.get_passphrase(b.layout), PASSPHRASE)
             self.assertNotIn("vault-passphrase", {al["key"] for al in Alerts(b.layout).open()})
 
+    def test_vault_rekey_rotates_all_bundles_and_invalidates_old_passphrase(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+        from agent_kit_sync import commands
+
+        new_pass = "rotated-user-passphrase-999"
+        a = self._machine("a")
+        b = self._machine("b")
+        s1 = a.home / "one.env"
+        s2 = a.home / "two.env"
+        s1.write_bytes(b"ONE=alpha\n")
+        s2.write_bytes(b"TWO=beta\n")
+        with a.env():
+            keychain.set_passphrase(a.layout, PASSPHRASE)
+            self.assertEqual(cli_main(["vault", "add", str(s1), "--module", "creds", "--target", "one.env", "--name", "one"], launcher=a.layout.launcher), 0)
+            self.assertEqual(cli_main(["vault", "add", str(s2), "--module", "creds", "--target", "two.env", "--name", "two"], launcher=a.layout.launcher), 0)
+        a.sync()
+
+        # Rekey fails cleanly while locked
+        with b.env(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "rekey", "--gui"], launcher=b.layout.launcher), 1)
+
+        # Cancel leaves old passphrase and bundles untouched
+        with a.env(), mock.patch.object(commands, "_prompt_gui_passphrase", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "rekey", "--gui"], launcher=a.layout.launcher), 2)
+            self.assertEqual(keychain.get_passphrase(a.layout), PASSPHRASE)
+
+        # Short passphrase (<8 chars) is rejected before touching any bundle or keychain
+        mod_vault = a.layout.config / "modules" / "creds" / "vault"
+        orig_one = (mod_vault / "one.enc").read_bytes()
+        with a.env(), mock.patch.object(commands, "_prompt_gui_passphrase", return_value="short"), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "rekey", "--gui"], launcher=a.layout.launcher), 1)
+            self.assertEqual(keychain.get_passphrase(a.layout), PASSPHRASE)
+        self.assertEqual((mod_vault / "one.enc").read_bytes(), orig_one)
+
+        # AGENT_KIT_SYNC_VAULT_PASSPHRASE is never silently reused as the new passphrase
+        import os
+        with a.env(), mock.patch.dict(os.environ, {"AGENT_KIT_SYNC_VAULT_PASSPHRASE": PASSPHRASE}), mock.patch("sys.stdin", io.StringIO("")), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "rekey"], launcher=a.layout.launcher), 2)
+
+        # Keychain write failure rolls back all modified bundles cleanly
+        with a.env(), mock.patch.object(commands, "_prompt_gui_passphrase", return_value=new_pass), mock.patch.object(keychain, "set_passphrase", side_effect=keychain.KeychainError("simulated failure")), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "rekey", "--gui"], launcher=a.layout.launcher), 1)
+        self.assertEqual((mod_vault / "one.enc").read_bytes(), orig_one)
+        self.assertEqual(vault.decrypt_bytes((mod_vault / "one.enc").read_bytes(), PASSPHRASE), b"ONE=alpha\n")
+
+        # Successful rekey rotates both bundles, updates keychain, never prints either passphrase
+        out = io.StringIO()
+        with a.env(), mock.patch.object(commands, "_prompt_gui_passphrase", return_value=new_pass), contextlib.redirect_stdout(out):
+            self.assertEqual(cli_main(["vault", "rekey", "--gui"], launcher=a.layout.launcher), 0)
+            self.assertEqual(keychain.get_passphrase(a.layout), new_pass)
+        self.assertNotIn(PASSPHRASE, out.getvalue())
+        self.assertNotIn(new_pass, out.getvalue())
+
+        for name, expected in (("one", b"ONE=alpha\n"), ("two", b"TWO=beta\n")):
+            bundle = (mod_vault / f"{name}.enc").read_bytes()
+            with self.assertRaises(vault.VaultAuthError):
+                vault.decrypt_bytes(bundle, PASSPHRASE)
+            self.assertEqual(vault.decrypt_bytes(bundle, new_pass), expected)
+
+        # Sync pushes rotated bundles; machine B unlocks with new passphrase and decrypts both
+        a.sync()
+        b.sync()
+        with b.env():
+            keychain.set_passphrase(b.layout, new_pass)
+        _, rep_b = b.sync()
+        self.assertEqual(rep_b.errors, [])
+        self.assertEqual((b.layout.local / "secrets" / "one.env").read_text(encoding="utf-8"), "ONE=alpha\n")
+        self.assertEqual((b.layout.local / "secrets" / "two.env").read_text(encoding="utf-8"), "TWO=beta\n")
+
 
 if __name__ == "__main__":
     unittest.main()
