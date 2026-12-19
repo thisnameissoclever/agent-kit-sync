@@ -350,6 +350,207 @@ class VaultTests(unittest.TestCase):
         self.assertEqual((checkout_b / ".env.local").read_text(encoding="utf-8"), "CUSTOM_DIR=ok\n")
         self.assertFalse((Path(b.machine_data()["projects"]) / "sample-app").exists())
 
+    def test_passphrase_alert_is_not_waiting(self) -> None:
+        a = self._machine("a")
+        local_secret = a.home / "token.env"
+        local_secret.write_text("TOKEN=supersecret\n", encoding="utf-8")
+        with a.env():
+            keychain.set_passphrase(a.layout, PASSPHRASE)
+            self.assertEqual(cli_main(["vault", "add", str(local_secret), "--module", "creds", "--target", "token.env", "--name", "tok"], launcher=a.layout.launcher), 0)
+        a.sync()
+
+        b = self._machine("b")
+        b.sync()
+        with b.env():
+            alerts = [al for al in Alerts(b.layout).open() if al["key"] == "vault-passphrase"]
+        self.assertEqual(len(alerts), 1)
+        self.assertFalse(alerts[0].get("waiting", False))
+
+    def test_vault_enroll_end_to_end_and_error_cases(self) -> None:
+        import contextlib
+        import io
+        a = self._machine("a")
+        b = self._machine("b")
+        local_secret = a.home / "token.env"
+        local_secret.write_text("API_SECRET=enroll-check-value\n", encoding="utf-8")
+        with a.env():
+            keychain.set_passphrase(a.layout, PASSPHRASE)
+            self.assertEqual(cli_main(["vault", "add", str(local_secret), "--module", "creds", "--target", "token.env", "--name", "tok"], launcher=a.layout.launcher), 0)
+        a.sync()
+        b.sync()
+
+        # Init ephemeral keypair on locked machine B
+        out_init = io.StringIO()
+        with b.env(), contextlib.redirect_stdout(out_init):
+            code = cli_main(["vault", "enroll", "--init"], launcher=b.layout.launcher)
+        self.assertEqual(code, 0)
+        pub_token = out_init.getvalue().strip()
+        self.assertTrue(pub_token.startswith(vault.ENROLL_PUB_PREFIX))
+        self.assertNotIn(PASSPHRASE, pub_token)
+        key_file = vault.enroll_key_path(b.layout, "default")
+        self.assertTrue(key_file.is_file())
+
+        # Seal on unlocked machine A
+        out_seal = io.StringIO()
+        with a.env(), contextlib.redirect_stdout(out_seal):
+            code = cli_main(["vault", "enroll", "--seal", pub_token], launcher=a.layout.launcher)
+        self.assertEqual(code, 0)
+        box_token = out_seal.getvalue().strip()
+        self.assertTrue(box_token.startswith(vault.ENROLL_BOX_PREFIX))
+        self.assertNotIn(PASSPHRASE, box_token)
+
+        # Tampered ciphertext fails cleanly without storing or deleting the key
+        bad_raw = bytearray(base64.b64decode(box_token[len(vault.ENROLL_BOX_PREFIX):]))
+        bad_raw[0] ^= 0xFF
+        bad_box = vault.ENROLL_BOX_PREFIX + base64.b64encode(bytes(bad_raw)).decode("ascii")
+        out_bad = io.StringIO()
+        with b.env(), contextlib.redirect_stdout(out_bad):
+            code = cli_main(["vault", "enroll", "--complete", bad_box], launcher=b.layout.launcher)
+        self.assertNotEqual(code, 0)
+        with b.env():
+            self.assertIsNone(keychain.get_passphrase(b.layout))
+        self.assertTrue(key_file.is_file())
+
+        # Wrong passphrase sealed against an existing bundle fails verification and stores nothing
+        wrong_box = vault.enroll_seal(pub_token, "wrong-passphrase-abc")
+        out_wrong = io.StringIO()
+        with b.env(), contextlib.redirect_stdout(out_wrong):
+            code = cli_main(["vault", "enroll", "--complete", wrong_box], launcher=b.layout.launcher)
+        self.assertEqual(code, 1)
+        self.assertNotIn("wrong-passphrase-abc", out_wrong.getvalue())
+        with b.env():
+            self.assertIsNone(keychain.get_passphrase(b.layout))
+
+        # Valid sealed token unlocks B, deletes ephemeral key, closes alert, and syncs secret
+        out_done = io.StringIO()
+        with b.env(), contextlib.redirect_stdout(out_done):
+            code = cli_main(["vault", "enroll", "--complete", box_token], launcher=b.layout.launcher)
+        self.assertEqual(code, 0)
+        self.assertNotIn(PASSPHRASE, out_done.getvalue())
+        self.assertFalse(key_file.exists())
+        with b.env():
+            self.assertEqual(keychain.get_passphrase(b.layout), PASSPHRASE)
+            self.assertNotIn("vault-passphrase", {al["key"] for al in Alerts(b.layout).open()})
+        _, rep_b = b.sync()
+        self.assertEqual(rep_b.errors, [])
+        self.assertEqual((b.layout.local / "secrets" / "token.env").read_text(encoding="utf-8"), "API_SECRET=enroll-check-value\n")
+
+        # Cancel removes pending ephemeral key
+        with b.env(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "enroll", "--init"], launcher=b.layout.launcher), 0)
+        self.assertTrue(key_file.is_file())
+        with b.env(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "enroll", "--cancel"], launcher=b.layout.launcher), 0)
+        self.assertFalse(key_file.exists())
+
+    def test_gui_passphrase_prompt_cross_platform(self) -> None:
+        from unittest import mock
+        import subprocess
+        from agent_kit_sync import commands
+
+        fake_ok = subprocess.CompletedProcess(args=[], returncode=0, stdout=b"gui-secret-42\n", stderr=b"")
+        fake_cancel = subprocess.CompletedProcess(args=[], returncode=1, stdout=b"", stderr=b"")
+
+        # macOS (osascript)
+        with mock.patch.object(commands.sys, "platform", "darwin"), \
+                mock.patch.object(commands.shutil, "which", return_value="/usr/bin/osascript"), \
+                mock.patch.object(commands.processes, "run", return_value=fake_ok) as mrun:
+            self.assertEqual(commands._prompt_gui_passphrase("default", confirm=False), "gui-secret-42")
+            self.assertEqual(mrun.call_args[0][0][0], "osascript")
+            self.assertIn("with hidden answer", mrun.call_args[0][0][2])
+
+        # Windows (powershell.exe WinForms)
+        with mock.patch.object(commands.sys, "platform", "win32"), \
+                mock.patch.object(commands.shutil, "which", return_value="C:\\Windows\\powershell.exe"), \
+                mock.patch.object(commands.processes, "run", return_value=fake_ok) as mrun:
+            self.assertEqual(commands._prompt_gui_passphrase("default", confirm=False), "gui-secret-42")
+            cmd = mrun.call_args[0][0]
+            self.assertIn("-WindowStyle", cmd)
+            self.assertIn("Hidden", cmd)
+            self.assertIn("UseSystemPasswordChar", cmd[-1])
+
+        # Linux (zenity)
+        with mock.patch.object(commands.sys, "platform", "linux"), \
+                mock.patch.object(commands.shutil, "which", side_effect=lambda name: "/usr/bin/zenity" if name == "zenity" else None), \
+                mock.patch.object(commands.processes, "run", return_value=fake_ok) as mrun:
+            self.assertEqual(commands._prompt_gui_passphrase("default", confirm=False), "gui-secret-42")
+            self.assertEqual(mrun.call_args[0][0][:2], ["zenity", "--password"])
+
+        # Cancel returns None
+        with mock.patch.object(commands.sys, "platform", "darwin"), \
+                mock.patch.object(commands.shutil, "which", return_value="/usr/bin/osascript"), \
+                mock.patch.object(commands.processes, "run", return_value=fake_cancel):
+            self.assertIsNone(commands._prompt_gui_passphrase("default", confirm=False))
+
+        # Linux kdialog fallback and timeout handling
+        with mock.patch.object(commands.sys, "platform", "linux"), \
+                mock.patch.object(commands.shutil, "which", side_effect=lambda name: "/usr/bin/kdialog" if name == "kdialog" else None), \
+                mock.patch.object(commands.processes, "run", return_value=fake_ok) as mrun:
+            self.assertEqual(commands._prompt_gui_passphrase("default", confirm=False), "gui-secret-42")
+            self.assertEqual(mrun.call_args[0][0][0], "kdialog")
+
+        with mock.patch.object(commands.sys, "platform", "linux"), \
+                mock.patch.object(commands.shutil, "which", side_effect=lambda name: "/usr/bin/zenity" if name == "zenity" else None), \
+                mock.patch.object(commands.processes, "run", side_effect=subprocess.TimeoutExpired(cmd="zenity", timeout=180)):
+            self.assertIsNone(commands._prompt_gui_passphrase("default", confirm=False))
+
+        # Confirm mismatch returns None
+        with mock.patch.object(commands, "_prompt_gui_passphrase_once", side_effect=["first", "second"]):
+            self.assertIsNone(commands._prompt_gui_passphrase("default", confirm=True))
+
+    def test_enroll_edge_cases_and_gui_unlock_cli_and_alert_surface(self) -> None:
+        import contextlib
+        import io
+        from unittest import mock
+        from agent_kit_sync import commands, dispatch
+
+        a = self._machine("a")
+        b = self._machine("b")
+        local_secret = a.home / "token.env"
+        local_secret.write_text("TOKEN=edge-check\n", encoding="utf-8")
+        with a.env():
+            keychain.set_passphrase(a.layout, PASSPHRASE)
+            self.assertEqual(cli_main(["vault", "add", str(local_secret), "--module", "creds", "--target", "token.env", "--name", "tok"], launcher=a.layout.launcher), 0)
+        a.sync()
+        b.sync()
+
+        # Alert command is read-only `agent-kit-sync status` and surfaced in dispatch.unseen_alerts
+        with b.env():
+            unseen = dispatch.unseen_alerts(str(b.layout.state), "test-session")
+            va = [al for al in unseen if al["key"] == "vault-passphrase"]
+            self.assertEqual(len(va), 1)
+            self.assertEqual(va[0]["command"], "agent-kit-sync status")
+
+        # enroll --seal while locked fails cleanly
+        with b.env(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "enroll", "--seal", "aks-enroll-pub-v1:AAAA"], launcher=b.layout.launcher), 1)
+
+        # enroll --seal with malformed token fails cleanly
+        with a.env(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "enroll", "--seal", "bad-token"], launcher=a.layout.launcher), 1)
+
+        # enroll --complete without pending --init fails cleanly
+        with b.env(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "enroll", "--complete", "aks-enroll-box-v1:AAAA"], launcher=b.layout.launcher), 1)
+
+        # Tampered box_token raises VaultError (not misleading VaultAuthError)
+        pub = vault.enroll_init(b.layout, "default")
+        box = vault.enroll_seal(pub, PASSPHRASE)
+        tampered = bytearray(base64.b64decode(box[len(vault.ENROLL_BOX_PREFIX):]))
+        tampered[0] ^= 0xFF
+        bad_box = vault.ENROLL_BOX_PREFIX + base64.b64encode(bytes(tampered)).decode("ascii")
+        with self.assertRaises(vault.VaultError) as ctx:
+            vault.enroll_open(b.layout, bad_box, "default")
+        self.assertNotIsInstance(ctx.exception, vault.VaultAuthError)
+
+        # CLI `vault unlock --gui` stores passphrase and closes alert; cancel returns 2
+        with b.env(), mock.patch.object(commands, "_prompt_gui_passphrase", return_value=None), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "unlock", "--gui"], launcher=b.layout.launcher), 2)
+        with b.env(), mock.patch.object(commands, "_prompt_gui_passphrase", return_value=PASSPHRASE), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli_main(["vault", "unlock", "--gui"], launcher=b.layout.launcher), 0)
+            self.assertEqual(keychain.get_passphrase(b.layout), PASSPHRASE)
+            self.assertNotIn("vault-passphrase", {al["key"] for al in Alerts(b.layout).open()})
+
 
 if __name__ == "__main__":
     unittest.main()

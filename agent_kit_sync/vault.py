@@ -30,13 +30,14 @@ ENVELOPE_KEYS = frozenset({"v", "cipher", "kdf", "N", "r", "p", "salt", "iv", "t
 MAX_DOTENV_PARSE = 1024 * 1024
 
 _NODE_CRYPTO_SCRIPT = r"""
-const { createCipheriv, createDecipheriv, randomBytes, scryptSync } = require('node:crypto');
+const { constants, createCipheriv, createDecipheriv, generateKeyPairSync, privateDecrypt, publicEncrypt, randomBytes, scryptSync } = require('node:crypto');
 let raw = '';
 process.stdin.setEncoding('utf8');
 process.stdin.on('data', (chunk) => { raw += chunk; });
 process.stdin.on('end', () => {
+  let req = null;
   try {
-    const req = JSON.parse(raw);
+    req = JSON.parse(raw);
     const pass = Buffer.from(String(req.passphrase || ''), 'utf8');
     if (req.op === 'encrypt') {
       const plain = Buffer.from(req.data_b64 || '', 'base64');
@@ -74,16 +75,47 @@ process.stdin.on('end', () => {
       decipher.setAuthTag(tag);
       const plain = Buffer.concat([decipher.update(data), decipher.final()]);
       process.stdout.write(JSON.stringify({ ok: true, data_b64: plain.toString('base64') }));
+    } else if (req.op === 'enroll_keygen') {
+      const { publicKey, privateKey } = generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: 'spki', format: 'pem' },
+        privateKeyEncoding: { type: 'pkcs8', format: 'pem' },
+      });
+      process.stdout.write(JSON.stringify({ ok: true, public_pem: publicKey, private_pem: privateKey }));
+    } else if (req.op === 'enroll_seal') {
+      const pub = String(req.public_pem || '');
+      const secret = Buffer.from(String(req.secret || ''), 'utf8');
+      const sealed = publicEncrypt(
+        { key: pub, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+        secret
+      );
+      process.stdout.write(JSON.stringify({ ok: true, box_b64: sealed.toString('base64') }));
+    } else if (req.op === 'enroll_open') {
+      const priv = String(req.private_pem || '');
+      const box = Buffer.from(String(req.box_b64 || ''), 'base64');
+      const opened = privateDecrypt(
+        { key: priv, padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: 'sha256' },
+        box
+      );
+      process.stdout.write(JSON.stringify({ ok: true, secret: opened.toString('utf8') }));
     } else {
       process.stdout.write(JSON.stringify({ ok: false, code: 'op', error: 'Unknown vault operation.' }));
     }
   } catch (err) {
     const msg = err && err.message ? String(err.message) : 'Vault crypto failed.';
+    if (req && (req.op === 'enroll_open' || req.op === 'enroll_seal')) {
+      process.stdout.write(JSON.stringify({ ok: false, code: 'enroll_error', error: msg }));
+      return;
+    }
     const code = /unable to authenticate|unsupported state|auth/i.test(msg) ? 'auth' : 'crypto';
     process.stdout.write(JSON.stringify({ ok: false, code, error: msg }));
   }
 });
 """.strip()
+
+ENROLL_PUB_PREFIX = "aks-enroll-pub-v1:"
+ENROLL_BOX_PREFIX = "aks-enroll-box-v1:"
+_VAULT_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 
 
 class VaultError(Exception):
@@ -163,6 +195,8 @@ def _run_node_crypto(payload: dict) -> dict:
     if not out.get("ok"):
         if out.get("code") == "auth":
             raise VaultAuthError("Decryption failed: wrong vault passphrase or corrupted bundle.")
+        if out.get("code") == "enroll_error":
+            raise VaultError(f"Enrollment failed: {out.get('error') or 'invalid key or corrupted enrollment token.'}")
         raise VaultError(out.get("error") or "Vault cryptographic operation failed.")
     return out
 
@@ -191,6 +225,76 @@ def decrypt_bytes(bundle: bytes, passphrase: str) -> bytes:
         "bundle_b64": base64.b64encode(bundle).decode("ascii"),
     })
     return base64.b64decode(out["data_b64"].encode("ascii"))
+
+
+# ---------------------------------------------------------------- ephemeral key enrollment
+
+
+def enroll_key_path(layout: Layout, vault_name: str = "default") -> Path:
+    if not vault_name or not _VAULT_NAME_RE.fullmatch(vault_name):
+        raise VaultError(f"Invalid vault name {vault_name!r}.")
+    return layout.local / f"vault-enroll-{vault_name}.pem"
+
+
+def enroll_init(layout: Layout, vault_name: str = "default") -> str:
+    """Generate an ephemeral RSA-2048 keypair, save the private key locally, and return the public token."""
+    key_path = enroll_key_path(layout, vault_name)
+    out = _run_node_crypto({"op": "enroll_keygen"})
+    public_pem = out.get("public_pem")
+    private_pem = out.get("private_pem")
+    if not isinstance(public_pem, str) or not isinstance(private_pem, str):
+        raise VaultError("Vault crypto helper did not return an enrollment keypair.")
+    layout.local.mkdir(parents=True, exist_ok=True)
+    private_dir(layout.local)
+    atomic_write(key_path, private_pem.encode("utf-8"), mode=0o600)
+    return ENROLL_PUB_PREFIX + base64.b64encode(public_pem.encode("utf-8")).decode("ascii")
+
+
+def enroll_seal(public_token: str, passphrase: str) -> str:
+    """Encrypt `passphrase` to another machine's ephemeral enrollment public token using RSA-OAEP-SHA256."""
+    if not passphrase:
+        raise VaultError("Vault passphrase must not be empty.")
+    token = (public_token or "").strip()
+    if not token.startswith(ENROLL_PUB_PREFIX):
+        raise VaultError(f"Invalid enrollment public token; expected prefix {ENROLL_PUB_PREFIX}.")
+    b64_part = token[len(ENROLL_PUB_PREFIX):].strip()
+    try:
+        public_pem = base64.b64decode(b64_part.encode("ascii"), validate=True).decode("utf-8")
+    except Exception:
+        raise VaultError("Enrollment public token is not valid base64 UTF-8.") from None
+    out = _run_node_crypto({"op": "enroll_seal", "public_pem": public_pem, "secret": passphrase})
+    box_b64 = out.get("box_b64")
+    if not isinstance(box_b64, str) or not box_b64:
+        raise VaultError("Vault crypto helper did not return a sealed enrollment token.")
+    return ENROLL_BOX_PREFIX + box_b64
+
+
+def enroll_open(layout: Layout, box_token: str, vault_name: str = "default") -> str:
+    """Decrypt a sealed enrollment token using this machine's pending ephemeral private key."""
+    key_path = enroll_key_path(layout, vault_name)
+    token = (box_token or "").strip()
+    if not token.startswith(ENROLL_BOX_PREFIX):
+        raise VaultError(f"Invalid sealed enrollment token; expected prefix {ENROLL_BOX_PREFIX}.")
+    box_b64 = token[len(ENROLL_BOX_PREFIX):].strip()
+    if not _b64_exact(box_b64):
+        raise VaultError("Sealed enrollment token is not valid base64.")
+    private_bytes = read_or_none(key_path)
+    if private_bytes is None:
+        raise VaultError(f"No pending enrollment key for vault '{vault_name}'. Run `agent-kit-sync vault enroll --init` first.")
+    try:
+        private_pem = private_bytes.decode("utf-8")
+    except UnicodeDecodeError:
+        raise VaultError(f"Pending enrollment key for vault '{vault_name}' is corrupted.") from None
+    out = _run_node_crypto({"op": "enroll_open", "private_pem": private_pem, "box_b64": box_b64})
+    secret = out.get("secret")
+    if not isinstance(secret, str) or not secret:
+        raise VaultError("Vault crypto helper returned an empty enrollment secret.")
+    return secret
+
+
+def enroll_clear_key(layout: Layout, vault_name: str = "default") -> None:
+    """Remove any pending ephemeral enrollment private key for `vault_name`."""
+    enroll_key_path(layout, vault_name).unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- destinations & Git safety
@@ -404,7 +508,7 @@ def safe_diff_summary(target: str, local_bytes: bytes, remote_bytes: bytes) -> s
 
 
 def _passphrase_alert(alerts, message: str) -> None:
-    alerts.raise_("vault-passphrase", message, "agent-kit-sync vault unlock", waiting=True)
+    alerts.raise_("vault-passphrase", message, "agent-kit-sync status", waiting=False)
 
 
 def _clear_vault_conflict(held, alerts, item_key: str) -> None:
@@ -499,7 +603,7 @@ def carry_back_vault(layout: Layout, machine: Machine, modules: List[Module], in
         passphrase = passphrases[vault_name]
         if not passphrase:
             result.locked = True
-            _passphrase_alert(alerts, f"Encrypted vault items cannot sync until vault '{vault_name}' is unlocked on this machine. Run `agent-kit-sync vault unlock`.")
+            _passphrase_alert(alerts, f"Encrypted vault items cannot sync until vault '{vault_name}' is unlocked on this machine. Unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
             continue
         try:
             current_plain = decrypt_bytes(bundle_bytes, passphrase)
@@ -526,7 +630,7 @@ def carry_back_vault(layout: Layout, machine: Machine, modules: List[Module], in
             _clear_vault_conflict(held, alerts, item.key)
         except VaultAuthError as error:
             result.errors.append(f"{item.key}: {error}")
-            _passphrase_alert(alerts, f"Vault '{vault_name}' failed authentication. Run `agent-kit-sync vault unlock` to enter the current passphrase.")
+            _passphrase_alert(alerts, f"Vault '{vault_name}' failed authentication. Re-unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
         except VaultError as error:
             result.errors.append(f"{item.key}: {error}")
     if auth_ok and not result.locked and not result.errors:
@@ -580,7 +684,7 @@ def apply_vault(
         passphrase = passphrases[vault_name]
         if not passphrase:
             result.locked = True
-            _passphrase_alert(alerts, f"Encrypted vault items cannot sync until vault '{vault_name}' is unlocked on this machine. Run `agent-kit-sync vault unlock`.")
+            _passphrase_alert(alerts, f"Encrypted vault items cannot sync until vault '{vault_name}' is unlocked on this machine. Unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
             continue
         try:
             remote_plain = decrypt_bytes(bundle_bytes, passphrase)
@@ -588,7 +692,7 @@ def apply_vault(
         except VaultAuthError as error:
             auth_failed = True
             result.errors.append(f"{item.key}: {error}")
-            _passphrase_alert(alerts, f"Vault '{vault_name}' failed authentication. Run `agent-kit-sync vault unlock` to update this machine's passphrase.")
+            _passphrase_alert(alerts, f"Vault '{vault_name}' failed authentication. Re-unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
             continue
         except VaultError as error:
             result.errors.append(f"{item.key}: {error}")

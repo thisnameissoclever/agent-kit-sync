@@ -1012,15 +1012,107 @@ def _not_pushed(layout: Layout, machine) -> Optional[str]:
 # ---------------------------------------------------------------- vault
 
 
+def _run_gui_prompt(argv: List[str], *, cancel_code: int, cancel_text: str = "") -> Optional[str]:
+    """Run a native GUI prompt helper safely, returning None on cancel, timeout, or launch error."""
+    from . import processes
+    try:
+        result = processes.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+    except subprocess.TimeoutExpired:
+        say("Native password prompt timed out.")
+        return None
+    except OSError as error:
+        say(f"Could not launch native password prompt: {error}")
+        return None
+    if result.returncode != 0:
+        err = result.stderr.decode("utf-8", "replace").strip()
+        is_cancel = result.returncode == cancel_code or (cancel_text and cancel_text.lower() in err.lower())
+        if not is_cancel and err:
+            say(f"Native password prompt failed: {err}")
+        return None
+    return result.stdout.decode("utf-8", "replace").rstrip("\r\n") or None
+
+
+def _prompt_gui_passphrase_once(title: str, message: str) -> Optional[str]:
+    """Open a native masked password dialog without requiring a terminal. Returns None if cancelled or unavailable."""
+    if sys.platform == "darwin":
+        if shutil.which("osascript") is None:
+            say("Native password prompt (osascript) is unavailable on this machine.")
+            return None
+        esc_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        esc_msg = message.replace("\\", "\\\\").replace('"', '\\"')
+        script = f'text returned of (display dialog "{esc_msg}" with title "{esc_title}" default answer "" with hidden answer)'
+        return _run_gui_prompt(["osascript", "-e", script], cancel_code=-128, cancel_text="user canceled")
+    if sys.platform.startswith("win"):
+        ps = shutil.which("powershell.exe") or shutil.which("powershell")
+        if ps is None:
+            say("Native password prompt (PowerShell) is unavailable on this machine.")
+            return None
+        # Escape single quotes for PowerShell single-quoted string literals.
+        esc_title = title.replace("'", "''")
+        esc_msg = message.replace("'", "''")
+        ps_script = (
+            "Add-Type -AssemblyName System.Windows.Forms; "
+            "Add-Type -AssemblyName System.Drawing; "
+            "$f = New-Object System.Windows.Forms.Form; "
+            f"$f.Text = '{esc_title}'; "
+            "$f.Width = 420; $f.Height = 180; "
+            "$f.StartPosition = 'CenterScreen'; "
+            "$f.FormBorderStyle = 'FixedDialog'; "
+            "$f.MaximizeBox = $false; $f.MinimizeBox = $false; "
+            "$f.TopMost = $true; "
+            "$lbl = New-Object System.Windows.Forms.Label; "
+            f"$lbl.Text = '{esc_msg}'; "
+            "$lbl.Left = 16; $lbl.Top = 16; $lbl.Width = 372; $lbl.Height = 40; "
+            "$tb = New-Object System.Windows.Forms.TextBox; "
+            "$tb.Left = 16; $tb.Top = 60; $tb.Width = 372; "
+            "$tb.UseSystemPasswordChar = $true; "
+            "$ok = New-Object System.Windows.Forms.Button; "
+            "$ok.Text = 'Unlock'; $ok.Left = 224; $ok.Top = 96; $ok.Width = 78; "
+            "$ok.DialogResult = [System.Windows.Forms.DialogResult]::OK; "
+            "$cancel = New-Object System.Windows.Forms.Button; "
+            "$cancel.Text = 'Cancel'; $cancel.Left = 310; $cancel.Top = 96; $cancel.Width = 78; "
+            "$cancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel; "
+            "$f.Controls.AddRange(@($lbl, $tb, $ok, $cancel)); "
+            "$f.AcceptButton = $ok; $f.CancelButton = $cancel; "
+            "$f.Add_Shown({ $f.Activate(); $tb.Focus() }); "
+            "if ($f.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { "
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+            "[Console]::Out.Write($tb.Text) "
+            "} else { exit 2 }"
+        )
+        return _run_gui_prompt([ps, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", ps_script], cancel_code=2)
+    if shutil.which("zenity"):
+        return _run_gui_prompt(["zenity", "--password", f"--title={message}"], cancel_code=1)
+    if shutil.which("kdialog"):
+        return _run_gui_prompt(["kdialog", "--title", title, "--password", message], cancel_code=1)
+    say("No native password prompt helper found (tried osascript, PowerShell, zenity, kdialog).")
+    return None
+
+
+def _prompt_gui_passphrase(vault_name: str, *, confirm: bool = False) -> Optional[str]:
+    title = f"Unlock vault '{vault_name}'"
+    first = _prompt_gui_passphrase_once(title, f"Enter passphrase for agent-kit-sync vault '{vault_name}':")
+    if not first:
+        return None
+    if confirm:
+        second = _prompt_gui_passphrase_once(title, f"Confirm passphrase for agent-kit-sync vault '{vault_name}':")
+        if first != second:
+            say("Passphrases do not match.")
+            return None
+    return first
+
+
 def _read_passphrase(args, *, confirm: bool = False) -> Optional[str]:
     if getattr(args, "passphrase_stdin", False):
         line = sys.stdin.readline().rstrip("\r\n")
         return line or None
+    if getattr(args, "gui", False):
+        return _prompt_gui_passphrase(args.vault, confirm=confirm)
     env_val = os.environ.get("AGENT_KIT_SYNC_VAULT_PASSPHRASE")
     if env_val:
         return env_val
     if not sys.stdin.isatty():
-        say("Passphrase required. Run interactively in a terminal or pass --passphrase-stdin.")
+        say("Passphrase required. Use --gui for a native password dialog, --passphrase-stdin, or `vault enroll` from an unlocked machine.")
         return None
     import getpass
     first = getpass.getpass(f"Passphrase for vault '{args.vault}': ")
@@ -1035,34 +1127,46 @@ def _read_passphrase(args, *, confirm: bool = False) -> Optional[str]:
     return first
 
 
-def _vault_unlock(args, layout: Layout) -> int:
-    from . import keychain, vault
+def _find_vault_bundles(layout: Layout, vault_name: str) -> List[Path]:
     from .engine import Engine
-    from .state import Alerts
-    engine = Engine(layout)
     bundles: List[Path] = []
     try:
-        _inv, modules = engine.load_modules()
+        _inv, modules = Engine(layout).load_modules()
         for module in modules:
             for item in module.items:
-                if item.kind == "vault_file" and item.data.get("vault", "default") == args.vault:
+                if item.kind == "vault_file" and item.data.get("vault", "default") == vault_name:
                     candidate = module.root / Path(*PurePosixPath(item.data["bundle"]).parts)
                     if candidate.is_file():
                         bundles.append(candidate)
     except Exception:
         pass
+    return bundles
+
+
+def _verify_passphrase_against_bundles(bundles: List[Path], passphrase: str) -> bool:
+    from . import vault
+    if not bundles:
+        return True
+    try:
+        vault.decrypt_bytes(bundles[0].read_bytes(), passphrase)
+    except vault.VaultAuthError:
+        say(f"Passphrase failed authentication against {bundles[0].name}. Nothing was stored.")
+        return False
+    except vault.VaultError as error:
+        say(f"Could not verify passphrase against {bundles[0].name}: {error}")
+        return False
+    return True
+
+
+def _vault_unlock(args, layout: Layout) -> int:
+    from . import keychain
+    from .state import Alerts
+    bundles = _find_vault_bundles(layout, args.vault)
     passphrase = _read_passphrase(args, confirm=not bundles)
     if not passphrase:
         return 2
-    if bundles:
-        try:
-            vault.decrypt_bytes(bundles[0].read_bytes(), passphrase)
-        except vault.VaultAuthError:
-            say(f"Passphrase failed authentication against {bundles[0].name}. Nothing was stored.")
-            return 1
-        except vault.VaultError as error:
-            say(f"Could not verify passphrase against {bundles[0].name}: {error}")
-            return 1
+    if not _verify_passphrase_against_bundles(bundles, passphrase):
+        return 1
     try:
         used_backend = keychain.set_passphrase(layout, passphrase, vault=args.vault)
     except keychain.KeychainError as error:
@@ -1070,6 +1174,60 @@ def _vault_unlock(args, layout: Layout) -> int:
         return 1
     Alerts(layout).close("vault-passphrase")
     say(f"Stored passphrase for vault '{args.vault}' ({used_backend}).")
+    return 0
+
+
+def _vault_enroll(args, layout: Layout) -> int:
+    from . import keychain, vault
+    from .state import Alerts
+    if args.init:
+        try:
+            token = vault.enroll_init(layout, args.vault)
+        except vault.VaultError as error:
+            say(f"Could not start vault enrollment: {error}")
+            return 1
+        say(token)
+        return 0
+    if args.seal:
+        try:
+            passphrase = keychain.get_passphrase(layout, vault=args.vault)
+        except keychain.KeychainError as error:
+            say(f"Could not read passphrase for vault '{args.vault}': {error}")
+            return 1
+        if not passphrase:
+            say(f"Vault '{args.vault}' is locked on this machine.")
+            return 1
+        try:
+            box = vault.enroll_seal(args.seal, passphrase)
+        except vault.VaultError as error:
+            say(f"Could not seal vault passphrase: {error}")
+            return 1
+        say(box)
+        return 0
+    if args.complete:
+        try:
+            passphrase = vault.enroll_open(layout, args.complete, args.vault)
+        except vault.VaultError as error:
+            say(f"Could not open enrollment token: {error}")
+            return 1
+        bundles = _find_vault_bundles(layout, args.vault)
+        if not _verify_passphrase_against_bundles(bundles, passphrase):
+            return 1
+        try:
+            used_backend = keychain.set_passphrase(layout, passphrase, vault=args.vault)
+        except keychain.KeychainError as error:
+            say(f"Could not store passphrase for vault '{args.vault}': {error}")
+            return 1
+        vault.enroll_clear_key(layout, args.vault)
+        Alerts(layout).close("vault-passphrase")
+        say(f"Stored passphrase for vault '{args.vault}' ({used_backend}).")
+        return 0
+    try:
+        vault.enroll_clear_key(layout, args.vault)
+    except vault.VaultError as error:
+        say(f"Could not clear enrollment key: {error}")
+        return 1
+    say(f"Cleared pending enrollment key for vault '{args.vault}'.")
     return 0
 
 
@@ -1180,7 +1338,7 @@ def _vault_add(args, layout: Layout) -> int:
         return 2
     passphrase = keychain.get_passphrase(layout, vault=args.vault)
     if not passphrase:
-        say(f"Vault '{args.vault}' is locked on this machine. Run `agent-kit-sync vault unlock` first.")
+        say(f"Vault '{args.vault}' is locked on this machine. Unlock it with `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui` first.")
         return 1
     if repository:
         repo_root = vault.find_primary_checkout(machine, repository)
@@ -1306,6 +1464,8 @@ def cmd_vault(args, layout: Layout) -> int:
     action = args.vault_command
     if action == "unlock":
         return _vault_unlock(args, layout)
+    if action == "enroll":
+        return _vault_enroll(args, layout)
     if action == "lock":
         return _vault_lock(args, layout)
     if action == "status":

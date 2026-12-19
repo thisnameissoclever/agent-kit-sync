@@ -484,7 +484,7 @@ def _vault_conflict(layout, machine, index, entry, choice):
         raise Refused(f"Target destination for {item_key} is unavailable on this machine ({status}).")
     passphrase = keychain.get_passphrase(layout, vault=vault_name)
     if not passphrase:
-        raise Refused(f"Vault '{vault_name}' is locked on this machine. Run `agent-kit-sync vault unlock` first.")
+        raise Refused(f"Vault '{vault_name}' is locked on this machine. Unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui` first.")
     bundle_path = module.root / Path(*PurePosixPath(item.data["bundle"]).parts)
     if choice == "use-local":
         local_bytes = read_or_none(dest)
