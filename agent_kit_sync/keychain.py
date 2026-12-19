@@ -308,10 +308,17 @@ def get_passphrase(layout: Layout, *, vault: str = "default") -> Optional[str]:
     raise KeychainError(f"unknown keychain backend {backend!r}")
 
 
+MIN_PASSPHRASE_LENGTH = 8
+
+
+def validate_passphrase(passphrase: str) -> None:
+    if not isinstance(passphrase, str) or len(passphrase) < MIN_PASSPHRASE_LENGTH:
+        raise KeychainError(f"vault passphrase must be at least {MIN_PASSPHRASE_LENGTH} characters")
+
+
 def set_passphrase(layout: Layout, passphrase: str, *, vault: str = "default") -> str:
     """Store `passphrase` for `vault` in this machine's credential store. Returns the backend used."""
-    if not isinstance(passphrase, str) or len(passphrase) < 8:
-        raise KeychainError("vault passphrase must be at least 8 characters")
+    validate_passphrase(passphrase)
     target = _vault_target(vault)
     backend = backend_name(layout)
     if backend == "file":

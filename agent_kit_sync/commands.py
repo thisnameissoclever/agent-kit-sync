@@ -1102,13 +1102,13 @@ def _prompt_gui_passphrase(vault_name: str, *, confirm: bool = False) -> Optiona
     return first
 
 
-def _read_passphrase(args, *, confirm: bool = False) -> Optional[str]:
+def _read_passphrase(args, *, confirm: bool = False, allow_env: bool = True) -> Optional[str]:
     if getattr(args, "passphrase_stdin", False):
         line = sys.stdin.readline().rstrip("\r\n")
         return line or None
     if getattr(args, "gui", False):
         return _prompt_gui_passphrase(args.vault, confirm=confirm)
-    env_val = os.environ.get("AGENT_KIT_SYNC_VAULT_PASSPHRASE")
+    env_val = os.environ.get("AGENT_KIT_SYNC_VAULT_PASSPHRASE") if allow_env else None
     if env_val:
         return env_val
     if not sys.stdin.isatty():
@@ -1460,12 +1460,113 @@ def _vault_diff(args, layout: Layout) -> int:
     return 0
 
 
+def _vault_rekey(args, layout: Layout) -> int:
+    from . import keychain, vault
+    from .engine import Engine
+    from .model import ConfigError
+    from .state import Alerts, Index, LockBusy, run_lock
+    if _refused_while_unfinished(layout):
+        return 1
+    try:
+        old_pass = keychain.get_passphrase(layout, vault=args.vault)
+    except keychain.KeychainError as error:
+        say(f"Could not read current passphrase for vault '{args.vault}': {error}")
+        return 1
+    if not old_pass:
+        say(f"Vault '{args.vault}' is locked on this machine. Unlock it before rekeying.")
+        return 1
+    bundles = _find_vault_bundles(layout, args.vault)
+    if not bundles:
+        say(f"No [[vault_files]] declared for vault '{args.vault}'.")
+        return 0
+    if not _verify_passphrase_against_bundles(bundles, old_pass):
+        return 1
+    # Collect and validate the new passphrase before taking the run lock or touching any bundle.
+    new_pass = _read_passphrase(args, confirm=True, allow_env=False)
+    if not new_pass:
+        return 2
+    try:
+        keychain.validate_passphrase(new_pass)
+    except keychain.KeychainError as error:
+        say(f"Invalid new passphrase for vault '{args.vault}': {error}. Nothing was changed.")
+        return 1
+    try:
+        with run_lock(layout, wait=60):
+            if _refused_while_unfinished(layout):
+                return 1
+            engine = Engine(layout)
+            try:
+                _inv, modules = engine.load_modules()
+            except ConfigError as error:
+                say(f"Config repo error: {error}")
+                return 1
+            items = [
+                (m, item)
+                for m in modules
+                for item in m.items
+                if item.kind == "vault_file" and item.data.get("vault", "default") == args.vault
+            ]
+            if not items:
+                say(f"No [[vault_files]] declared for vault '{args.vault}'.")
+                return 0
+            prepared = []
+            for module, item in items:
+                bundle_path = module.root / Path(*PurePosixPath(item.data["bundle"]).parts)
+                old_bundle = read_or_none(bundle_path)
+                if old_bundle is None:
+                    say(f"Missing encrypted bundle for {item.key}: {bundle_path}. Nothing was changed.")
+                    return 1
+                try:
+                    plain = vault.decrypt_bytes(old_bundle, old_pass)
+                    new_bundle = vault.encrypt_bytes(plain, new_pass)
+                    if vault.decrypt_bytes(new_bundle, new_pass) != plain:
+                        say(f"Round-trip verification failed for {item.key}. Nothing was changed.")
+                        return 1
+                except vault.VaultError as error:
+                    say(f"Could not re-encrypt {item.key}: {error}. Nothing was changed.")
+                    return 1
+                prepared.append((item, bundle_path, old_bundle, plain, new_bundle))
+            written = []
+            try:
+                for _item, bundle_path, old_bundle, _plain, new_bundle in prepared:
+                    atomic_write(bundle_path, new_bundle)
+                    written.append((bundle_path, old_bundle))
+                used_backend = keychain.set_passphrase(layout, new_pass, vault=args.vault)
+            except (OSError, keychain.KeychainError) as error:
+                for bundle_path, old_bundle in reversed(written):
+                    try:
+                        atomic_write(bundle_path, old_bundle)
+                    except OSError:
+                        pass
+                say(f"Could not complete rekey for vault '{args.vault}': {error}. Restored previous bundles.")
+                return 1
+            index = Index(layout)
+            for item, _bundle_path, _old_bundle, plain, new_bundle in prepared:
+                new_bundle_sha = sha256(new_bundle)
+                index.vault[item.key] = {
+                    "plain_sha256": sha256(plain),
+                    "bundle_sha256": new_bundle_sha,
+                    "carried_bundle_sha256": new_bundle_sha,
+                    "target": item.data["target"],
+                    "repository": item.data.get("repository") or "",
+                }
+            index.save()
+            Alerts(layout).close("vault-passphrase")
+    except LockBusy:
+        say("Another agent-kit-sync run is in progress. Nothing was changed.")
+        return 1
+    say(f"Rekeyed {len(prepared)} item(s) for vault '{args.vault}' ({used_backend}). Run agent-kit-sync sync to push and re-enroll other machines.")
+    return 0
+
+
 def cmd_vault(args, layout: Layout) -> int:
     action = args.vault_command
     if action == "unlock":
         return _vault_unlock(args, layout)
     if action == "enroll":
         return _vault_enroll(args, layout)
+    if action == "rekey":
+        return _vault_rekey(args, layout)
     if action == "lock":
         return _vault_lock(args, layout)
     if action == "status":
