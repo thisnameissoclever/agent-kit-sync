@@ -33,6 +33,7 @@ class Report:
     removed: List[str] = field(default_factory=list)
     held: List[str] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)   # things left for the next sync that need no one's attention
     pushed: bool = False
     merged: bool = False
 
@@ -311,9 +312,15 @@ def with_fields(module: Module, fields: dict) -> Module:
                   list(fields["projects"]) if "projects" in fields else None)
 
 
+CHECKOUT_SETTLE_SECONDS = 30   # a checkout file written this recently may still be being written, so a sync leaves it alone
+
+
 class Engine:
     def __init__(self, layout: Layout):
         self.layout = layout
+        self.settle_seconds = CHECKOUT_SETTLE_SECONDS
+        self._started = time.time()
+        self._checkout_deferred = False   # set when a recently written checkout file made this run skip the merge and push
         self.index = Index(layout)
         self.alerts = Alerts(layout)
         self.held = Held(layout)
@@ -468,6 +475,8 @@ class Engine:
         if remote:
             if not self._fetched_for_recovery:
                 self.merge_remote()
+            if not self._checkout_unfinished():
+                self._close_superseded_checkout_holds()
             if self._checkout_unfinished():
                 return self._finish()
             # A config repo another machine broke stops the run here; this machine keeps what it has installed.
@@ -476,8 +485,8 @@ class Engine:
                 return self._finish()
             self._close_deletions_of_removed_items(modules)
         self.install(modules, incoming=True)
-        if remote and not self.machine.cloud:
-            self.push()
+        if remote and not self.machine.cloud and not self._checkout_deferred:
+            self.push()   # A merge that waited on a file being written would only be refused as behind.
         if not self._history_failed:
             self.alerts.close("history")
         return self._finish()
@@ -1655,11 +1664,18 @@ class Engine:
         systems = self._systems_by_module()
         unstaged: Dict[str, bool] = {}   # changed path: whether `git add` still has to stage it
         renamed: Dict[str, str] = {}     # new path of a rename: the path it was renamed from
+        entries = [entry for entry in gitops.status_entries(self.checkout) if not ignored(entry[1], ())]
+        waiting = self._still_being_written(entries)
+        if waiting:
+            self.report.notes.extend(f"{path} is still being written, so it waits for the next sync." for path in sorted(waiting))
+            self._checkout_deferred = True
         for status, path, renamed_from in gitops.status_entries(self.checkout):
             if ignored(path, ()):
                 # Never commit a cache or junk file; drop it from the checkout.
                 if "?" in status:
                     (self.checkout / path).unlink()
+                continue
+            if path in waiting:
                 continue
             # A change staged by hand, such as a `git rm`, can name a path that `git add` would not find.
             unstaged[path] = unstaged.get(path, False) or status[1] != " "
@@ -1729,6 +1745,9 @@ class Engine:
         if commit:
             self.record.data["commits"].append(commit)
             for path in paths:
+                if path not in manifest_fixes:   # Its fixed entries were committed and the failing ones just held.
+                    self._close_checkout_hold(path)
+            for path in paths:
                 parts = PurePosixPath(path).parts
                 if len(parts) < 3 or parts[0] != "modules" or parts[2:] == ("module.toml",):
                     continue  # Only an item's own files can arrive before the manifest lists them.
@@ -1748,6 +1767,57 @@ class Engine:
                     # Built on a version this machine did not write, so the file is not wholly its own.
                     self.index.drop_own_file(path)
             self._approve_own_items(paths, head, commit)
+
+    def _close_checkout_hold(self, path: str) -> None:
+        """Remove the held change and alert for a checkout file that is now committed or has moved on."""
+        key = f"checkout:{path}"
+        held = self.held.by_key(key)
+        if held is not None and held.get("kind") == "checkout-edit":
+            self.held.remove(held["id"])
+            self.report.held = [identifier for identifier in self.report.held if identifier != held["id"]]
+            self.alerts.close(key)
+
+    def _close_superseded_checkout_holds(self) -> None:
+        """Remove each checkout-edit hold whose file is clean and now holds exactly the version the hold saved.
+
+        That happens when another machine commits the finished file. A file at any other version keeps its
+        hold, so a person's saved edit is never discarded. A hold made in this run stays. A Git read
+        failure leaves the hold."""
+        for held in self.held.all():
+            if held.get("kind") != "checkout-edit" or not held.get("path") or held.get("time", 0) >= self._started:
+                continue
+            path = held["path"]
+            try:
+                if any(entry[1] == path for entry in gitops.status_entries(self.checkout)):
+                    continue
+                at_head = gitops.show(self.checkout, "HEAD", path)
+            except gitops.GitReadError:
+                continue
+            if at_head is not None and at_head == self.held.blob(held, "ours"):
+                self._close_checkout_hold(path)
+
+    def _recently_written(self, path: str) -> bool:
+        """Whether a checkout file changed within the settle window; a missing file did not."""
+        try:
+            written = os.stat(self.checkout / path).st_mtime_ns
+        except OSError:
+            return False
+        return time.time_ns() - written < self.settle_seconds * 1_000_000_000
+
+    def _still_being_written(self, entries: List[Tuple[str, str, str]]) -> Set[str]:
+        """Changed checkout paths a sync leaves alone this time, because a person or agent may still be writing them.
+
+        Both sides of a rename wait together, so half of it is never committed or set back. A recent path
+        that is also staged makes every changed path wait, since a commit would take the staged change."""
+        recent = {path for _code, path, _from in entries if self._recently_written(path)}
+        if not recent:
+            return set()
+        if any(code[0] not in " ?" and path in recent for code, path, _from in entries):
+            return {path for _code, path, _from in entries}
+        for _code, path, renamed_from in entries:
+            if renamed_from and (path in recent or renamed_from in recent):
+                recent.update((path, renamed_from))
+        return recent
 
     def _hold_checkout_file(self, path: str, summary: str, ours: bytes, set_back: Optional[bytes]) -> None:
         """Save a checkout file that was set back, with what it was set back to, so `use-this` can tell if it changed since."""
@@ -2030,6 +2100,12 @@ class Engine:
             self.report.merged = True
             return True
         fast_forward = gitops.is_ancestor(self.checkout, local, remote)  # Asked before anything is set aside.
+        waiting = self._still_being_written(gitops.status_entries(self.checkout))
+        if waiting:
+            # Setting aside would revert a file that is still being written, so the merge waits for the next sync.
+            self.report.notes.extend(f"{path} is still being written, so the merge of the config repo waits for the next sync." for path in sorted(waiting))
+            self._checkout_deferred = True
+            return False
         self._set_aside_uncommitted()
         env = gitops.identity_env(self.machine.git_identity)
         if fast_forward:

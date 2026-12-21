@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 import unittest
 from pathlib import Path
 
@@ -1238,6 +1239,85 @@ class HookTestRequirementTests(TwoMachines):
         with a.env():
             for entry in held:
                 self.assertEqual(resolve(a.layout, entry["id"], "discard"), 0)
+
+    BROKEN = "def broken(:\n"
+    FIXED = "import sys\nsys.exit(0)\n# finished\n"
+
+    def checkout_holds(self, engine):
+        return [e for e in engine.held.all() if e["kind"] == "checkout-edit"]
+
+    def test_recently_written_failing_file_waits_for_the_next_sync(self):
+        from unittest import mock
+        from agent_kit_sync import engine as engine_module
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        target = a.layout.config / "modules/guards/hooks/guard.py"
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        target.write_text(self.BROKEN)
+        with mock.patch.object(engine_module, "CHECKOUT_SETTLE_SECONDS", 30):
+            engine, report = a.sync()
+            self.assertEqual(self.checkout_holds(engine), [])
+            self.assertEqual(target.read_text(), self.BROKEN)
+            self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+            self.assertTrue([n for n in report.notes if "still being written" in n])
+            self.assertFalse([m for m in self.alert_messages(engine) if m.startswith("agent-kit-sync did not commit")])
+            old = time.time() - 120
+            os.utime(target, (old, old))
+            engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        self.assertNotEqual(target.read_text(), self.BROKEN)
+
+    def test_hold_closes_once_the_finished_file_is_committed(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        target = a.layout.config / "modules/guards/hooks/guard.py"
+        target.write_text(self.BROKEN)
+        engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        target.write_text(self.FIXED)
+        engine, _report = a.sync()
+        self.assertIn("# finished", git(a.layout.config, "show", "HEAD:modules/guards/hooks/guard.py"))
+        self.assertEqual(self.checkout_holds(engine), [])
+        self.assertFalse([m for m in self.alert_messages(engine) if "hooks/guard.py" in m and "did not commit" in m])
+
+    def test_hold_closes_when_another_machine_commits_exactly_the_saved_edit(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        target = a.layout.config / "modules/guards/hooks/guard.py"
+        target.write_text(self.BROKEN)
+        engine, _report = a.sync()
+        entry = self.checkout_holds(engine)[0]
+        (self.seed / "modules/guards/hooks/guard.py").write_bytes(engine.held.blob(entry, "ours"))   # Exact bytes, whatever the platform's line breaks.
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-q", "-m", "other machine")
+        git(self.seed, "push", "-q", "origin", "HEAD:main")
+        engine, _report = a.sync()
+        self.assertEqual(self.checkout_holds(engine), [])
+
+    def test_hold_stays_when_another_machine_commits_a_different_version(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        (a.layout.config / "modules/guards/hooks/guard.py").write_text(self.BROKEN)
+        engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        self.seed_files({"modules/guards/hooks/guard.py": "import sys\nsys.exit(0)\n# from b\n"}, "other machine")
+        engine, _report = a.sync()
+        held = self.checkout_holds(engine)
+        self.assertEqual(len(held), 1)
+        self.assertIn(b"def broken", engine.held.blob(held[0], "ours"))
+
+    def test_hold_stays_while_the_file_is_still_at_its_set_back_version(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        (a.layout.config / "modules/guards/hooks/guard.py").write_text(self.BROKEN)
+        a.sync()
+        engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
 
     def test_failing_hook_sets_back_only_its_own_entry(self):
         self.hook_config()
