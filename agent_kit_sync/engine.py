@@ -334,6 +334,10 @@ class Engine:
         self.checker = checks.Checker(self.blocklist)
         self.record = RunRecord(layout)
         self.report = Report()
+        if self.machine.policy_problems and self._recently_written("kit.toml"):
+            # A half-written kit.toml is not reported; the next run reads it.
+            self.machine.policy_problems = []
+            self.machine.policy_notes = self.machine.policy_notes + ["kit.toml is still being written, so any problem with its policy is reported by the next sync."]
         self.failed_modules: Set[str] = set()   # modules that could not be rendered this run
         self._retest: Set[str] = set()           # unchanged hooks tested again because their module changed
         self._touched: Set[str] = set()          # modules whose installed files change in this sync
@@ -1675,7 +1679,7 @@ class Engine:
         unstaged: Dict[str, bool] = {}   # changed path: whether `git add` still has to stage it
         renamed: Dict[str, str] = {}     # new path of a rename: the path it was renamed from
         all_entries = gitops.status_entries(self.checkout)
-        waiting, _staged = self._still_being_written([entry for entry in all_entries if not ignored(entry[1], ())])
+        waiting, _staged = self._still_being_written([entry for entry in all_entries if not ignored(entry[1], ())], all_entries)
         self._note_waiting(waiting)
         for status, path, renamed_from in all_entries:
             if ignored(path, ()):
@@ -1821,20 +1825,22 @@ class Engine:
         age = time.time_ns() - written
         return -CLOCK_SKEW_SECONDS * 1_000_000_000 <= age < self.settle_seconds * 1_000_000_000
 
-    def _still_being_written(self, entries: List[Tuple[str, str, str]]) -> Tuple[Set[str], bool]:
+    def _still_being_written(self, entries: List[Tuple[str, str, str]], everything: Optional[List[Tuple[str, str, str]]] = None) -> Tuple[Set[str], bool]:
         """Changed checkout paths a sync leaves alone this time, because a person or agent may still be writing them,
         and whether any of them is staged.
 
         Both sides of a rename wait together, so half of it is never committed or set back. A recent path
         that is also staged makes every changed path wait, since a commit would take the staged change. A path
         that has waited longer than CHECKOUT_DEFER_LIMIT_SECONDS is checked as usual; the time it first waited is
-        kept in the index until it is committed, set back, settled, or gone."""
+        kept in the index until it is committed, set back, settled, or gone. `everything` is the whole checkout
+        status when `entries` is only part of it, so a path that left the status is forgotten whichever part is asked about."""
         now = time.time()
         recent = {path for _code, path, _from in entries if self._recently_written(path)}
         waited = self.index.deferred
-        for _code, path, _from in entries:
-            if path not in recent:
-                waited.pop(path, None)
+        present = {path for _code, path, _from in (everything if everything is not None else entries)}
+        asked = {path for _code, path, _from in entries}
+        for path in [path for path in waited if path not in present or (path in asked and path not in recent)]:
+            del waited[path]
         for path in sorted(recent):
             if now - waited.setdefault(path, now) > CHECKOUT_DEFER_LIMIT_SECONDS:
                 recent.discard(path)
@@ -1854,16 +1860,15 @@ class Engine:
         if not (self.checkout / ".git").exists():
             return False
         try:
-            entries = [entry for entry in gitops.status_entries(self.checkout) if entry[1] == "kit.toml"]
+            everything = gitops.status_entries(self.checkout)
         except gitops.GitReadError:
             return False   # The checkout's state is reported where it is read next.
-        waiting, _staged = self._still_being_written(entries)
+        waiting, _staged = self._still_being_written([entry for entry in everything if entry[1] == "kit.toml"], everything)
         if not waiting:
             return False
-        new = waiting - self._noted_waiting
-        self._note_waiting(waiting)
-        if new:
-            self.report.notes.append("Nothing was read from the config repo or installed this time, because kit.toml is still being written.")
+        if "kit.toml" not in self._noted_waiting:
+            self._noted_waiting.add("kit.toml")
+            self.report.notes.append("kit.toml is still being written, so nothing was read from the config repo or installed this time.")
         return True
 
     def _note_waiting(self, waiting: Set[str]) -> None:

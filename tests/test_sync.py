@@ -1447,10 +1447,116 @@ class HookTestRequirementTests(TwoMachines):
         with self.window(30):
             engine, report = a.sync()
         self.assertEqual(self.alert_messages(engine), [])
-        self.assertEqual(len([n for n in report.notes if "kit.toml" in n and "waits" in n]), 1)
-        self.assertTrue([n for n in report.notes if n.startswith("Nothing was read")])
+        self.assertEqual([n for n in report.notes if "kit.toml" in n], ["kit.toml is still being written, so nothing was read from the config repo or installed this time."])
         self.assertEqual(report.errors, [])
         self.assertEqual(installed.read_text(), before)
+
+    HALF_WRITTEN = "format = 1\n[[modules\n"
+
+    def write_half_written_kit_file(self, machine):
+        (machine.layout.config / "kit.toml").write_text(self.HALF_WRITTEN)
+
+    def test_kit_file_written_during_the_commit_step_is_not_read_afterwards(self):
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        original = Engine.commit_local
+
+        def commit_then_write(engine, message):
+            original(engine, message)
+            self.write_half_written_kit_file(a)
+
+        with self.window(30), mock.patch.object(Engine, "commit_local", autospec=True, side_effect=commit_then_write):
+            engine, report = a.sync()
+        self.assertEqual(self.alert_messages(engine), [])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(len([n for n in report.notes if "kit.toml" in n]), 1)
+
+    def test_kit_file_written_during_the_merge_is_not_read_afterwards(self):
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        self.seed_files({"modules/guards/hooks/guard.py": "import sys\nsys.exit(0)\n# from b\n"}, "other machine")
+        original = Engine.merge_remote
+
+        def merge_then_write(engine):
+            merged = original(engine)
+            self.write_half_written_kit_file(a)
+            return merged
+
+        with self.window(30), mock.patch.object(Engine, "merge_remote", autospec=True, side_effect=merge_then_write):
+            engine, report = a.sync()
+        self.assertIn("# from b", self.guard_path(a).read_text())
+        self.assertEqual(self.alert_messages(engine), [])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(len([n for n in report.notes if "kit.toml" in n]), 1)
+
+    def test_policy_is_not_reloaded_from_a_kit_file_written_during_the_merge(self):
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+
+        def write_bad_policy(engine):
+            (a.layout.config / "kit.toml").write_text('format = 1\n[policy]\ncode_changes = "bogus"\n')
+            return True
+
+        with a.env():
+            engine = Engine(a.layout)
+            engine.settle_seconds = 30
+            before = engine.machine.policy_problems
+            with mock.patch.object(Engine, "_merge_remote", autospec=True, side_effect=write_bad_policy):
+                engine.merge_remote()
+            self.assertEqual(engine.machine.policy_problems, before)
+            engine.settle_seconds = 0
+            with mock.patch.object(Engine, "_merge_remote", autospec=True, return_value=True):
+                engine.merge_remote()
+            self.assertTrue(engine.machine.policy_problems)   # Read once the file has settled.
+
+    def test_policy_problem_of_a_half_written_kit_file_waits_for_the_next_run(self):
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        (a.layout.config / "kit.toml").write_text('format = 1\n[policy]\ncode_changes = "bogus"\n')
+        with a.env():
+            self.assertTrue(Engine(a.layout).machine.policy_problems)   # Settled at window 0: reported.
+        with self.window(30), a.env():
+            engine = Engine(a.layout)
+        self.assertEqual(engine.machine.policy_problems, [])
+        self.assertTrue([n for n in engine.machine.policy_notes if "still being written" in n])
+
+    def test_deferral_record_of_a_path_that_left_the_checkout_is_dropped_even_when_the_run_stops_early(self):
+        import json
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        path = "modules/guards/hooks/guard.py"
+        index = a.layout.state / "index.json"
+        self.guard_path(a).write_text(self.FIXED)
+        with self.window(30):
+            a.sync()
+            self.assertIn(path, json.loads(index.read_text())["deferred"])
+            self.age(self.guard_path(a), 120)
+            git(a.layout.config, "add", path)
+            git(a.layout.config, "commit", "-q", "--no-verify", "-m", "landed")
+            data = json.loads(index.read_text())
+            data["deferred"][path] = time.time() - 700
+            index.write_text(json.dumps(data))
+            self.write_half_written_kit_file(a)
+            a.sync()   # Stops at the half-written kit.toml.
+            self.assertNotIn(path, json.loads(index.read_text()).get("deferred", {}))
+            git(a.layout.config, "checkout", "kit.toml")
+            self.age(a.layout.config / "kit.toml", 120)
+            self.guard_path(a).write_text(self.FIXED + "# again\n")
+            engine, report = a.sync()
+        self.assertTrue([n for n in report.notes if path in n])
+        self.assertEqual(self.checkout_holds(engine), [])
 
     def test_merge_waits_for_a_file_named_like_a_folder_it_adds(self):
         self.hook_config()
