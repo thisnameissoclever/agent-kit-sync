@@ -1437,6 +1437,61 @@ class HookTestRequirementTests(TwoMachines):
             a.sync()   # Window 0 again: the file is checked, held, and the merge and push go ahead.
         push.assert_called()
 
+    def test_half_written_kit_file_is_not_read_and_raises_no_alert(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        installed = a.layout.installed / "guards" / "hooks" / "guard.py"
+        before = installed.read_text()
+        (a.layout.config / "kit.toml").write_text("format = 1\n[[modules\n")
+        with self.window(30):
+            engine, report = a.sync()
+        self.assertEqual(self.alert_messages(engine), [])
+        self.assertEqual(len([n for n in report.notes if "kit.toml" in n and "waits" in n]), 1)
+        self.assertTrue([n for n in report.notes if n.startswith("Nothing was read")])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(installed.read_text(), before)
+
+    def test_merge_waits_for_a_file_named_like_a_folder_it_adds(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        (a.layout.config / "docs").write_text("draft\n")
+        self.seed_files({"docs/readme.md": "from b\n"}, "other machine")
+        with self.window(30):
+            _engine, report = a.sync()
+        self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+        self.assertTrue([n for n in report.notes if n.startswith("The merge")])
+
+    def test_merge_waits_for_a_file_inside_a_folder_named_like_a_file_it_adds(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        (a.layout.config / "docs").mkdir()
+        (a.layout.config / "docs" / "draft.txt").write_text("draft\n")
+        self.seed_files({"docs": "from b\n"}, "other machine")
+        with self.window(30):
+            _engine, report = a.sync()
+        self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+        self.assertTrue([n for n in report.notes if n.startswith("The merge")])
+
+    def test_corrupt_deferral_records_are_dropped(self):
+        import json
+        from agent_kit_sync.state import Index
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        index = a.layout.state / "index.json"
+        for bad, expected in (([1, 2], {}), ("x", {}), ({"a": "x", "b": 3, "c": None, "d": True, "e": [1]}, {"b": 3.0})):
+            data = json.loads(index.read_text())
+            data["deferred"] = bad
+            index.write_text(json.dumps(data))
+            self.assertEqual(Index(a.layout).deferred, expected)
+            engine, report = a.sync()
+            self.assertEqual(report.errors, [])
+
     def test_staged_recent_file_makes_every_changed_file_wait(self):
         self.hook_config()
         a = self.machine("a")

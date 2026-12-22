@@ -70,10 +70,21 @@ class Index:
         self.mcp: Dict[str, dict] = dict(raw.get("mcp", {}))
         self.last_fetch: float = float(raw.get("last_fetch", 0))
         # Config repo checkout files a sync left alone because they were still being written: path, then when it first waited.
-        self.deferred: Dict[str, float] = {key: float(value) for key, value in dict(raw.get("deferred", {})).items()}
+        self.deferred: Dict[str, float] = self._read_deferred(raw.get("deferred"))
         self._dropped_approvals: set = set()
         self._cleared_force: set = set()
         self._dropped_own_files: set = set()
+
+    @staticmethod
+    def _read_deferred(value) -> Dict[str, float]:
+        """The saved deferral times; a value that is not a table, or an entry that is not a number, is dropped."""
+        if not isinstance(value, dict):
+            return {}
+        times = {}
+        for key, when in value.items():
+            if isinstance(key, str) and isinstance(when, (int, float)) and not isinstance(when, bool) and when == when:
+                times[key] = float(when)
+        return times
 
     @staticmethod
     def block_key(app: str, path, key: str) -> str:
@@ -146,6 +157,7 @@ class Index:
             "own_files": self.own_files,
             "always_restore": self.always_restore,
             "last_fetch": self.last_fetch,
+            # Last writer wins if two runs overlap; a lost entry only restarts the path's ten-minute wait.
             **({"deferred": self.deferred} if self.deferred else {}),
             **({"scope": self.scope} if self.scope else {}),
             **({"scoped_items": sorted(set(self.scoped_items))} if self.scoped_items else {}),

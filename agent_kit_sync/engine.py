@@ -444,6 +444,8 @@ class Engine:
             remote = network and gitops.has_remote(self.checkout)  # Asked once for the whole run.
         except gitops.GitReadError as error:
             unread = error
+        if self._kit_file_waiting():
+            return self._finish()   # A half-written kit.toml is neither read nor reported; the next sync reads it.
         modules = self._load_or_alert(recover_from_remote=remote)
         if unread is not None:
             self._history_unread(unread)
@@ -470,6 +472,8 @@ class Engine:
             return self._finish()
         if self._checkout_unfinished():
             return self._finish()  # Started since this run began; commit_local committed nothing.
+        if self._kit_file_waiting():
+            return self._finish()
         modules = self._load_or_alert()
         if modules is None:
             return self._finish()
@@ -482,6 +486,8 @@ class Engine:
             if not self._checkout_unfinished():
                 self._close_superseded_checkout_holds()
             if self._checkout_unfinished():
+                return self._finish()
+            if self._kit_file_waiting():
                 return self._finish()
             # A config repo another machine broke stops the run here; this machine keeps what it has installed.
             modules = self._load_or_alert()
@@ -1826,8 +1832,9 @@ class Engine:
         now = time.time()
         recent = {path for _code, path, _from in entries if self._recently_written(path)}
         waited = self.index.deferred
-        for path in [path for path in waited if path not in recent]:
-            del waited[path]
+        for _code, path, _from in entries:
+            if path not in recent:
+                waited.pop(path, None)
         for path in sorted(recent):
             if now - waited.setdefault(path, now) > CHECKOUT_DEFER_LIMIT_SECONDS:
                 recent.discard(path)
@@ -1839,6 +1846,25 @@ class Engine:
             if renamed_from and (path in recent or renamed_from in recent):
                 recent.update((path, renamed_from))
         return recent, False
+
+    def _kit_file_waiting(self) -> bool:
+        """Whether kit.toml, which every load of the modules and the policy reads, is still being written.
+
+        If so the run reads nothing from the checkout and installs nothing, and says so once."""
+        if not (self.checkout / ".git").exists():
+            return False
+        try:
+            entries = [entry for entry in gitops.status_entries(self.checkout) if entry[1] == "kit.toml"]
+        except gitops.GitReadError:
+            return False   # The checkout's state is reported where it is read next.
+        waiting, _staged = self._still_being_written(entries)
+        if not waiting:
+            return False
+        new = waiting - self._noted_waiting
+        self._note_waiting(waiting)
+        if new:
+            self.report.notes.append("Nothing was read from the config repo or installed this time, because kit.toml is still being written.")
+        return True
 
     def _note_waiting(self, waiting: Set[str]) -> None:
         """Report each path that waits, once a sync, and remember them for the install."""
@@ -2095,6 +2121,8 @@ class Engine:
         """Fetch and merge the config repo; False when that failed, which an alert or error then reports."""
         merged = self._merge_remote()
         # The merge can bring a new kit.toml [policy] table, which applies in this same sync.
+        if self._kit_file_waiting():
+            return merged   # Its policy is read once it is written.
         fresh = load_machine(self.layout)
         for name in ("policy", "policy_sources", "policy_notes", "policy_problems"):
             setattr(self.machine, name, getattr(fresh, name))
@@ -2136,7 +2164,10 @@ class Engine:
         self._note_waiting(waiting)
         if waiting:
             base = gitops.merge_base(self.checkout, local, remote) or local
-            if staged or waiting & set(gitops.changes(self.checkout, base, remote)):
+            changed = set(gitops.changes(self.checkout, base, remote))
+            # A file and a folder of the same name overlap: the merge changing x/y changes x, and the reverse.
+            touched = any(path == other or other.startswith(path + "/") or path.startswith(other + "/") for path in waiting for other in changed)
+            if staged or touched:
                 # The merge would change a file that is still being written, or commit a change staged with it.
                 self.report.notes.append("The merge of the config repo waits for the next sync, because a file it changes is still being written.")
                 self._checkout_deferred = True
