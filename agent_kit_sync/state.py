@@ -69,6 +69,8 @@ class Index:
         self.vault: Dict[str, dict] = dict(raw.get("vault", {}))
         self.mcp: Dict[str, dict] = dict(raw.get("mcp", {}))
         self.last_fetch: float = float(raw.get("last_fetch", 0))
+        # Config repo checkout files a sync left alone because they were still being written: path, then when it first waited.
+        self.deferred: Dict[str, float] = {key: float(value) for key, value in dict(raw.get("deferred", {})).items()}
         self._dropped_approvals: set = set()
         self._cleared_force: set = set()
         self._dropped_own_files: set = set()
@@ -144,6 +146,7 @@ class Index:
             "own_files": self.own_files,
             "always_restore": self.always_restore,
             "last_fetch": self.last_fetch,
+            **({"deferred": self.deferred} if self.deferred else {}),
             **({"scope": self.scope} if self.scope else {}),
             **({"scoped_items": sorted(set(self.scoped_items))} if self.scoped_items else {}),
             **({"vault": self.vault} if self.vault else {}),
