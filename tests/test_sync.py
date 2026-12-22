@@ -1531,6 +1531,17 @@ class HookTestRequirementTests(TwoMachines):
         self.assertEqual(engine.machine.policy_problems, [])
         self.assertTrue([n for n in engine.machine.policy_notes if "still being written" in n])
 
+    def test_policy_problem_of_a_just_rewritten_committed_kit_file_is_reported(self):
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        (a.layout.config / "kit.toml").write_text('format = 1\n[policy]\ncode_changes = "bogus"\n')
+        git(a.layout.config, "commit", "-qam", "bad policy")   # Finished, as after a merge or checkout.
+        with self.window(30), a.env():
+            engine = Engine(a.layout)
+        self.assertTrue(engine.machine.policy_problems)
+
     def test_deferral_record_of_a_path_that_left_the_checkout_is_dropped_even_when_the_run_stops_early(self):
         import json
         self.hook_config()

@@ -334,8 +334,9 @@ class Engine:
         self.checker = checks.Checker(self.blocklist)
         self.record = RunRecord(layout)
         self.report = Report()
-        if self.machine.policy_problems and self._recently_written("kit.toml"):
-            # A half-written kit.toml is not reported; the next run reads it.
+        if self.machine.policy_problems and self._recently_written("kit.toml") and self._kit_file_changed():
+            # A half-written kit.toml is not reported; the next run reads it. A committed kit.toml that a merge
+            # or checkout just rewrote is finished, so its problems are reported now.
             self.machine.policy_problems = []
             self.machine.policy_notes = self.machine.policy_notes + ["kit.toml is still being written, so any problem with its policy is reported by the next sync."]
         self.failed_modules: Set[str] = set()   # modules that could not be rendered this run
@@ -1852,6 +1853,15 @@ class Engine:
             if renamed_from and (path in recent or renamed_from in recent):
                 recent.update((path, renamed_from))
         return recent, False
+
+    def _kit_file_changed(self) -> bool:
+        """Whether kit.toml differs from its committed version in the checkout, which a file still being written does."""
+        if not (self.checkout / ".git").exists():
+            return False
+        try:
+            return any(path == "kit.toml" for _code, path, _from in gitops.status_entries(self.checkout))
+        except gitops.GitReadError:
+            return False   # Unknown: report its problems rather than hide them.
 
     def _kit_file_waiting(self) -> bool:
         """Whether kit.toml, which every load of the modules and the policy reads, is still being written.
