@@ -17,8 +17,12 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from agent_kit_sync import gitops, toml  # noqa: E402
+from agent_kit_sync import engine as engine_module  # noqa: E402
 from agent_kit_sync.engine import Engine  # noqa: E402
 from agent_kit_sync.paths import Layout  # noqa: E402
+
+# Tests write checkout files and sync at once; the settle window has its own tests, which set it back.
+engine_module.CHECKOUT_SETTLE_SECONDS = 0
 
 HOME_VARS = (
     "HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_GEMINI_DIR",

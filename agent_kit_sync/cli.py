@@ -158,6 +158,8 @@ def _print_report(report) -> None:
         lines.append("Pushed to the config repo")
     if report.held:
         lines.append(f"Held {len(set(report.held))} changes; run agent-kit-sync held")
+    for note in report.notes:
+        lines.append(note)
     for error in report.errors:
         lines.append("Error: " + error)
     say("\n".join(lines) if lines else "Everything is in sync.")

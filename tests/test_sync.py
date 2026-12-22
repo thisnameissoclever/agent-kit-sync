@@ -2,6 +2,7 @@
 
 import json
 import os
+import time
 import unittest
 from pathlib import Path
 
@@ -1238,6 +1239,457 @@ class HookTestRequirementTests(TwoMachines):
         with a.env():
             for entry in held:
                 self.assertEqual(resolve(a.layout, entry["id"], "discard"), 0)
+
+    BROKEN = "def broken(:\n"
+    FIXED = "import sys\nsys.exit(0)\n# finished\n"
+
+    def checkout_holds(self, engine):
+        return [e for e in engine.held.all() if e["kind"] == "checkout-edit"]
+
+    def test_recently_written_failing_file_waits_for_the_next_sync(self):
+        from unittest import mock
+        from agent_kit_sync import engine as engine_module
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        target = a.layout.config / "modules/guards/hooks/guard.py"
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        target.write_text(self.BROKEN)
+        with mock.patch.object(engine_module, "CHECKOUT_SETTLE_SECONDS", 30):
+            engine, report = a.sync()
+            self.assertEqual(self.checkout_holds(engine), [])
+            self.assertEqual(target.read_text(), self.BROKEN)
+            self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+            self.assertTrue([n for n in report.notes if "still being written" in n])
+            self.assertFalse([m for m in self.alert_messages(engine) if m.startswith("agent-kit-sync did not commit")])
+            old = time.time() - 120
+            os.utime(target, (old, old))
+            engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        self.assertNotEqual(target.read_text(), self.BROKEN)
+
+    def test_hold_closes_once_the_finished_file_is_committed(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        target = a.layout.config / "modules/guards/hooks/guard.py"
+        target.write_text(self.BROKEN)
+        engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        target.write_text(self.FIXED)
+        engine, _report = a.sync()
+        self.assertIn("# finished", git(a.layout.config, "show", "HEAD:modules/guards/hooks/guard.py"))
+        self.assertEqual(self.checkout_holds(engine), [])
+        self.assertFalse([m for m in self.alert_messages(engine) if "hooks/guard.py" in m and "did not commit" in m])
+
+    def test_hold_closes_when_another_machine_commits_exactly_the_saved_edit(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        target = a.layout.config / "modules/guards/hooks/guard.py"
+        target.write_text(self.BROKEN)
+        engine, _report = a.sync()
+        entry = self.checkout_holds(engine)[0]
+        (self.seed / "modules/guards/hooks/guard.py").write_bytes(engine.held.blob(entry, "ours"))   # Exact bytes, whatever the platform's line breaks.
+        git(self.seed, "add", "-A")
+        git(self.seed, "commit", "-q", "-m", "other machine")
+        git(self.seed, "push", "-q", "origin", "HEAD:main")
+        engine, _report = a.sync()
+        self.assertEqual(self.checkout_holds(engine), [])
+
+    def test_hold_stays_when_another_machine_commits_a_different_version(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        (a.layout.config / "modules/guards/hooks/guard.py").write_text(self.BROKEN)
+        engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        self.seed_files({"modules/guards/hooks/guard.py": "import sys\nsys.exit(0)\n# from b\n"}, "other machine")
+        engine, _report = a.sync()
+        held = self.checkout_holds(engine)
+        self.assertEqual(len(held), 1)
+        self.assertIn(b"def broken", engine.held.blob(held[0], "ours"))
+
+    def test_hold_stays_while_the_file_is_still_at_its_set_back_version(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        (a.layout.config / "modules/guards/hooks/guard.py").write_text(self.BROKEN)
+        a.sync()
+        engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+
+    def window(self, seconds=30):
+        from unittest import mock
+        from agent_kit_sync import engine as engine_module
+        return mock.patch.object(engine_module, "CHECKOUT_SETTLE_SECONDS", seconds)
+
+    def guard_path(self, machine):
+        return machine.layout.config / "modules/guards/hooks/guard.py"
+
+    def age(self, path, seconds):
+        when = time.time() - seconds
+        os.utime(path, (when, when))
+
+    def test_future_modification_time_counts_as_settled_beyond_clock_skew(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        for seconds, window in ((60, 0), (60, 30)):
+            self.guard_path(a).write_text(self.BROKEN)
+            self.age(self.guard_path(a), -seconds)
+            with self.window(window):
+                engine, report = a.sync()
+            self.assertEqual(len(self.checkout_holds(engine)), 1, (seconds, window))
+            self.assertFalse(report.notes)
+            for entry in self.checkout_holds(engine):
+                engine.held.remove(entry["id"])
+
+    def test_modification_time_just_ahead_of_the_clock_counts_as_recent(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        self.guard_path(a).write_text(self.BROKEN)
+        self.age(self.guard_path(a), -1)
+        with self.window(30):
+            engine, report = a.sync()
+        self.assertEqual(self.checkout_holds(engine), [])
+        self.assertTrue(report.notes)
+
+    def test_a_file_waiting_longer_than_the_limit_is_checked(self):
+        import json
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        path = "modules/guards/hooks/guard.py"
+        self.guard_path(a).write_text(self.BROKEN)
+        with self.window(30):
+            engine, _report = a.sync()
+            self.assertEqual(self.checkout_holds(engine), [])
+            index = a.layout.state / "index.json"
+            data = json.loads(index.read_text())
+            self.assertIn(path, data["deferred"])
+            data["deferred"][path] = time.time() - 700
+            index.write_text(json.dumps(data))
+            self.age(self.guard_path(a), 1)   # Still being touched, and still recent.
+            engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        self.assertNotIn(path, json.loads(index.read_text()).get("deferred", {}))
+
+    def test_a_file_that_was_not_checked_is_not_installed(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        installed = a.layout.installed / "guards" / "hooks" / "guard.py"
+        before = installed.read_text()
+        self.guard_path(a).write_text(self.FIXED)   # Valid, but not checked yet.
+        with self.window(30):
+            a.sync()
+        self.assertEqual(installed.read_text(), before)
+        self.age(self.guard_path(a), 120)
+        with self.window(30):
+            a.sync()
+        self.assertIn("# finished", installed.read_text())
+
+    def test_broken_hook_written_inside_the_window_is_not_installed(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        installed = a.layout.installed / "guards" / "hooks" / "guard.py"
+        before = installed.read_text()
+        self.guard_path(a).write_text(self.BROKEN)
+        with self.window(30):
+            a.sync()
+        self.assertEqual(installed.read_text(), before)
+
+    def test_merge_goes_ahead_when_the_waiting_file_is_not_one_it_changes(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        waiting = a.layout.config / "scratch.txt"
+        waiting.write_text("draft\n")
+        self.seed_files({"modules/guards/hooks/guard.py": "import sys\nsys.exit(0)\n# from b\n"}, "other machine")
+        with self.window(30):
+            engine, report = a.sync()
+        self.assertIn("# from b", (a.layout.config / "modules/guards/hooks/guard.py").read_text())
+        self.assertEqual(waiting.read_text().strip(), "draft")
+        self.assertEqual([n for n in report.notes if "scratch.txt" in n].__len__(), 1)
+        self.assertFalse([n for n in report.notes if n.startswith("The merge")])
+
+    def test_merge_and_push_wait_when_the_waiting_file_is_one_it_changes(self):
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        self.guard_path(a).write_text(self.BROKEN)
+        self.seed_files({"modules/guards/hooks/guard.py": "import sys\nsys.exit(0)\n# from b\n"}, "other machine")
+        with self.window(30), mock.patch.object(Engine, "push") as push:
+            engine, report = a.sync()
+        push.assert_not_called()
+        self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.guard_path(a).read_text(), self.BROKEN)
+        self.assertEqual(self.checkout_holds(engine), [])
+        self.assertEqual(len([n for n in report.notes if "guard.py" in n]), 1)
+        self.assertTrue([n for n in report.notes if n.startswith("The merge")])
+        with mock.patch.object(Engine, "push") as push:
+            a.sync()   # Window 0 again: the file is checked, held, and the merge and push go ahead.
+        push.assert_called()
+
+    def test_half_written_kit_file_is_not_read_and_raises_no_alert(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        installed = a.layout.installed / "guards" / "hooks" / "guard.py"
+        before = installed.read_text()
+        (a.layout.config / "kit.toml").write_text("format = 1\n[[modules\n")
+        with self.window(30):
+            engine, report = a.sync()
+        self.assertEqual(self.alert_messages(engine), [])
+        self.assertEqual([n for n in report.notes if "kit.toml" in n], ["kit.toml is still being written, so nothing was read from the config repo or installed this time."])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(installed.read_text(), before)
+
+    HALF_WRITTEN = "format = 1\n[[modules\n"
+
+    def write_half_written_kit_file(self, machine):
+        (machine.layout.config / "kit.toml").write_text(self.HALF_WRITTEN)
+
+    def test_kit_file_written_during_the_commit_step_is_not_read_afterwards(self):
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        original = Engine.commit_local
+
+        def commit_then_write(engine, message):
+            original(engine, message)
+            self.write_half_written_kit_file(a)
+
+        with self.window(30), mock.patch.object(Engine, "commit_local", autospec=True, side_effect=commit_then_write):
+            engine, report = a.sync()
+        self.assertEqual(self.alert_messages(engine), [])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(len([n for n in report.notes if "kit.toml" in n]), 1)
+
+    def test_kit_file_written_during_the_merge_is_not_read_afterwards(self):
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        self.seed_files({"modules/guards/hooks/guard.py": "import sys\nsys.exit(0)\n# from b\n"}, "other machine")
+        original = Engine.merge_remote
+
+        def merge_then_write(engine):
+            merged = original(engine)
+            self.write_half_written_kit_file(a)
+            return merged
+
+        with self.window(30), mock.patch.object(Engine, "merge_remote", autospec=True, side_effect=merge_then_write):
+            engine, report = a.sync()
+        self.assertIn("# from b", self.guard_path(a).read_text())
+        self.assertEqual(self.alert_messages(engine), [])
+        self.assertEqual(report.errors, [])
+        self.assertEqual(len([n for n in report.notes if "kit.toml" in n]), 1)
+
+    def test_policy_is_not_reloaded_from_a_kit_file_written_during_the_merge(self):
+        from unittest import mock
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+
+        def write_bad_policy(engine):
+            (a.layout.config / "kit.toml").write_text('format = 1\n[policy]\ncode_changes = "bogus"\n')
+            return True
+
+        with a.env():
+            engine = Engine(a.layout)
+            engine.settle_seconds = 30
+            before = engine.machine.policy_problems
+            with mock.patch.object(Engine, "_merge_remote", autospec=True, side_effect=write_bad_policy):
+                engine.merge_remote()
+            self.assertEqual(engine.machine.policy_problems, before)
+            engine.settle_seconds = 0
+            with mock.patch.object(Engine, "_merge_remote", autospec=True, return_value=True):
+                engine.merge_remote()
+            self.assertTrue(engine.machine.policy_problems)   # Read once the file has settled.
+
+    def test_policy_problem_of_a_half_written_kit_file_waits_for_the_next_run(self):
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        (a.layout.config / "kit.toml").write_text('format = 1\n[policy]\ncode_changes = "bogus"\n')
+        with a.env():
+            self.assertTrue(Engine(a.layout).machine.policy_problems)   # Settled at window 0: reported.
+        with self.window(30), a.env():
+            engine = Engine(a.layout)
+        self.assertEqual(engine.machine.policy_problems, [])
+        self.assertTrue([n for n in engine.machine.policy_notes if "still being written" in n])
+
+    def test_policy_problem_of_a_just_rewritten_committed_kit_file_is_reported(self):
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        (a.layout.config / "kit.toml").write_text('format = 1\n[policy]\ncode_changes = "bogus"\n')
+        git(a.layout.config, "commit", "-qam", "bad policy")   # Finished, as after a merge or checkout.
+        with self.window(30), a.env():
+            engine = Engine(a.layout)
+        self.assertTrue(engine.machine.policy_problems)
+
+    def test_deferral_record_of_a_path_that_left_the_checkout_is_dropped_even_when_the_run_stops_early(self):
+        import json
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        path = "modules/guards/hooks/guard.py"
+        index = a.layout.state / "index.json"
+        self.guard_path(a).write_text(self.FIXED)
+        with self.window(30):
+            a.sync()
+            self.assertIn(path, json.loads(index.read_text())["deferred"])
+            self.age(self.guard_path(a), 120)
+            git(a.layout.config, "add", path)
+            git(a.layout.config, "commit", "-q", "--no-verify", "-m", "landed")
+            data = json.loads(index.read_text())
+            data["deferred"][path] = time.time() - 700
+            index.write_text(json.dumps(data))
+            self.write_half_written_kit_file(a)
+            a.sync()   # Stops at the half-written kit.toml.
+            self.assertNotIn(path, json.loads(index.read_text()).get("deferred", {}))
+            git(a.layout.config, "checkout", "kit.toml")
+            self.age(a.layout.config / "kit.toml", 120)
+            self.guard_path(a).write_text(self.FIXED + "# again\n")
+            engine, report = a.sync()
+        self.assertTrue([n for n in report.notes if path in n])
+        self.assertEqual(self.checkout_holds(engine), [])
+
+    def test_merge_waits_for_a_file_named_like_a_folder_it_adds(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        (a.layout.config / "docs").write_text("draft\n")
+        self.seed_files({"docs/readme.md": "from b\n"}, "other machine")
+        with self.window(30):
+            _engine, report = a.sync()
+        self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+        self.assertTrue([n for n in report.notes if n.startswith("The merge")])
+
+    def test_merge_waits_for_a_file_inside_a_folder_named_like_a_file_it_adds(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        (a.layout.config / "docs").mkdir()
+        (a.layout.config / "docs" / "draft.txt").write_text("draft\n")
+        self.seed_files({"docs": "from b\n"}, "other machine")
+        with self.window(30):
+            _engine, report = a.sync()
+        self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+        self.assertTrue([n for n in report.notes if n.startswith("The merge")])
+
+    def test_corrupt_deferral_records_are_dropped(self):
+        import json
+        from agent_kit_sync.state import Index
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        index = a.layout.state / "index.json"
+        for bad, expected in (([1, 2], {}), ("x", {}), ({"a": "x", "b": 3, "c": None, "d": True, "e": [1]}, {"b": 3.0})):
+            data = json.loads(index.read_text())
+            data["deferred"] = bad
+            index.write_text(json.dumps(data))
+            self.assertEqual(Index(a.layout).deferred, expected)
+            engine, report = a.sync()
+            self.assertEqual(report.errors, [])
+
+    def test_staged_recent_file_makes_every_changed_file_wait(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        self.guard_path(a).write_text(self.BROKEN)
+        git(a.layout.config, "add", "modules/guards/hooks/guard.py")
+        other = a.layout.config / "scratch.txt"
+        other.write_text("draft\n")
+        with self.window(30):
+            engine, report = a.sync()
+        self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.checkout_holds(engine), [])
+        self.assertEqual(self.guard_path(a).read_text(), self.BROKEN)
+        self.assertTrue(other.exists())
+        self.assertIn("M ", git(a.layout.config, "status", "--porcelain")[:2])
+
+    def test_rename_with_a_recent_side_is_left_whole(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        head = git(a.layout.config, "rev-parse", "HEAD")
+        git(a.layout.config, "mv", "modules/guards/hooks/guard.py", "modules/guards/hooks/guard2.py")
+        with self.window(30):
+            engine, report = a.sync()
+        self.assertEqual(git(a.layout.config, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.checkout_holds(engine), [])
+        self.assertTrue((a.layout.config / "modules/guards/hooks/guard2.py").exists())
+        self.assertFalse(self.guard_path(a).exists())
+
+    def held_with_head_at_saved_edit(self):
+        """A machine with a hold whose saved edit has since been committed, and the engine to test it with."""
+        from agent_kit_sync.engine import Engine
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        self.guard_path(a).write_text(self.BROKEN)
+        engine, _report = a.sync()
+        entry = self.checkout_holds(engine)[0]
+        ours = engine.held.blob(entry, "ours")
+        self.guard_path(a).write_bytes(ours)
+        git(a.layout.config, "add", "modules/guards/hooks/guard.py")
+        git(a.layout.config, "commit", "-q", "--no-verify", "-m", "the saved edit lands")
+        with a.env():
+            return a, Engine(a.layout)
+
+    def test_hold_closes_when_clean_and_at_the_saved_edit(self):
+        a, engine = self.held_with_head_at_saved_edit()
+        with a.env():
+            engine._close_superseded_checkout_holds()
+        self.assertEqual(self.checkout_holds(engine), [])
+
+    def test_hold_stays_when_its_file_is_dirty(self):
+        a, engine = self.held_with_head_at_saved_edit()
+        self.guard_path(a).write_text(self.BROKEN + "# more\n")
+        with a.env():
+            engine._close_superseded_checkout_holds()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+
+    def test_hold_stays_when_git_cannot_be_read(self):
+        from unittest import mock
+        from agent_kit_sync import gitops
+        a, engine = self.held_with_head_at_saved_edit()
+        error = gitops.GitReadError(["show"], 1, "boom")
+        with a.env(), mock.patch.object(gitops, "show", side_effect=error):
+            engine._close_superseded_checkout_holds()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        with a.env(), mock.patch.object(gitops, "status_entries", side_effect=error):
+            engine._close_superseded_checkout_holds()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+
+    def test_deleting_a_held_file_keeps_its_hold(self):
+        self.hook_config()
+        a = self.machine("a")
+        a.sync()
+        self.guard_path(a).write_text(self.BROKEN)
+        engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
+        self.guard_path(a).unlink()
+        engine, _report = a.sync()
+        self.assertEqual(len(self.checkout_holds(engine)), 1)
 
     def test_failing_hook_sets_back_only_its_own_entry(self):
         self.hook_config()
