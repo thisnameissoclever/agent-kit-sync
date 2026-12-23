@@ -65,6 +65,57 @@ def _resolved_tool_kind(app: str, calling: str, tool_name: str) -> str:
     return kind
 
 
+def _exclusion_kind(app: str, calling: str, raw: dict, translated: dict, translation_ok: bool):
+    """Return a kind only for an exact native name and a successful translation."""
+    if not translation_ok:
+        return None
+    if calling == "antigravity":
+        call = raw.get("toolCall")
+        if not isinstance(call, dict) or not isinstance(call.get("args"), dict):
+            return None
+        name = call.get("name")
+        tool_input = call["args"]
+        names = APP_TOOLS["antigravity"]
+    else:
+        if not isinstance(raw.get("tool_input"), dict):
+            return None
+        name = raw.get("tool_name")
+        tool_input = raw["tool_input"]
+        names = APP_TOOLS.get(app, {})
+    if not isinstance(name, str):
+        return None
+    # MCP names and wrappers can contain arbitrary operations; always run their hooks.
+    known = any(name in values for kind, values in names.items() if kind != "mcp")
+    if calling == "cursor":
+        known = known or name in ("Shell", "StrReplace", "MultiStrReplace", "EditNotebook")
+    elif calling == "codex":
+        known = known or name in ("exec_command", "shell", "local_shell")
+    translated_name = translated.get("tool_name")
+    if not known or not isinstance(translated_name, str):
+        return None
+    kind = _resolved_tool_kind(app, calling, translated_name)
+    if kind in ("read", "search") and _contains_command_field(tool_input):
+        return None
+    return kind if kind in ("shell", "read", "write", "edit", "search", "web", "task") else None
+
+
+def _contains_command_field(value):
+    """Keep hooks on suspicious extra fields, including fields in nested arguments."""
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        if isinstance(current, dict):
+            for key, child in current.items():
+                if isinstance(key, str):
+                    key = key.casefold()
+                    if "command" in key or "script" in key or key in ("cmd", "shell", "bash", "powershell", "code"):
+                        return True
+                pending.append(child)
+        elif isinstance(current, list):
+            pending.extend(current)
+    return False
+
+
 def matcher_for(app: str, tools) -> str:
     """A regex matching the app's names for the tool kinds, or "*" for every tool."""
     if not tools:
@@ -482,6 +533,7 @@ def main(layout_root, launcher, app: str, event: str) -> int:
     calling = caller(app, payload)
     raw_payload = payload
     run_user_prompt = True
+    translation_ok = True
     if calling == "cursor":
         # Cursor sends its own input; every hook gets the input Claude Code would have sent. Each step
         # falls back instead of failing, because a dispatcher that crashes runs no hook at all.
@@ -489,6 +541,7 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         try:
             payload = cursor.to_claude(event, payload)
         except Exception:
+            translation_ok = False
             # Keep at least Claude Code's event and tool names, which hooks check first.
             payload = dict(without_transcripts(payload), hook_event_name=APP_EVENTS["claude"].get(event, payload.get("hook_event_name")))
             name = payload.get("tool_name")
@@ -510,6 +563,7 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         try:
             payload = antigravity.to_claude(event, raw_payload)
         except Exception:
+            translation_ok = False
             payload = dict(without_transcripts(raw_payload), hook_event_name=APP_EVENTS["claude"].get(event, raw_payload.get("hook_event_name")))
             name = antigravity.raw_tool_name(raw_payload)
             if name:
@@ -534,6 +588,11 @@ def main(layout_root, launcher, app: str, event: str) -> int:
     if event in ("pre_tool_use", "post_tool_use") and hooks:
         kind = _resolved_tool_kind(app, calling, str(payload.get("tool_name", "")))
         hooks = [h for h in hooks if not h.get("tools") or kind in h["tools"]]
+        if event == "pre_tool_use":
+            excluded_kind = _exclusion_kind(app, calling, raw_payload, payload, translation_ok)
+            if excluded_kind is not None:
+                hooks = [h for h in hooks if not isinstance(h.get("exclude_tools"), list)
+                         or excluded_kind not in h["exclude_tools"]]
     hooks.sort(key=lambda h: (h.get("order", 0), h.get("name", "")))
     if calling == "cursor":
         if hooks:
