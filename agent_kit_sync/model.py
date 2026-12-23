@@ -253,6 +253,11 @@ def _exists(module: Module, tree, rel: str) -> bool:
 def _check_files(module: Module, tree=None) -> None:
     for item in module.items:
         rel = None
+        if item.kind == "hook" and "exclude_tools" in item.data:
+            excluded_tools = item.data["exclude_tools"]
+            kinds = ("shell", "read", "write", "edit", "search", "web", "task", "mcp")
+            if not isinstance(excluded_tools, list) or any(not isinstance(kind, str) or kind not in kinds for kind in excluded_tools):
+                raise ConfigError(f"module {module.name}: hook {item.name} exclude_tools must be a list of canonical tool kinds: {', '.join(kinds)}")
         if item.kind in ("section", "agent", "hook"):
             rel = item.data.get("file")
         elif item.kind == "skill":

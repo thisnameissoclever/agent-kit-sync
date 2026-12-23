@@ -94,13 +94,14 @@ def _exclusion_kind(app: str, calling: str, raw: dict, translated: dict, transla
     if not known or not isinstance(translated_name, str):
         return None
     kind = _resolved_tool_kind(app, calling, translated_name)
-    if kind in ("read", "search") and _contains_command_field(tool_input):
+    if kind in ("read", "search") and (_contains_sensitive_field(tool_input)
+                                       or _contains_sensitive_field(translated.get("tool_input"))):
         return None
     return kind if kind in ("shell", "read", "write", "edit", "search", "web", "task") else None
 
 
-def _contains_command_field(value):
-    """Keep hooks on suspicious extra fields, including fields in nested arguments."""
+def _contains_sensitive_field(value):
+    """Keep hooks on fields that could carry commands or edits, including nested fields."""
     pending = [value]
     while pending:
         current = pending.pop()
@@ -108,7 +109,10 @@ def _contains_command_field(value):
             for key, child in current.items():
                 if isinstance(key, str):
                     key = key.casefold()
-                    if "command" in key or "script" in key or key in ("cmd", "shell", "bash", "powershell", "code"):
+                    if "command" in key or "script" in key or key in (
+                        "cmd", "shell", "bash", "powershell", "code", "input", "patch", "content",
+                        "file_text", "new_string", "new_source", "body", "text", "message", "edits",
+                    ):
                         return True
                 pending.append(child)
         elif isinstance(current, list):

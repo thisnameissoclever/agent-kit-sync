@@ -394,7 +394,22 @@ class WindowsHookCommandTests(unittest.TestCase):
 
 
 class ExclusionDispatchTests(unittest.TestCase):
-    def selected(self, app, event, payload, *, fail_translation=False):
+    def test_manifest_exclusions_are_canonical_kind_lists(self):
+        from agent_kit_sync.model import ConfigError, load_module
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            (folder / "hook.py").write_text("pass\n", encoding="utf-8")
+            prefix = '[[hooks]]\nname = "guard"\nfile = "hook.py"\nevents = ["pre_tool_use"]\n'
+            for entry in ('exclude_tools = ["read", "search"]', 'exclude_tools = []', ''):
+                (folder / "module.toml").write_text(prefix + entry + "\n", encoding="utf-8")
+                load_module(folder, "test", False)
+            for entry in ('exclude_tools = "read"', 'exclude_tools = ["Read"]', 'exclude_tools = [42]', 'exclude_tools = ["unknown"]'):
+                with self.subTest(entry=entry):
+                    (folder / "module.toml").write_text(prefix + entry + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ConfigError, "exclude_tools must be a list"):
+                        load_module(folder, "test", False)
+
+    def selected(self, app, event, payload, *, fail_translation=False, translated_input=None):
         hooks = [
             {"name": "excluded", "events": ["pre_tool_use", "post_tool_use", "stop"], "exclude_tools": ["read", "search"]},
             {"name": "legacy", "events": ["pre_tool_use", "post_tool_use", "stop"]},
@@ -421,6 +436,10 @@ class ExclusionDispatchTests(unittest.TestCase):
                 if fail_translation:
                     from agent_kit_sync import cursor
                     with mock.patch.object(cursor, "to_claude", side_effect=ValueError("bad input")):
+                        dispatch.main(root, "launcher", app, event)
+                elif translated_input is not None:
+                    from agent_kit_sync import cursor
+                    with mock.patch.object(cursor, "claude_tool_input", return_value=translated_input):
                         dispatch.main(root, "launcher", app, event)
                 else:
                     dispatch.main(root, "launcher", app, event)
@@ -452,10 +471,18 @@ class ExclusionDispatchTests(unittest.TestCase):
     def test_malformed_input_and_other_events_preserve_hooks(self):
         self.assertEqual(self.selected("claude", "pre_tool_use", {"tool_name": "Read", "tool_input": None}),
                          ["excluded", "legacy", "positive"])
-        for field in ("command", "Commands", "script", "cmd"):
-            with self.subTest(field=field):
-                payload = {"tool_name": "Read", "tool_input": {"extra": [{field: "do work"}]}}
-                self.assertEqual(self.selected("claude", "pre_tool_use", payload), ["excluded", "legacy", "positive"])
+        for name in ("Read", "Grep", "Glob"):
+            expected = ["excluded", "legacy", "positive"] if name == "Read" else ["excluded", "legacy"]
+            for field in ("command", "Commands", "script", "cmd", "input", "patch", "content", "file_text",
+                          "new_string", "new_source", "body", "text", "message", "edits"):
+                with self.subTest(name=name, field=field):
+                    payload = {"tool_name": name, "tool_input": {"extra": [{field: "do work"}]}}
+                    self.assertEqual(self.selected("claude", "pre_tool_use", payload), expected)
+        for name, field in (("Read", "file_path"), ("Grep", "pattern"), ("Glob", "path")):
+            expected = ["legacy", "positive"] if name == "Read" else ["legacy"]
+            self.assertEqual(self.selected("claude", "pre_tool_use", {"tool_name": name, "tool_input": {field: "value"}}), expected)
+        self.assertEqual(self.selected("claude", "pre_tool_use", {"cursor_version": "1", "tool_name": "Grep", "tool_input": {"pattern": "x"}},
+                                       translated_input={"patch": "x"}), ["excluded", "legacy"])
         self.assertEqual(self.selected("claude", "post_tool_use", {"tool_name": "Read", "tool_input": {}}),
                          ["excluded", "legacy", "positive"])
         self.assertEqual(self.selected("claude", "stop", {}), ["excluded", "legacy"])
