@@ -1,14 +1,17 @@
 """The dispatcher, hook registration, and the launcher, run as an agent app would run them."""
 
 import json
+import io
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from support import ROOT, TwoMachines, git, remove_tree
 from agent_kit_sync import processes
@@ -24,6 +27,7 @@ HOOK_MODULE = """
     tests = ["tests/test_pass.py"]
     events = ["pre_tool_use"]
     tools = ["shell"]
+    exclude_tools = ["read", "search"]
     protocol = "native"
     timeout = 5
     on_failure = "open"
@@ -389,6 +393,101 @@ class WindowsHookCommandTests(unittest.TestCase):
             remove_tree(folder)
 
 
+class ExclusionDispatchTests(unittest.TestCase):
+    def test_manifest_exclusions_are_canonical_kind_lists(self):
+        from agent_kit_sync.model import ConfigError, load_module
+        with tempfile.TemporaryDirectory() as root:
+            folder = Path(root)
+            (folder / "hook.py").write_text("pass\n", encoding="utf-8")
+            prefix = '[[hooks]]\nname = "guard"\nfile = "hook.py"\nevents = ["pre_tool_use"]\n'
+            for entry in ('exclude_tools = ["read", "search"]', 'exclude_tools = []', ''):
+                (folder / "module.toml").write_text(prefix + entry + "\n", encoding="utf-8")
+                load_module(folder, "test", False)
+            for entry in ('exclude_tools = "read"', 'exclude_tools = ["Read"]', 'exclude_tools = [42]', 'exclude_tools = ["unknown"]'):
+                with self.subTest(entry=entry):
+                    (folder / "module.toml").write_text(prefix + entry + "\n", encoding="utf-8")
+                    with self.assertRaisesRegex(ConfigError, "exclude_tools must be a list"):
+                        load_module(folder, "test", False)
+
+    def selected(self, app, event, payload, *, fail_translation=False, translated_input=None):
+        hooks = [
+            {"name": "excluded", "events": ["pre_tool_use", "post_tool_use", "stop"], "exclude_tools": ["read", "search"]},
+            {"name": "legacy", "events": ["pre_tool_use", "post_tool_use", "stop"]},
+            {"name": "positive", "events": ["pre_tool_use", "post_tool_use"], "tools": ["read"]},
+        ]
+        for hook in hooks:
+            hook["module"] = "test"
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root) / "state"
+            state.mkdir()
+            (state / "index.json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+            launched = []
+
+            def run(hook, *args):
+                launched.append(hook["name"])
+                return {"hook": hook, "code": 0, "stdout": b"", "stderr": b""}
+
+            stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()), encoding="utf-8")
+            stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+            with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                    mock.patch.object(dispatch, "run_one", side_effect=run), \
+                    mock.patch.object(dispatch, "copies_changed", return_value=False), \
+                    mock.patch.dict(os.environ, {"AGENT_KIT_SYNC_NO_BACKGROUND": "1"}):
+                if fail_translation:
+                    from agent_kit_sync import cursor
+                    with mock.patch.object(cursor, "to_claude", side_effect=ValueError("bad input")):
+                        dispatch.main(root, "launcher", app, event)
+                elif translated_input is not None:
+                    from agent_kit_sync import cursor
+                    with mock.patch.object(cursor, "claude_tool_input", return_value=translated_input):
+                        dispatch.main(root, "launcher", app, event)
+                else:
+                    dispatch.main(root, "launcher", app, event)
+            return launched
+
+    def test_native_selection_and_positive_filter(self):
+        for name, expected in (("Read", ["legacy", "positive"]), ("Grep", ["legacy"]),
+                               ("Glob", ["legacy"]), ("Bash", ["excluded", "legacy"]),
+                               ("Write", ["excluded", "legacy"]), ("read", ["excluded", "legacy", "positive"]),
+                               ("mcp__server__read", ["excluded", "legacy"]),
+                               ("functions.exec_command", ["excluded", "legacy"])):
+            with self.subTest(name=name):
+                self.assertEqual(self.selected("claude", "pre_tool_use", {"tool_name": name, "tool_input": {}}), expected)
+
+    def test_translations_and_failure(self):
+        for name, expected in (("Read", ["legacy", "positive"]), ("Grep", ["legacy"]),
+                               ("Shell", ["excluded", "legacy"]), ("MCP:read", ["excluded", "legacy"])):
+            with self.subTest(cursor=name):
+                payload = {"cursor_version": "1", "tool_name": name, "tool_input": {}}
+                self.assertEqual(self.selected("claude", "pre_tool_use", payload), expected)
+        payload = {"cursor_version": "1", "tool_name": "Read", "tool_input": {}}
+        self.assertEqual(self.selected("claude", "pre_tool_use", payload, fail_translation=True), ["excluded", "legacy", "positive"])
+        for name, expected in (("read_file", ["legacy", "positive"]), ("grep_search", ["legacy"]),
+                               ("run_command", ["excluded", "legacy"]), ("call_mcp_tool", ["excluded", "legacy"])):
+            with self.subTest(antigravity=name):
+                payload = {"toolCall": {"name": name, "args": {}}}
+                self.assertEqual(self.selected("antigravity", "pre_tool_use", payload), expected)
+
+    def test_malformed_input_and_other_events_preserve_hooks(self):
+        self.assertEqual(self.selected("claude", "pre_tool_use", {"tool_name": "Read", "tool_input": None}),
+                         ["excluded", "legacy", "positive"])
+        for name in ("Read", "Grep", "Glob"):
+            expected = ["excluded", "legacy", "positive"] if name == "Read" else ["excluded", "legacy"]
+            for field in ("command", "Commands", "script", "cmd", "input", "patch", "content", "file_text",
+                          "new_string", "new_source", "body", "text", "message", "edits"):
+                with self.subTest(name=name, field=field):
+                    payload = {"tool_name": name, "tool_input": {"extra": [{field: "do work"}]}}
+                    self.assertEqual(self.selected("claude", "pre_tool_use", payload), expected)
+        for name, field in (("Read", "file_path"), ("Grep", "pattern"), ("Glob", "path")):
+            expected = ["legacy", "positive"] if name == "Read" else ["legacy"]
+            self.assertEqual(self.selected("claude", "pre_tool_use", {"tool_name": name, "tool_input": {field: "value"}}), expected)
+        self.assertEqual(self.selected("claude", "pre_tool_use", {"cursor_version": "1", "tool_name": "Grep", "tool_input": {"pattern": "x"}},
+                                       translated_input={"patch": "x"}), ["excluded", "legacy"])
+        self.assertEqual(self.selected("claude", "post_tool_use", {"tool_name": "Read", "tool_input": {}}),
+                         ["excluded", "legacy", "positive"])
+        self.assertEqual(self.selected("claude", "stop", {}), ["excluded", "legacy"])
+
+
 class DispatchUnitTests(unittest.TestCase):
     def test_matcher_and_tool_kinds(self):
         self.assertEqual(dispatch.tool_kind("claude", "Bash"), "shell")
@@ -616,6 +715,8 @@ class InstalledToolTests(TwoMachines):
         self.install()
         index = json.loads((self.a.layout.state / "index.json").read_text(encoding="utf-8"))
         by_name = {h["name"]: h for h in index["hooks"]}
+        self.assertEqual(by_name["no-rm"]["exclude_tools"], ["read", "search"])
+        self.assertEqual(by_name["z-forked"]["exclude_tools"], [])
         self.assertIs(by_name["z-forked"]["fork"], True)
         self.assertNotIn("fork", by_name["no-rm"])
         payload = json.dumps({"session_id": "f1", "hook_event_name": "SessionStart"}).encode()
