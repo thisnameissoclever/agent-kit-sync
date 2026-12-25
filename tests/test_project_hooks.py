@@ -1,7 +1,9 @@
 """Hooks from [[project_hooks]] run only for sessions in the repositories they name."""
 
 import json
+import os
 import unittest
+from unittest import mock
 
 from support import git
 from test_project_items_sync import HookCase
@@ -22,15 +24,18 @@ EXTRA = {"modules/sample-rules/hooks/guard.py": GUARD, "modules/sample-rules/tes
 class ProjectHookCase(HookCase):
     def setup_hook(self, manifest=MANIFEST, name="a"):
         self.start(manifest, extra=EXTRA)
-        machine = self.machine_with(name, apps=("claude", "codex", "cursor"))
+        machine = self.machine_with(name, apps=("claude", "codex", "cursor", "antigravity"))
         repo = resolved_path(self.repo(machine, "sample-app"))
         git(repo, "remote", "add", "origin", "https://github.com/example-owner/sample-app.git")
         self.launcher(machine)
         return machine, repo
 
-    def hook(self, machine, cwd, payload=None, app="claude"):
+    def hook(self, machine, cwd, payload=None, app="claude", project_dir=None):
         data = {"tool_name": "Bash", "tool_input": {"command": "ls"}, "session_id": "s1", "cwd": str(cwd), **(payload or {})}
-        with machine.env():
+        if cwd is None:
+            del data["cwd"]
+        # Set here, never inherited: the tests may themselves run inside Claude Code.
+        with machine.env(), mock.patch.dict(os.environ, {"CLAUDE_PROJECT_DIR": str(project_dir or "")}):
             return processes.run([sys.executable, "-I", "-S", str(machine.layout.launcher), "hook", app, "pre_tool_use"],
                                  input=json.dumps(data).encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
 
@@ -109,6 +114,67 @@ class DispatchTests(ProjectHookCase):
         lines = self.log(machine).splitlines()
         self.assertEqual(len(lines), 2, lines)
 
+    def test_a_hook_that_fails_closed_runs_when_the_folder_is_unknown(self):
+        machine, repo = self.setup_hook(MANIFEST + 'on_failure = "closed"\n')
+        machine.sync()
+        broken = machine.path("broken")
+        broken.mkdir()
+        (broken / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
+        other = resolved_path(self.repo(machine, "other-app"))
+        for folder in (broken, machine.path("missing"), None):
+            self.assertTrue(self.ran(machine, folder), folder)
+        self.assertFalse(self.ran(machine, other))
+        self.assertFalse(self.ran(machine, machine.home))
+
+    def test_claude_project_dir_counts(self):
+        machine, repo = self.setup_hook()
+        machine.sync()
+        other = resolved_path(self.repo(machine, "other-app"))
+        self.assertTrue(self.ran(machine, other, project_dir=repo))
+        self.assertFalse(self.ran(machine, other, project_dir=other))
+
+    def test_status_shows_what_was_skipped_because_the_folder_was_unknown(self):
+        machine, _repo = self.setup_hook()
+        machine.sync()
+        self.assertFalse(self.ran(machine, machine.path("missing")))
+        status = self.status(machine)
+        self.assertIn("skipped sample-rules/guard, because the session's folder is unknown", status)
+
+    def test_an_antigravity_workspace_folder_counts(self):
+        machine, repo = self.setup_hook()
+        machine.sync()
+        other = resolved_path(self.repo(machine, "other-app"))
+        call = {"conversationId": "c1", "toolCall": {"name": "run_command", "args": {"CommandLine": "ls"}}}
+        self.assertTrue(self.ran(machine, None, payload=dict(call, workspacePaths=[str(other), str(repo)]), app="antigravity"))
+        self.assertFalse(self.ran(machine, None, payload=dict(call, workspacePaths=[str(other)]), app="antigravity"))
+
+    def test_a_hook_moves_between_the_two_tables(self):
+        everywhere = MANIFEST.replace("project_hooks", "hooks").replace('repositories = ["example-owner/sample-app"]\n', "")
+        machine, repo = self.setup_hook(everywhere)
+        other = resolved_path(self.repo(machine, "other-app"))
+        machine.sync()
+        self.assertTrue(self.ran(machine, other))
+        for number, (manifest, elsewhere) in enumerate(((MANIFEST, False), (everywhere, True))):
+            self.seed_files({"modules/sample-rules/module.toml": manifest}, f"move the hook {number}")
+            engine, _report = machine.sync()
+            self.clean(engine)
+            self.assertEqual(self.ran(machine, other), elsewhere)
+            self.assertTrue(self.ran(machine, repo))
+
+    def test_a_pin_that_leaves_the_hook_unregistered_is_reported(self):
+        everywhere = MANIFEST.replace("project_hooks", "hooks").replace('repositories = ["example-owner/sample-app"]\n', "")
+        machine, _repo = self.setup_hook(everywhere)
+        machine.sync()
+        old = git(machine.layout.config, "rev-parse", "HEAD").strip()
+        self.seed_files({"modules/sample-rules/module.toml": MANIFEST}, "scope the hook")
+        machine.sync()
+        data = machine.machine_data()
+        data["overrides"] = {"sample-rules/guard": {"kind": "pin", "commit": old}}
+        machine.write_machine(data)
+        machine.sync()
+        self.assertEqual(self.hooks(machine), [])
+        self.assertIn("Project hook sample-rules/guard is not registered on this machine", self.status(machine))
+
     def test_no_checkout_on_this_machine_runs_nowhere(self):
         machine, repo = self.setup_hook(MANIFEST.replace("sample-app", "absent-app"))
         engine, _report = machine.sync()
@@ -121,6 +187,7 @@ class DispatchTests(ProjectHookCase):
         machine, repo = self.setup_hook()
         machine.sync()
         self.assertIn(f"Project hook sample-rules/guard runs only for sessions in: example-owner/sample-app ({repo}", self.status(machine))
+        self.assertNotIn("Project skill", self.status(machine))
 
     def test_a_global_version_does_not_return_after_the_scope_is_accepted(self):
         machine, repo = self.setup_hook()

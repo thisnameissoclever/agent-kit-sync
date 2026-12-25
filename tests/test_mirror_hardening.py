@@ -1,0 +1,538 @@
+"""[[project_mirrors]] when things go wrong: loops, hooks, other computers, odd sources, and slow or refused pushes.
+
+The fixtures are those of test_project_mirrors: local bare repositories in temporary folders.
+"""
+
+import io
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+from support import git
+from test_project_mirrors import AGENT, EDITOR, GENERATED, MANIFEST, SKILL, MirrorCase
+from agent_kit_sync import gitops, mirrors, processes, project_skills, toml
+from agent_kit_sync.cli import main
+
+KEY = "example-owner/sample-app"
+CODEX = ".codex/agents/reviewer.toml"
+
+
+def agent(extra="", tools="Read, Grep, Bash", name="reviewer"):
+    lines = f"name: {name}\ndescription: Review a change\n" + (f"tools: {tools}\n" if tools else "") + extra
+    return f"---\n{lines}---\nLook at the change.\n"
+
+
+class HardCase(MirrorCase):
+    def sync(self, machine):
+        engine, report = machine.sync()
+        return engine, report
+
+    def keys(self, engine):
+        return sorted(a["key"] for a in engine.alerts.open())
+
+    def messages(self, engine):
+        return " ".join(a["message"] for a in engine.alerts.open())
+
+    def command(self, machine, *args):
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            code = main(list(args))
+        return code, out.getvalue()
+
+    def hook(self, git_dir, name, text):
+        path = git_dir / "hooks" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+        path.chmod(0o755)
+        return path
+
+
+class TimeoutTests(HardCase):
+    def test_a_timeout_ends_the_whole_process_tree(self):
+        marker, script = self.tmp / "late.txt", self.tmp / "parent.py"
+        script.write_text(
+            "import subprocess, sys, time\n"
+            f"child = {('import time, pathlib; time.sleep(9); pathlib.Path(' + repr(marker.as_posix()) + ').write_text(chr(120))')!r}\n"
+            "subprocess.Popen([sys.executable, '-c', child])\n"
+            "time.sleep(40)\n", encoding="utf-8")
+        alias = f"alias.slow=!\"{Path(sys.executable).as_posix()}\" \"{script.as_posix()}\""
+        started = time.monotonic()
+        with self.assertRaises(gitops.GitError) as caught:
+            gitops.run(None, "-c", alias, "slow", plain=True, timeout=4)   # limit-is-subject: the timeout under test.
+        self.assertEqual(caught.exception.code, -1)
+        self.assertLess(time.monotonic() - started, 30)
+        time.sleep(max(0, 12 - (time.monotonic() - started)))
+        self.assertFalse(marker.exists(), "a grandchild outlived the timeout")
+
+
+class OwnershipTests(HardCase):
+    def test_a_copy_of_an_unknown_mirror_is_never_taken_over(self):
+        machine, _repo = self.setup_mirror()
+        old = "stale = true\n"
+        entry = {"mirror": "other/copies", "source": ".claude/agents/reviewer.md", "source_hash": "", "copy_hash": mirrors.sha256(old.encode())}
+        self.publish({CODEX: old, mirrors.MANIFEST: mirrors.manifest_bytes({CODEX: entry}).decode()})
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(self.show(CODEX), old)
+        self.assertEqual(self.manifest()[CODEX], entry)
+
+    def test_a_declined_apps_change_pauses_the_mirror(self):
+        narrow = 'apps = ["claude", "codex", "antigravity"]\n'
+        ask = {"new_items": "apply", "code_changes": "ask", "other_changes": "ask", "outgoing": "push"}
+        first, _ = self.setup_mirror(narrow + MANIFEST)
+        second, _ = self.setup_mirror(narrow + MANIFEST, name="b", start=False, approve=False, policy=ask)
+        self.sync(first)
+        self.sync(second)
+        self.assertIn(CODEX, self.files())
+        self.change('apps = ["claude"]\n' + MANIFEST)
+        self.sync(first)
+        self.assertNotIn(CODEX, self.files())
+        head = self.head()
+        _engine, report = self.sync(second)
+        self.assertEqual(self.head(), head, "a computer with the earlier definition brought the copies back")
+        for held in report.held:
+            self.command(second, "held", "resolve", held, "decline")
+        self.sync(second)
+        self.sync(first)
+        self.assertEqual(self.head(), head)
+
+    def test_a_pinned_mirror_waits(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        data = machine.machine_data()
+        data["overrides"] = {"sample-rules/copies": {"kind": "pin", "commit": git(machine.layout.config, "rev-parse", "HEAD").strip()}}
+        machine.write_machine(data)
+        self.change(MANIFEST + 'exclude = ["agents/reviewer"]\n')
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head)
+        self.assertIn("waits, because this computer keeps an earlier version", self.status(machine))
+
+
+class LoopTests(HardCase):
+    def test_a_branch_put_back_is_corrected_only_once(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        self.publish({".claude/agents/reviewer.md": agent().replace("Look", "Read")})
+        self.sync(machine)
+        corrected = self.head()
+        git(self.dev, "pull", "-q", "--rebase", "origin", "main")
+        git(self.dev, "revert", "--no-edit", corrected)
+        git(self.dev, "push", "-q", "origin", "HEAD:main")
+        reverted = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), reverted)
+        self.assertEqual(self.keys(engine), [f"mirror-loop:{KEY}"])
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), reverted)
+        self.publish({".claude/agents/reviewer.md": agent().replace("Look", "Check")})
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertIn("Check", self.show(CODEX))
+
+    def test_repair_resumes_a_stopped_repository(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        self.publish({".claude/agents/reviewer.md": agent().replace("Look", "Read")})
+        self.sync(machine)
+        git(self.dev, "pull", "-q", "--rebase", "origin", "main")
+        git(self.dev, "revert", "--no-edit", "HEAD")
+        git(self.dev, "push", "-q", "origin", "HEAD:main")
+        reverted = self.head()
+        self.sync(machine)
+        mirrors.unblock(machine.layout)
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertNotEqual(self.head(), reverted)
+
+    def test_a_skill_removed_and_added_again_is_not_a_loop(self):
+        machine, _repo = self.setup_mirror()
+        self.publish({".claude/skills/extra/SKILL.md": SKILL})
+        self.sync(machine)
+        for text in (None, SKILL, None, SKILL):
+            self.publish({".claude/skills/extra/SKILL.md": text})
+            engine, _report = self.sync(machine)
+            self.clean(engine)
+        self.assertIn(".agents/skills/extra/SKILL.md", self.files())
+
+    def test_no_more_than_six_commits_a_day(self):
+        machine, _repo = self.setup_mirror()
+        for number in range(8):
+            self.publish({".claude/agents/reviewer.md": agent().replace("Look", f"Look {number}")})
+            engine, _report = self.sync(machine)
+        self.assertEqual(git(self.bare, "log", "--grep", "Update app copies", "--format=%h", "main").count("\n"), 6)
+        self.assertEqual(self.keys(engine), [f"mirror-cap:{KEY}"])
+
+
+class RenderingTests(unittest.TestCase):
+    """The exact bytes of every generated subagent. Change any of them only together with mirrors.VERSION: two computers
+    on different versions of the renderer would otherwise rewrite each other's copies."""
+
+    SOURCE = agent("model: opus\npermissionMode: plan\n")
+    PINNED = {
+        1: {
+            "claude": "---\nname: reviewer\ndescription: Review a change\ntools: Read, Grep, Bash\npermissionMode: plan\n---\nLook at the change.\n",
+            "codex": 'name = "reviewer"\ndescription = "Review a change"\nsandbox_mode = "read-only"\ndeveloper_instructions = \'\'\'\nLook at the change.\n\'\'\'\n',
+            "antigravity": "---\nname: reviewer\ndescription: Review a change\nsubagent: true\nmainAgent: false\ntools: [view_file, read_file, grep_search]\n---\nLook at the change.\n",
+            "cursor": "---\nname: reviewer\ndescription: Review a change\nreadonly: true\n---\nLook at the change.\n",
+        },
+    }
+
+    def test_generated_bytes_are_pinned_to_the_version(self):
+        parsed = mirrors.parse_agent(self.SOURCE.encode())
+        found = {app: target.render(parsed) for app, target in mirrors.TARGETS.items()}
+        self.assertEqual(found, self.PINNED[mirrors.VERSION])
+
+
+class RestrictionTests(HardCase):
+    def copies(self, source):
+        machine, _repo = self.setup_mirror()
+        self.publish({".claude/agents/reviewer.md": source, ".claude/agents/reviewer.md": source})
+        self.sync(machine)
+        return machine
+
+    def test_plan_mode_is_read_only(self):
+        self.copies(agent("permissionMode: plan\n", tools="Read, Edit, Bash"))
+        self.assertIn('sandbox_mode = "read-only"', self.show(CODEX))
+        tools = self.show(".agents/agents/reviewer.md")
+        self.assertNotIn("run_command", tools)
+        self.assertNotIn("replace_file_content", tools)
+
+    def test_a_field_an_app_cannot_express_takes_its_copy_away(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        self.assertIn(CODEX, self.files())
+        for extra in ("hooks:\n  PreToolUse:\n    - matcher: Bash\n", "somethingNew: 1\n"):
+            self.publish({".claude/agents/reviewer.md": agent(extra)})
+            engine, _report = self.sync(machine)
+            self.assertNotIn(CODEX, self.files(), extra)
+            self.assertNotIn(".agents/agents/reviewer.md", self.files(), extra)
+            self.assertIn("no copy for codex", self.status(machine))
+            self.publish({".claude/agents/reviewer.md": agent()})
+            self.sync(machine)
+            self.assertIn(CODEX, self.files())
+
+    def test_no_shell_means_no_copy_for_an_app_that_keeps_one(self):
+        machine = self.copies(agent(tools="Read, Grep"))
+        self.assertNotIn(CODEX, self.files())
+        self.assertIn(".agents/agents/reviewer.md", self.files())
+        self.assertIn("no copy for codex", self.status(machine))
+
+    def test_disallowed_tools(self):
+        machine = self.copies(agent("disallowedTools: WebFetch\n", tools=""))
+        self.assertNotIn(CODEX, self.files())
+        antigravity = self.show(".agents/agents/reviewer.md")
+        self.assertNotIn("read_url_content", antigravity)
+        self.assertIn("run_command", antigravity)
+
+
+class SourceTests(HardCase):
+    def test_a_deletion_is_listed_with_its_source(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        self.publish({".claude/agents/reviewer.md": None})
+        self.sync(machine)
+        message = git(self.bare, "log", "-1", "--format=%B", "main")
+        self.assertIn(f"Remove: {CODEX} (copy of .claude/agents/reviewer.md, which was deleted)", message)
+
+    def test_a_file_that_becomes_a_folder_is_copied_at_the_next_sync(self):
+        machine, _repo = self.setup_mirror()
+        self.publish({".claude/skills/deploy/notes": "one\n"})
+        self.sync(machine)
+        self.publish({".claude/skills/deploy/notes": None})
+        self.publish({".claude/skills/deploy/notes/a.md": "two\n"})
+        self.sync(machine)
+        self.sync(machine)
+        self.assertEqual(self.show(".agents/skills/deploy/notes/a.md"), "two\n")
+
+    def test_a_skill_with_a_file_over_one_megabyte_is_skipped_whole(self):
+        machine, _repo = self.setup_mirror()
+        self.publish({".claude/skills/deploy/big.bin": "x" * (1024 * 1024 + 1)})
+        engine, _report = self.sync(machine)
+        self.assertFalse([p for p in self.files() if p.startswith(".agents/skills/")])
+        self.assertIn("skipped skills/deploy: it holds a file over 1 MB", self.status(machine))
+
+
+class StartTests(HardCase):
+    def test_nothing_is_pushed_until_the_repository_is_started(self):
+        machine, _repo = self.setup_mirror(approve=False)
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head)
+        self.assertEqual(self.keys(engine), [f"mirror-start:{KEY}"])
+        for words in ("agent-kit-sync mirrors --dry-run", f"agent-kit-sync mirrors --start {KEY}"):
+            self.assertIn(words, self.messages(engine))
+        code, text = self.command(machine, "mirrors", "--dry-run")
+        self.assertEqual(code, 0)
+        self.assertIn(f"--- {CODEX}: add", text)
+        self.assertEqual(self.head(), head)
+        code, _text = self.command(machine, "mirrors", "--start", KEY)
+        self.assertEqual(code, 0)
+        self.assertLessEqual(GENERATED, self.files())
+        second, _ = self.setup_mirror(name="b", start=False, approve=False)
+        self.publish({".claude/agents/fixer.md": agent(name="fixer")})
+        engine, _report = self.sync(second)
+        self.clean(engine)
+        self.assertIn(".codex/agents/fixer.toml", self.files())
+
+    def test_deleting_the_manifest_stops_the_mirror(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        self.publish({mirrors.MANIFEST: None})
+        self.publish({".claude/agents/fixer.md": agent(name="fixer")})
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head)
+        self.assertEqual(self.keys(engine), [f"mirror-start:{KEY}"])
+
+    def test_the_manifest_stays_when_the_last_copy_goes(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        self.publish({".claude/agents/reviewer.md": None, ".claude/skills/deploy/SKILL.md": None, ".claude/skills/deploy/run.sh": None})
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(self.manifest(), {})
+
+    def test_start_refuses_an_unknown_repository(self):
+        machine, _repo = self.setup_mirror(approve=False)
+        self.sync(machine)
+        code, text = self.command(machine, "mirrors", "--start", "example-owner/nothing")
+        self.assertEqual(code, 1)
+        self.assertIn("No mirror", text)
+
+
+class RemoteTests(HardCase):
+    def test_a_changed_primary_branch_is_followed(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        git(self.bare, "branch", "trunk", "main")
+        git(self.bare, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        git(self.dev, "fetch", "-q", "origin")
+        git(self.dev, "checkout", "-q", "-B", "trunk", "origin/trunk")
+        (self.dev / ".claude" / "agents" / "fixer.md").write_text(agent(name="fixer"), encoding="utf-8")
+        git(self.dev, "add", "-A")
+        git(self.dev, "commit", "-q", "-m", "on trunk")
+        git(self.dev, "push", "-q", "origin", "HEAD:trunk")
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertIn(".codex/agents/fixer.toml", git(self.bare, "ls-tree", "-r", "--name-only", "trunk"))
+        self.assertNotIn(".codex/agents/fixer.toml", self.files())
+
+    def test_a_deleted_primary_branch_raises_an_alert(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        git(self.bare, "branch", "-m", "main", "gone")
+        git(self.bare, "symbolic-ref", "HEAD", "refs/heads/main")
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+
+    def test_an_unreachable_server_is_quiet_and_waits_longer_each_time(self):
+        machine, repo = self.setup_mirror()
+        git(repo, "remote", "set-url", "origin", "http://127.0.0.1:1/sample-app.git")
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(self.state(machine)["retry"]["failures"], 1)
+        with mock.patch.object(mirrors, "fetch_primary", side_effect=AssertionError("too soon")):
+            engine, _report = self.sync(machine)
+        self.clean(engine)
+
+    def test_a_server_error_on_push_is_retried_not_refused(self):
+        machine, _repo = self.setup_mirror()
+        answer = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"fatal: unable to access 'x': The requested URL returned error: 503\n")
+        real = gitops.run
+
+        def fail(repo, *args, **kwargs):
+            if "push" in args:
+                return answer
+            return real(repo, *args, **kwargs)
+
+        with mock.patch.object(gitops, "run", fail):
+            engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertNotIn("blocked", self.state(machine))
+        self.assertEqual(self.state(machine)["retry"]["failures"], 1)
+
+    def test_a_push_that_timed_out_but_landed_counts_as_pushed(self):
+        machine, _repo = self.setup_mirror()
+        real = gitops.run
+
+        def late(repo, *args, **kwargs):
+            done = real(repo, *args, **kwargs)
+            if "push" in args:
+                raise gitops.GitError(args, -1, "timed out after 600 seconds")
+            return done
+
+        with mock.patch.object(gitops, "run", late):
+            engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertLessEqual(GENERATED, set(self.state(machine)["copies"]))
+
+    def test_no_ref_fetch_head_or_reflog_of_the_checkout_changes(self):
+        machine, repo = self.setup_mirror()
+        self.publish({"later.txt": "not fetched by the checkout\n"})
+
+        def snapshot():
+            refs = [line for line in git(repo, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
+                    if not line.startswith(("refs/agent-kit-sync/", "refs/remotes/origin/main ", "refs/remotes/origin/HEAD "))]
+            logs = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / ".git" / "logs").rglob("*")
+                    if p.is_file() and not p.as_posix().endswith("refs/remotes/origin/main")}
+            head = repo / ".git" / "FETCH_HEAD"
+            return refs, logs, head.read_bytes() if head.is_file() else None
+
+        before = snapshot()
+        with mock.patch.object(mirrors, "push", return_value=("behind", "")):
+            self.sync(machine)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(git(repo, "rev-parse", "refs/remotes/origin/main").strip(), git(repo, "rev-parse", "HEAD").strip(),
+                         "a fetch moved the tracking branch")
+        self.sync(machine)
+        self.assertEqual(snapshot(), before)
+        refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/agent-kit-sync/")
+        self.assertEqual(refs.split(), ["refs/agent-kit-sync/mirror/main"])
+        data = machine.machine_data()
+        data["overrides"] = {"sample-rules/copies": {"kind": "disable"}}
+        machine.write_machine(data)
+        self.sync(machine)
+        self.assertEqual(git(repo, "for-each-ref", "refs/agent-kit-sync/"), "")
+
+
+CHECKING_HOOK = """#!/bin/sh
+read local_ref local_sha remote_ref remote_sha
+top=$(git rev-parse --show-toplevel) || exit 1
+cd "$top" || exit 1
+[ "$(git rev-parse HEAD)" = "$local_sha" ] || { echo "HEAD is not the pushed commit" >&2; exit 1; }
+[ -z "$(git status --porcelain)" ] || { echo "the checkout is not clean" >&2; exit 1; }
+[ -f .claude/agents/reviewer.md ] || { echo "the files are missing" >&2; exit 1; }
+printf '%s\\n' "$top" >> "$(git rev-parse --git-common-dir)/pushed-from"
+exit 0
+"""
+
+
+class PrePushTests(HardCase):
+    def worktrees(self, repo):
+        return git(repo, "worktree", "list", "--porcelain")
+
+    def temporary(self, machine):
+        base = machine.layout.state / "mirror-worktrees"
+        return [p for p in base.glob("*/*")] if base.is_dir() else []
+
+    def test_the_hook_runs_in_a_clean_temporary_worktree_at_the_new_commit(self):
+        machine, repo = self.setup_mirror()
+        self.hook(repo / ".git", "pre-push", CHECKING_HOOK)
+        self.hook(repo / ".git", "post-checkout", "#!/bin/sh\ntouch \"$(git rev-parse --git-common-dir)/post-checkout-ran\"\n")
+        (repo / "untracked.txt").write_bytes(b"mine\n")
+        before = self.worktrees(repo)
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertLessEqual(GENERATED, self.files())
+        where = (repo / ".git" / "pushed-from").read_text().strip()
+        self.assertIn("agent-kit-sync-push-", where)
+        self.assertFalse((repo / ".git" / "post-checkout-ran").exists())
+        self.assertEqual(self.worktrees(repo), before)
+        self.assertEqual(self.temporary(machine), [])
+
+    def test_a_hook_that_writes_into_its_folder_leaves_nothing_behind(self):
+        machine, repo = self.setup_mirror()
+        outside = self.tmp / "outside"
+        outside.mkdir()
+        (outside / "keep.txt").write_text("keep", encoding="utf-8")
+        script = self.tmp / "link.py"
+        script.write_text(
+            "import os, subprocess, sys\n"
+            "open('written.txt', 'w').write('x')\n"
+            "os.makedirs('deep/er', exist_ok=True)\n"
+            f"target = {str(outside)!r}\n"
+            "if os.name == 'nt':\n"
+            "    import _winapi\n"
+            "    _winapi.CreateJunction(target, os.path.abspath('deep/er/link'))\n"
+            "else:\n"
+            "    os.symlink(target, 'deep/er/link')\n", encoding="utf-8")
+        self.hook(repo / ".git", "pre-push", f"#!/bin/sh\n\"{Path(sys.executable).as_posix()}\" \"{script.as_posix()}\" || exit 1\n")
+        before = self.worktrees(repo)
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(self.temporary(machine), [])
+        self.assertEqual(self.worktrees(repo), before)
+        self.assertEqual((outside / "keep.txt").read_text(encoding="utf-8"), "keep")
+
+    def test_a_refusal_shows_the_end_of_the_output_and_the_retry_command(self):
+        machine, repo = self.setup_mirror()
+        self.hook(repo / ".git", "pre-push", "#!/bin/sh\nfor i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30; do echo \"line $i\" >&2; done\n"
+                                             "echo 'fatal: connection refused; token=abc123secret' >&2\nexit 1\n")
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+        alert, = engine.alerts.open()
+        self.assertIn("line 30", alert["message"])
+        self.assertNotIn("abc123secret", alert["message"])
+        self.assertEqual(alert["command"], "agent-kit-sync repair")
+        self.assertEqual(self.temporary(machine), [])
+
+    def test_a_second_sync_skips_the_repository_while_a_slow_hook_runs(self):
+        machine, repo = self.setup_mirror()
+        started, release = self.tmp / "started", self.tmp / "release"
+        self.hook(repo / ".git", "pre-push", f"#!/bin/sh\ntouch \"{started.as_posix()}\"\nn=0\nwhile [ ! -f \"{release.as_posix()}\" ] && [ $n -lt 300 ]; do sleep 1; n=$((n+1)); done\n")
+        before = self.worktrees(repo)
+        with machine.env():
+            first = threading.Thread(target=lambda: main(["sync"]))
+            with redirect_stdout(io.StringIO()):
+                first.start()
+                deadline = time.monotonic() + 120
+                while not started.exists() and time.monotonic() < deadline:
+                    time.sleep(0.2)
+                self.assertTrue(started.exists(), "the hook never started")
+                head = self.head()
+                try:
+                    began = time.monotonic()
+                    self.assertEqual(main(["sync"]), 0)   # The sync lock is free while the hook runs.
+                    self.assertLess(time.monotonic() - began, 120)
+                    self.assertTrue(first.is_alive())
+                    self.assertEqual(self.head(), head)
+                    held, = self.temporary(machine)
+                    self.assertEqual(git(held, "status", "--porcelain", "--ignored"), "")   # Nothing was placed in it.
+                finally:
+                    release.write_text("go", encoding="utf-8")
+                    first.join(300)
+        self.assertFalse(first.is_alive())
+        self.assertLessEqual(GENERATED, self.files())
+        self.assertEqual(self.worktrees(repo), before)
+
+    def test_a_worktree_left_by_a_crash_is_removed_and_no_other(self):
+        machine, repo = self.setup_mirror()
+        self.sync(machine)
+        theirs = self.tmp / "trees" / "agent-kit-sync-push-theirs"
+        git(repo, "worktree", "add", "-q", "--detach", str(theirs))
+        folder = machine.layout.state / "mirror-worktrees" / mirrors.folder_of(KEY)
+        ours = folder / "agent-kit-sync-push-crashed"
+        folder.mkdir(parents=True, exist_ok=True)
+        git(repo, "worktree", "add", "-q", "--detach", str(ours))
+        self.publish({".claude/agents/reviewer.md": agent().replace("Look", "Read")})
+        self.sync(machine)
+        self.assertFalse(ours.exists())
+        listed = self.worktrees(repo)
+        self.assertNotIn("agent-kit-sync-push-crashed", listed)
+        self.assertIn("agent-kit-sync-push-theirs", listed)
+        self.assertTrue(theirs.is_dir())
+
+    def test_a_hook_folder_that_is_not_committed_is_still_run(self):
+        machine, repo = self.setup_mirror()
+        folder = repo / ".local-hooks"
+        folder.mkdir()
+        path = folder / "pre-push"
+        path.write_bytes(b"#!/bin/sh\necho 'local hook says no' >&2\nexit 1\n")
+        path.chmod(0o755)
+        git(repo, "config", "core.hooksPath", ".local-hooks")
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head, "the push skipped the hook")
+        self.assertIn("local hook says no", self.messages(engine))
+
+
+if __name__ == "__main__":
+    unittest.main()

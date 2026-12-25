@@ -126,6 +126,10 @@ def main_checkouts(machine, repositories, origins=None):
         yield main
 
 
+# The folder name of a worktree agent-kit-sync makes for one push of generated copies. Such a worktree receives nothing.
+TEMPORARY_PREFIX = "agent-kit-sync-push-"
+
+
 def linked_worktrees(main):
     """The working folders of the main checkout's linked worktrees, read from Git's files.
 
@@ -146,6 +150,8 @@ def linked_worktrees(main):
             continue
         gitfile = Path(os.path.abspath(value if os.path.isabs(value) else os.path.join(record, value)))
         folder = gitfile.parent
+        if folder.name.startswith(TEMPORARY_PREFIX):
+            continue
         if gitfile.name != ".git" or not _no_links(Path(folder.anchor), gitfile) or not gitfile.is_file():
             continue
         checkout = _checkout(folder)

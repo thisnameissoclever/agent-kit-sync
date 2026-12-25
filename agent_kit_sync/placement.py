@@ -201,7 +201,7 @@ def report(index, modules) -> List[str]:
             mains.add(main)
             if root != main:
                 trees.add(root)
-    named = {item.key: item for module in modules for item in module.items if item.project}
+    named = {item.key: item for module in modules for item in module.items if item.project and item.kind in ("skill", "agent")}
     lines = []
     for key in sorted(set(named) | set(installed)):
         item = named.get(key)
@@ -236,6 +236,8 @@ def place(layout: Layout, args: List[str], folder: str) -> None:
     if lookup.state != project_scope.FOUND or not lookup.checkout.linked:
         return
     checkout = lookup.checkout
+    if checkout.root.name.startswith(project_skills.TEMPORARY_PREFIX):
+        return
     index = Index(layout)
     main, record = None, None
     for root, found in index.project_hooks.items():

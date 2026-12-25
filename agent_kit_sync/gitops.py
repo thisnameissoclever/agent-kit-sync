@@ -99,14 +99,17 @@ def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: b
         cmd += ["-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
     cmd += args
     run_env = git_env(env, strip_config=strip_config)
-    if args and args[0] in ("fetch", "push", "clone", "ls-remote", "pull") and not any(_env_norm(key) == "GIT_SSH_COMMAND" for key in run_env):
+    command = next((arg for number, arg in enumerate(args) if arg != "-c" and (number == 0 or args[number - 1] != "-c")), "")
+    network = command in ("fetch", "push", "clone", "ls-remote", "pull")
+    if network and not any(_env_norm(key) == "GIT_SSH_COMMAND" for key in run_env):
         configured = None
         if repo is not None:
             found = processes.run(["git", "-C", str(repo), "config", "--get", "core.sshCommand"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=LOCAL_TIMEOUT, env=run_env)
             configured = found.stdout.decode().strip() or None
         run_env["GIT_SSH_COMMAND"] = (configured or "ssh") + " -o BatchMode=yes"
     try:
-        result = processes.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=run_env, stdin=None if input_bytes is not None else subprocess.DEVNULL)
+        result = processes.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=run_env, stdin=None if input_bytes is not None else subprocess.DEVNULL,
+                               **({"kill_tree": True} if network or plain else {}))
     except subprocess.TimeoutExpired:
         raise GitError(args, -1, f"timed out after {timeout} seconds") from None
     except FileNotFoundError:

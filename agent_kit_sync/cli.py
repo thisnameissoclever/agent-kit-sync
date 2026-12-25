@@ -40,15 +40,22 @@ def cmd_sync(args, layout: Layout) -> int:
         while time.monotonic() < deadline and _recent_edit(layout, QUIET_SECONDS):
             time.sleep(2)
     try:
-        with run_lock(layout, wait=0 if args.background else 30):
-            for attempt in range(3):
-                take_rerun(layout)
-                code = _one_run(args, layout)
-                if not take_rerun(layout):
-                    return code
-                if attempt == 2:
-                    request_rerun(layout)  # Preserve work deferred beyond the bounded loop.
-            return code
+        for round_ in range(2):
+            engines: list = []
+            with run_lock(layout, wait=0 if args.background else 30):
+                for attempt in range(3):
+                    take_rerun(layout)
+                    code = _one_run(args, layout, engines)
+                    if not take_rerun(layout):
+                        break
+                    if attempt == 2:
+                        request_rerun(layout)  # Preserve work deferred beyond the bounded loop.
+            if engines:
+                _push_mirrors(args, engines[-1])
+            # A background run asked for while a push held this worker is done now rather than at the next edit.
+            if not (args.background and round_ == 0 and (layout.state / "rerun").exists()):
+                break
+        return code
     except LockBusy:
         request_rerun(layout)
         if not args.background:
@@ -85,7 +92,26 @@ def _recent_edit(layout: Layout, seconds: float) -> bool:
     return False
 
 
-def _one_run(args, layout: Layout) -> int:
+def _push_mirrors(args, engine) -> None:
+    """The mirror pushes of the last run, made after the sync lock is released."""
+    if not engine.mirrors_due:
+        return
+    from .dispatch import waits_for_user
+    from .notify import notify
+    before = {alert["id"] for alert in engine.alerts.open()}
+    notes = len(engine.report.notes)
+    engine.run_pending_mirrors()
+    fresh = [alert for alert in engine.alerts.open() if alert["id"] not in before and not waits_for_user(alert)]
+    if fresh:
+        notify("agent-kit-sync", fresh[0]["message"] if len(fresh) == 1 else f"{len(fresh)} problems need your attention. Run agent-kit-sync status.")
+    if not args.background:
+        for note in engine.report.notes[notes:]:
+            say(note)
+        for alert in fresh:
+            say(f"Alert: {alert['message']}")
+
+
+def _one_run(args, layout: Layout, engines: list) -> int:
     from .dispatch import waits_for_user
     from .engine import Engine
     from .model import load_machine
@@ -111,6 +137,8 @@ def _one_run(args, layout: Layout) -> int:
     engine = Engine(layout)
     engine.throttle_fetch = bool(getattr(args, "quiet_wait", False))
     engine.run_mirrors = bool(getattr(args, "mirrors", True))
+    engine.defer_mirrors = True
+    engines.append(engine)
     report = engine.run(network=network)
     alerts.close("run")
     try:
@@ -250,7 +278,7 @@ def cmd_status(args, layout: Layout) -> int:
     for line in report(engine.index, [] if config_error else modules):
         say(line)
     from . import hook_scope
-    for line in hook_scope.report(engine.index.hooks):
+    for line in hook_scope.report(engine.index.hooks, layout.root, [] if config_error else modules, engine.machine.overrides):
         say(line)
     if not config_error:
         from . import mirrors
@@ -474,6 +502,7 @@ def cmd_test(args, layout: Layout) -> int:
 
 
 def cmd_mirrors(args, layout: Layout) -> int:
+    from types import SimpleNamespace
     from . import mirrors
     from .engine import Engine
     from .model import ConfigError
@@ -488,11 +517,17 @@ def cmd_mirrors(args, layout: Layout) -> int:
     plan = Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root), engine.index.scope).build()
     for error in plan.errors:
         say(error)
+    if args.start:
+        key = args.start.casefold()
+        if key not in mirrors.by_repository(plan.mirrors):
+            say(f"No mirror on this computer names {args.start}.")
+            return 1
+        mirrors.start(layout, key)
+        return cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False), layout)
     for spec in plan.mirrors:
         if spec.key not in engine.index.items:
             say(f"Mirror {spec.key} is not installed on this computer yet, so a sync pushes nothing for it until it is.")
-    known = {item.key for module in modules for item in module.items if item.kind == "mirror"}
-    return mirrors.dry_run(layout, engine.machine, plan.mirrors, known, say)
+    return mirrors.dry_run(layout, engine.machine, plan.mirrors, say)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -546,7 +581,9 @@ def build_parser() -> argparse.ArgumentParser:
     vp.add_argument("target", nargs="?")
     sub.add_parser("status", help="Show the last run, alerts, held changes, and unsynced items")
     p = sub.add_parser("mirrors", help="Show what the project mirrors would commit")
-    p.add_argument("--dry-run", action="store_true", required=True, help="Print the commits without writing or pushing anything")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--dry-run", action="store_true", help="Print the commits without writing or pushing anything")
+    what.add_argument("--start", metavar="OWNER/REPO", help="Allow the first commit to a repository, then sync")
     p = sub.add_parser("held", help="List held changes, show what one saves, or resolve one")
     p.add_argument("action", nargs="?", choices=["list", "show", "resolve"], default="list")
     p.add_argument("id", nargs="?")

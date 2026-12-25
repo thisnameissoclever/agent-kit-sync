@@ -60,7 +60,7 @@ repositories = ["example-org/sample-app"]
 kinds = ["agents", "skills"]
 ```
 
-Optional fields are `exclude` (`agents/NAME`, `skills/NAME`, or `APP:agents/NAME`), `commit_trailers`, and `skip_marker`. The module's `apps` list picks the target apps. Before the first sync, run `{{kit.cli}} mirrors --dry-run` and show the user what it would commit. It reads the primary branch as last fetched, so run `git -C PATH fetch origin` first. After the sync, check `{{kit.cli}} status` for skipped items and alerts.
+Optional fields are `exclude` (`agents/NAME`, `skills/NAME`, or `APP:agents/NAME`), `commit_trailers`, and `skip_marker`. The module's `apps` list picks the target apps. Nothing is committed to a repository until it is started. After the sync, which fetches the primary branch and raises an alert naming both commands, run `{{kit.cli}} mirrors --dry-run` and show the user what it would commit. Only when the user agrees, run `{{kit.cli}} mirrors --start OWNER/REPO`. A repository whose branch already holds `.agents/agent-kit-sync-copies.json` is started already, and deleting that file stops the mirror. After the sync, check `{{kit.cli}} status` for skipped items and alerts. A subagent gets no copy for an app that cannot express its limits.
 
 `settings` and `mcp_servers` cannot name repositories. Put those in the repository's own files, or set them for the user account.
 

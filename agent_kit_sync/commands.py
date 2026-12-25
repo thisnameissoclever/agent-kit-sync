@@ -536,7 +536,7 @@ def cmd_doctor(args, layout: Layout) -> int:
     from .placement import report
     notes.extend(report(Index(layout), []))
     from . import hook_scope
-    notes.extend(hook_scope.report(Index(layout).hooks))
+    notes.extend(hook_scope.report(Index(layout).hooks, layout.root))
     notes.extend(scoped_notes)
     problems.extend(scoped_problems)
     for line in notes:
@@ -951,6 +951,8 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.index.save()
             from . import mcp_sync, placement
             placement.remove_git_hooks(engine)
+            from . import mirrors
+            mirrors.cleanup(layout)
             mcp_sync.sync_mcp_servers(layout, machine, [], engine.index, engine.alerts, removing=True)
             engine.index.save()
             unregister(layout, machine)

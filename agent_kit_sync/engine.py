@@ -351,6 +351,8 @@ class Engine:
         self.throttle_fetch = False             # set for runs started after a file write
         self.run_mirrors = True                 # off for the sync that precedes an uninstall
         self._mirror_plan = ([], {})            # the last install's mirrors, and why any of them waits
+        self.mirrors_due = False                # set by a run that has mirrors to push
+        self.defer_mirrors = False              # the command line pushes them after letting go of the sync lock
         self.approve_new: Set[str] = set()      # item keys approved during setup
         self.start_head: Optional[str] = None
         self.frozen_fields: Set[str] = set()     # modules kept as installed while a change to where they install, or a removal from an unreadable version, is held
@@ -511,18 +513,51 @@ class Engine:
         self.install(modules, incoming=True)
         if remote and not self.machine.cloud and not self._checkout_deferred:
             self.push()   # A merge that waited on a file being written would only be refused as behind.
-        if network and config_current and self.run_mirrors and not self.machine.cloud and not self._checkout_deferred:
-            self._run_mirrors()
+        self.mirrors_due = bool(network and config_current and self.run_mirrors and not self.machine.cloud and not self._checkout_deferred
+                                and (self._mirror_plan[0] or (self.layout.state / "mirrors.json").exists()))
         if not self._history_failed:
             self.alerts.close("history")
-        return self._finish()
+        report = self._finish()
+        if not self.defer_mirrors:
+            self.run_pending_mirrors()
+        return report
 
-    def _run_mirrors(self) -> None:
+    def run_pending_mirrors(self) -> None:
+        """Push the copies of this run's mirrors. Each repository has its own lock, so this needs no sync lock."""
+        if self.mirrors_due:
+            from . import mirrors
+            self.mirrors_due = False
+            mirrors.run(self, *self._mirror_plan)
+
+    def _mirror_pauses(self, plan: Plan, modules: List[Module], effective: List[Module], trees) -> Dict[str, str]:
+        """Which mirrors wait, and why: this computer runs a definition that differs from the config repo's, for whatever
+        reason (held, pinned, declined, or not yet pushed), so its commits would fight the other computers' ones."""
         from . import mirrors
-        specs, paused = self._mirror_plan
-        known = {item.key for module in self._current_modules for item in module.items if item.kind == "mirror"}
-        if specs or (self.layout.state / "mirrors.json").exists():
-            mirrors.run(self, specs, paused, known)
+
+        def definition(module, name: str):
+            item = next((item for item in module.items if item.kind == "mirror" and item.name == name), None) if module else None
+            return None if item is None else (mirrors.spec_for(module, item), module.requires, item.data)
+
+        current = {module.name: module for module in modules}
+        mine = {module.name: module for module in effective}
+        paused: Dict[str, str] = {}
+        for spec in plan.mirrors:
+            name, _, item = spec.key.partition("/")
+            module = current.get(name)
+            wanted = definition(mine.get(name), item)
+            same = spec.key not in trees and wanted == definition(module, item)
+            if same and not module.local and (self.checkout / ".git").exists():
+                try:
+                    tracked = gitops.upstream(self.checkout)
+                    commit = gitops.rev(self.checkout, tracked) if tracked else None
+                    if commit:
+                        found = self._module_at(module, commit)
+                        same = bool(found) and definition(found[0], item) == wanted
+                except gitops.GitError:
+                    same = False
+            if not same:
+                paused[spec.key] = f"waits, because this computer keeps an earlier version of {spec.key}, or has one the config repo does not"
+        return paused
 
     def _current_head(self) -> Optional[str]:
         """The checkout's commit; None without a checkout or a first commit. Raises gitops.GitReadError."""
@@ -3318,7 +3353,7 @@ class Engine:
              **({"project": True, "repositories": h.repositories, "checkouts": h.checkouts} if h.project else {})}
             for h in plan.hooks]
         # A mirror planned from an older version here (held or pinned) would undo what other computers push, so it waits.
-        self._mirror_plan = (plan.mirrors, {spec.key: f"waits, because this computer keeps an earlier version of {spec.key}" for spec in plan.mirrors if spec.key in trees})
+        self._mirror_plan = (plan.mirrors, self._mirror_pauses(plan, modules, effective, trees))
         self._write_copies(plan, hooks)
         self._write_sections(plan)
         self.index.save()

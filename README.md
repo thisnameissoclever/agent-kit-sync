@@ -256,7 +256,11 @@ tests = ["tests/test_no_force_push.py"]
 repositories = ["example-org/sample-app"]
 ```
 
-It is installed, tested, approved, and registered like any hook, through the one dispatcher entry per event. The dispatcher runs it only when the session's working folder, or a workspace folder, belongs to a main checkout that the last sync accepted for one of those repositories, or to a linked worktree of it. This is the matching that sections for named repositories use. It reads Git's own files and starts no process. When a folder cannot be read, the hook does not run, and `logs/project-hooks.log` in the kit folder says why once. A repository cloned after the last sync is covered from the next sync. `status` and `doctor` say where each project hook runs.
+It is installed, tested, approved, and registered like any hook, through the one dispatcher entry per event. The dispatcher runs it only when the session's working folder, or a workspace folder, belongs to a main checkout that the last sync accepted for one of those repositories, or to a linked worktree of it. This is the matching that sections for named repositories use. Claude Code's `CLAUDE_PROJECT_DIR` is matched too. It reads Git's own files and starts no process.
+
+A session folder can be unknown: it is missing, cannot be read, or the app gave none. A hook with `on_failure = "closed"` then runs, because it guards something. Any other project hook is skipped, `logs/project-hooks.log` in the kit folder says why once, and `status` shows the last of those messages.
+
+The repository's main checkout must be a direct child of the projects folder, in a folder with the repository's name. An `origin` written with an SSH host alias instead of `github.com` does not match. A hook pinned to a version that does not run it for these repositories stays unregistered, and `status` says so. A repository cloned after the last sync is covered from the next sync. `status` and `doctor` say where each project hook runs.
 
 The check follows the folder, not the files a tool call touches, so a session in another repository that edits files in a named one does not run the hook. `{{kit.hook MODULE/HOOK}}` runs a hook wherever the item that holds it is used, including a project hook. `[[hooks]]` cannot set `repositories`, and an older agent-kit-sync ignores the `project_hooks` table, so it never runs the hook everywhere. After this computer accepts a hook as a project hook, a pin to an earlier `[[hooks]]` version does not register it for every session.
 
@@ -293,13 +297,45 @@ The module's `apps` list picks the target apps. It does not depend on which apps
 
 Sources are `.claude/agents/NAME.md` and `.agents/agents/NAME.md` for subagents, and `.claude/skills/NAME/` and `.agents/skills/NAME/` for skills. `.claude` wins when both exist. An app that already has a file written by hand keeps it. A subagent written only as `.codex/agents/NAME.toml` is not copied; `status` says so.
 
-A copy holds the name, the description, and the body. It never holds `model`, because one app's model name means nothing to another. A subagent whose `tools` hold no `Edit` or `Write` gets `sandbox_mode = "read-only"` for Codex and `readonly: true` for Cursor, and otherwise `workspace-write`; a subagent with no `tools` list can edit. Antigravity gets `subagent: true`, `mainAgent: false`, and the Antigravity names of `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `WebFetch`, and `WebSearch`; other tools are left out. A Claude Code copy is not made from a `.agents` source that names a tool with no Claude Code name. A source that holds a `{{kit}}` placeholder is not copied, because its value differs between computers. A skill that holds a symbolic link, a submodule, or a Git LFS file is not copied.
+A copy holds the name, the description, and the body. It never holds `model`, because one app's model name means nothing to another. A subagent whose `tools` hold no `Edit` or `Write` gets `sandbox_mode = "read-only"` for Codex and `readonly: true` for Cursor, and otherwise `workspace-write`; a subagent with no `tools` list can edit. `permissionMode: plan` and `readonly: true` also make a copy read-only. Antigravity gets `subagent: true`, `mainAgent: false`, and the Antigravity names of `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `WebFetch`, and `WebSearch`; other tools are left out.
 
-Each sync reads `origin/<primary>` as fetched, never a working folder. When the subagent and skill folders there have not changed, it does nothing more. Otherwise it builds one commit with Git's plumbing commands and a private index file, so your checkout, index, branch, and files stay as they are. It then pushes with an ordinary `git push`, without force, so the repository's `pre-push` hooks run. Such a hook sees your checkout as it is, not the commit being pushed. If another push landed first, it fetches and builds again, at most three times. If the server or a hook refuses, an alert gives the reason and nothing is retried until the folders change or you run `agent-kit-sync repair`. Being offline is silent. The author is the `user.name` and `user.email` set in that repository's own Git configuration, else `[git_identity]` in `machine.toml`. With neither, an alert asks for one.
+A copy never allows more than its source. When an app cannot express a limit, that app gets no copy, an earlier unedited copy is deleted, and `status` says why:
 
-The committed file `.agents/agent-kit-sync-copies.json` lists each copy with its source and the hashes of both. Only a listed file whose bytes are unchanged is updated or deleted. A copy that someone edited leaves the list and is from then on a file written by hand; an alert says so once. A file that is not listed is never touched. To stop one copy, add it to `exclude`; deleting a copy by hand only makes the next sync write it again.
+- The header fields that may be left out are `model`, `color`, `effort`, `memory`, `skills`, `background`, `subagent`, and `mainAgent`. Any other field that is not described here, such as `hooks` or `mcpServers`, means no copy at all.
+- Codex and Cursor can only choose between a sandbox that reads and one that writes, and both run commands. They get no copy of a subagent whose `tools` lack `Bash`, that limits a tool to certain uses, that disallows anything besides editing tools, or that disallows some editing tools and keeps others.
+- A Claude Code copy is not made from a `.agents` source that names a tool with no Claude Code name.
+- A list or header written in a form the tool does not read means no copy.
 
-A new mirror, and a change to one, is approved like any item, and counts as code because it pushes commits. While a computer keeps an earlier version of a mirror, held or pinned, that mirror does not run there, so it cannot undo another computer's copies. `disable` stops a mirror and leaves the committed files. `undo` and `uninstall` leave them too. Cloud sessions run no mirrors. `agent-kit-sync status` lists each mirror, its repositories, the copies it maintains, and what it skipped. `agent-kit-sync mirrors --dry-run` prints what would be committed from the last fetched primary branch, and writes and pushes nothing. After a push, your own branch is behind until you pull.
+Codex and Cursor cannot take away web access, MCP tools, or starting other agents, so a read-only or shell-only `tools` list does not remove those there. Skill files are copied as they are, including fields such as `allowed-tools` that another app may ignore. A source that holds a `{{kit}}` placeholder is not copied, because its value differs between computers. A skill that holds a symbolic link, a submodule, a Git LFS file, or a file over 1 MB is not copied, and `status` says why.
+
+### Starting a repository
+
+Nothing is committed to a repository until you start it, once. Until then a sync raises an alert that names both commands:
+
+```
+agent-kit-sync mirrors --dry-run
+agent-kit-sync mirrors --start example-org/sample-app
+```
+
+The dry run prints what would be committed from the last fetched primary branch, and writes and pushes nothing. After the first commit, the manifest on the branch records that the repository was started, so your other computers go ahead without asking. Deleting the manifest from the branch stops the mirror until it is started again, and the copies already there then count as files written by hand, so delete them too if you want new ones.
+
+### Commits and pushes
+
+Each sync asks `origin` for its primary branch and fetches it into `refs/agent-kit-sync/mirror/`, moving none of your refs and writing no `FETCH_HEAD`. It never reads a working folder. When the subagent and skill folders there have not changed, it does nothing more. Otherwise it builds one commit with Git's plumbing commands and a private index file, so your checkout, index, branch, and files stay as they are. It then pushes with an ordinary `git push`, without force. After a push, Git itself moves your `origin/<primary>` tracking ref, and your own branch is behind until you pull.
+
+The push happens after the sync has let go of its lock, so a slow push holds up no other work. Each repository has its own lock, and a second sync skips a repository that is being worked on. A push may take 10 minutes; then the whole process tree of the command is ended and the remote is asked what it holds.
+
+The repository's `pre-push` hooks run. When there is one (in the hooks folder, `core.hooksPath`, or `hook.<name>.event`), the push comes from a temporary linked worktree checked out at the new commit, under the kit folder, so the hook sees that commit checked out and clean. No checkout hook runs when it is made, nothing is installed in it, and it is removed afterwards, also after a crash at the next sync. Dependencies are not installed there, so a hook that needs them refuses the push. A hooks folder that is not committed does not exist in that worktree, so such a repository is pushed from your checkout, where the hook sees your files as they are.
+
+If another push landed first, it fetches and builds again, at most three times. A network or server error is tried again with a growing delay, up to six hours, without an alert. If the server or a hook refuses, the branch is gone, or your credentials are rejected, an alert gives the reason, including the last lines the hook printed; a refused push is tried again when the folders change or after `agent-kit-sync repair`. The author is the `user.name` and `user.email` set in that repository's own Git configuration, else `[git_identity]` in `machine.toml`. With neither, an alert asks for one.
+
+Two safeguards stop computers from undoing each other. When the branch returns to a state this computer has already corrected, with no subagent or skill changed by anyone since, it stops that repository and raises one alert; a change to a source or `agent-kit-sync repair` starts it again. It also makes at most six commits to a repository in a day.
+
+### The manifest
+
+The committed file `.agents/agent-kit-sync-copies.json` lists each copy with its source and the hashes of both. Only a listed file whose bytes are unchanged is updated or deleted, and only by the mirror that made it. When a source is deleted, its unedited copies are deleted, and the commit message lists each one with its source. A copy that someone edited leaves the list and is from then on a file written by hand; an alert says so once. A file that is not listed is never touched. To stop one copy, add it to `exclude`; deleting a copy by hand only makes the next sync write it again. Renaming the module or the mirror leaves the earlier copies to the old name, which no longer updates them.
+
+A new mirror, and a change to one, is approved like any item, and counts as code because it pushes commits. While a computer runs a definition of a mirror that differs from the config repo's (held, pinned, declined, or not yet pushed), that mirror does not run there, so it cannot undo another computer's copies. `disable` stops a mirror and leaves the committed files. `undo` and `uninstall` leave them too. Cloud sessions run no mirrors. `agent-kit-sync status` lists each mirror, its repositories, the copies it maintains, and what it skipped.
 
 ### Settings and MCP servers have no project scope
 
@@ -574,6 +610,7 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 | `status` | Show alerts, held changes, and what is installed |
 | `held` | List, show, and resolve held changes |
 | `mirrors --dry-run` | Print what the project mirrors would commit, writing and pushing nothing |
+| `mirrors --start OWNER/REPO` | Allow the first commit to a repository, then sync |
 | `add PATH --module MODULE` | Add an item |
 | `disable`, `enable` | Turn a module or item off or on here |
 | `override` | Set or remove an override |

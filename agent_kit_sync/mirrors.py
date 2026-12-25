@@ -5,6 +5,9 @@ branch as `origin` holds it (never a working folder), builds the copies each app
 branch. It works with Git's plumbing commands and a private index file, so the checkout, its index, its branch, and its
 files stay as they are.
 
+Nothing is committed to a repository until it is started once (`mirrors --start`), which the manifest on the branch then
+records for every computer. Deleting the manifest stops the mirror.
+
 A committed manifest (`MANIFEST`) records every generated file with the file it came from and the hash of both. Only a file
 the manifest lists, whose committed bytes still have the recorded hash, is ever updated or deleted. A generated file that was
 edited leaves the manifest and counts as hand-written from then on. A file the manifest does not list is never touched.
@@ -13,7 +16,9 @@ Every computer must produce the same bytes from the same input, so nothing here 
 from the module's own list, and no {{kit}} placeholder is filled in.
 
 `compute` is pure. It takes what the branch holds and returns the changes. The rest of the module reads the branch, writes
-the commit, pushes it, and keeps a small record per repository under the kit's state folder.
+the commit, pushes it, and keeps a small record per repository under the kit's state folder. A sync runs it after letting
+go of the sync lock, with one lock per repository, so a slow pre-push hook holds up nothing else; `mirror_push` says where
+the push comes from.
 """
 
 from __future__ import annotations
@@ -27,9 +32,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import gitops, project_scope, project_skills, render
+from . import gitops, mirror_push, project_scope, project_skills, render
 from .fsutil import atomic_write, read_or_none, sha256
+from .mirror_push import folder_of
 from .paths import APPS, Layout
+from .state import LockBusy, file_lock
 
 MANIFEST = ".agents/agent-kit-sync-copies.json"
 # The manifest's format and the way copies are rendered. Raise it when either changes: a tool that knows only an earlier
@@ -41,6 +48,13 @@ FETCH_TIMEOUT = 20      # Seconds. Being offline must not hold up a sync.
 PUSH_TIMEOUT = 600      # A pre-push hook can run a repository's checks.
 ATTEMPTS = 3
 NOTICE_SECONDS = 24 * 3600
+DAY_SECONDS = 24 * 3600
+COMMITS_PER_DAY = 6     # Per repository and computer; more means something is putting copies back.
+HISTORY = 50            # Corrected branch states remembered per repository.
+FIRST_DELAY = 60        # Seconds before a second try after a network or server error; it doubles up to MAX_DELAY.
+MAX_DELAY = 6 * 3600
+SIZE_LIMIT = 1024 * 1024
+PRIVATE = "refs/agent-kit-sync/mirror/"     # Where the primary branch is fetched to, so no ref of the repository's moves.
 
 # The folders a subagent or skill is copied from, in order of preference.
 AGENT_SOURCES = (".claude/agents", ".agents/agents")
@@ -110,6 +124,15 @@ def spec_for(module, item) -> Spec:
 
 # ------------------------------------------------------------------------------------ rendering subagents
 
+# Header fields a copy may leave out, because they limit nothing: how an app picks, shows, or runs a subagent. A field
+# that is in neither this list nor the ones read below may restrict the agent, so it means no copy.
+SAFE_TO_DROP = frozenset(("model", "color", "effort", "memory", "skills", "background", "subagent", "mainAgent",
+                          "antigravity.subagent", "antigravity.mainAgent"))
+READ_FIELDS = frozenset(("name", "description", "tools", "antigravity.tools", "claude.tools", "disallowedTools", "permissionMode", "readonly"))
+# `permissionMode` values that add no limit beyond what a person is asked anyway. "plan" is read-only.
+OPEN_MODES = ("", "default", "acceptEdits", "bypassPermissions", "auto")
+
+
 @dataclass(frozen=True)
 class Agent:
     """A repository's subagent definition, reduced to what every app understands."""
@@ -120,19 +143,32 @@ class Agent:
     unknown: Tuple[str, ...]               # tools with no Claude Code name, from an Antigravity source
     disallowed: Tuple[str, ...]
     body: str
+    read_only: bool = False                # permissionMode: plan, or readonly: true
+    other: Tuple[str, ...] = ()            # header fields that are not read; each target says which it may drop
 
     def can_edit(self) -> bool:
+        if self.read_only:
+            return False
         if self.tools is None:
             return not {"Edit", "Write"} <= set(self.disallowed)
         return any(tool.split("(", 1)[0] in EDITING_TOOLS for tool in self.tools)
 
 
+def _uncommented(text: str) -> str:
+    return re.sub(r"(^|\s)#.*$", "", text).strip()
+
+
 def _list_value(lines: List[str]) -> List[str]:
-    """The items of a header field written as `a, b`, `[a, b]`, or a block of `- a` lines."""
-    head = render.FRONT_KEY.match(lines[0]).group(2).strip()
+    """The items of a header field written as `a, b`, `[a, b]`, or a block of `- a` lines. Any other form is refused,
+    because reading part of a list of tools would give a copy more than its source allows."""
+    head = _uncommented(render.FRONT_KEY.match(lines[0]).group(2).strip())
+    rest = [line.strip() for line in lines[1:] if line.strip() and not line.strip().startswith("#")]
+    unreadable = Unrenderable(f"its {lines[0].split(':', 1)[0]} list is written in a form this tool does not read")
     if head:
+        if rest or head[:1] in "|>&*" or head.startswith("[") != head.endswith("]"):
+            raise unreadable
         if head.startswith("["):
-            head = head.strip("[]")
+            head = head[1:-1]
         found, depth, current = [], 0, ""
         for char in head:
             depth += char == "("
@@ -144,8 +180,17 @@ def _list_value(lines: List[str]) -> List[str]:
                 current += char
         found.append(current)
     else:
-        found = [line.strip()[1:] for line in lines[1:] if line.strip().startswith("-")]
+        if any(not line.startswith("-") for line in rest):
+            raise unreadable
+        found = [_uncommented(line[1:]) for line in rest]
     return [text for text in (part.strip().strip("\"'").strip() for part in found) if text]
+
+
+def _word(lines: List[str]) -> str:
+    """A header field holding one word."""
+    if any(line.strip() and not line.strip().startswith("#") for line in lines[1:]):
+        raise Unrenderable(f"its {lines[0].split(':', 1)[0]} is not one word")
+    return _uncommented(render.FRONT_KEY.match(lines[0]).group(2).strip()).strip("\"'")
 
 
 def _one_line(key: str, lines: List[str]) -> str:
@@ -176,14 +221,22 @@ def parse_agent(data: bytes) -> Agent:
         raise Unrenderable(str(error)) from None
     if start < 0:
         raise Unrenderable("it has no --- header block")
-    fields = {key: lines[first:after] for key, first, after in render.front_entries(lines, start, end)}
+    for line in lines[start + 1:end]:
+        if line.strip() and line[0] not in " \t#-" and not render.FRONT_KEY.match(line):
+            raise Unrenderable("its header has a line this tool does not read")
+    entries = render.front_entries(lines, start, end)
+    fields = {key: lines[first:after] for key, first, after in entries}
+    if len(fields) != len(entries):
+        raise Unrenderable("its header sets a field twice")
     if "name" not in fields or "description" not in fields:
         raise Unrenderable("its header needs both name and description")
     tools, unknown = None, []
-    listed = fields.get("tools") or fields.get("antigravity.tools") or fields.get("claude.tools")
+    listed = [_list_value(fields[key]) for key in ("tools", "antigravity.tools", "claude.tools") if key in fields]
     if listed:
         from .antigravity import TOOL_NAMES
-        names = _list_value(listed)
+        if any(sorted(other) != sorted(listed[0]) for other in listed[1:]):
+            raise Unrenderable("it sets different tool lists for different apps")
+        names = listed[0]
         antigravity_names = dict(TOOL_NAMES, view_file_outline="Read", view_code_item="Read")
         if "*" not in names:
             tools = []
@@ -195,8 +248,14 @@ def parse_agent(data: bytes) -> Agent:
                     tools.append(mapped)
             tools = tuple(tools)
     disallowed = tuple(_list_value(fields["disallowedTools"])) if "disallowedTools" in fields else ()
+    mode = _word(fields["permissionMode"]) if "permissionMode" in fields else ""
+    if mode != "plan" and mode not in OPEN_MODES:
+        raise Unrenderable(f"its permissionMode is {mode}, which only Claude Code can express")
+    only = _word(fields["readonly"]).lower() if "readonly" in fields else "false"
+    if only not in ("true", "false"):
+        raise Unrenderable("its readonly is neither true nor false")
     return Agent(_one_line("name", fields["name"]), _one_line("description", fields["description"]), tools, tuple(unknown), disallowed,
-                 "".join(lines[end + 1:]))
+                 "".join(lines[end + 1:]), mode == "plan" or only == "true", tuple(sorted(set(fields) - READ_FIELDS)))
 
 
 def _canonical(agent: Agent, extra: List[str]) -> str:
@@ -224,23 +283,46 @@ def _claude_copy(agent: Agent) -> str:
     extra = [] if tools is None else [f"claude.tools: {tools}"]
     if agent.disallowed:
         extra.append(f"claude.disallowedTools: {', '.join(agent.disallowed)}")
+    if agent.read_only:
+        extra.append("claude.permissionMode: plan")
     return render.render_agent_md(_canonical(agent, extra), "claude", _no_values()).text
 
 
+def _shell_keeping(agent: Agent) -> None:
+    """Refuse a source whose limits an app cannot express when the app can only choose between a sandbox that reads and
+    one that writes, both of which run commands."""
+    if any("(" in tool for tool in (agent.tools or ()) + agent.disallowed):
+        raise Unrenderable("it limits a tool to certain uses")
+    if agent.tools is not None and "Bash" not in agent.tools:
+        raise Unrenderable("it gives no shell, and this app would still run commands")
+    refused = [tool for tool in agent.disallowed if tool not in EDITING_TOOLS]
+    if refused:
+        raise Unrenderable(f"it disallows {', '.join(refused)}, which this app cannot take away")
+    if agent.disallowed and agent.can_edit():
+        raise Unrenderable("it disallows some editing tools and keeps others")
+
+
 def _cursor_copy(agent: Agent) -> str:
+    _shell_keeping(agent)
     extra = [] if agent.can_edit() else ["cursor.readonly: true"]
     return render.render_agent_md(_canonical(agent, extra), "cursor", _no_values()).text
 
 
 def _codex_copy(agent: Agent) -> str:
+    _shell_keeping(agent)
     sandbox = "workspace-write" if agent.can_edit() else "read-only"
     return render.render_agent_codex(_canonical(agent, [f"codex.sandbox_mode: {sandbox}"]), _no_values())
 
 
 def _antigravity_copy(agent: Agent) -> str:
     wanted = list(ANTIGRAVITY_TOOLS) if agent.tools is None else list(agent.tools)
-    refused = set(agent.disallowed)
-    names = [name for tool in wanted if tool not in refused for name in ANTIGRAVITY_TOOLS.get("Edit" if tool == "MultiEdit" else tool, ())]
+    refused = {tool.split("(", 1)[0] for tool in agent.disallowed}
+    refused = {"Edit" if tool in ("MultiEdit", "NotebookEdit") else tool for tool in refused}
+    if "*" in refused:
+        raise Unrenderable("it disallows every tool")
+    if agent.read_only:
+        refused |= {"Bash", "Edit", "Write"}
+    names = [name for tool in wanted for base in ["Edit" if tool == "MultiEdit" else tool] if base not in refused for name in ANTIGRAVITY_TOOLS.get(base, ())]
     names = list(dict.fromkeys(names))
     if not names:
         raise Unrenderable("none of its tools has an Antigravity name")
@@ -257,6 +339,14 @@ class Target:
     render: Callable[[Agent], str]
     skills: str
     also_reads: Tuple[str, ...] = ()   # apps whose subagent folders this app reads too, so it needs no copy when one exists
+    safe: frozenset = SAFE_TO_DROP     # header fields this app's copy may leave out
+
+    def copy(self, agent: "Agent") -> str:
+        """This app's copy of `agent`, or Unrenderable when the copy would allow more than the source."""
+        lost = [name for name in agent.other if name not in self.safe]
+        if lost:
+            raise Unrenderable(f"its header sets {', '.join(lost)}, which the copy cannot express")
+        return self.render(agent)
 
 
 TARGETS: Dict[str, Target] = {
@@ -292,6 +382,9 @@ class Result:
     copies: List[str] = field(default_factory=list)        # every file the manifest holds afterwards
     manifest: Optional[bytes] = None                       # new manifest bytes, b"" to delete it, None when unchanged
     problem: str = ""                                      # why nothing at all was computed
+    notes: Dict[str, str] = field(default_factory=dict)    # why a path was removed
+    again: bool = False                                    # a copy waits for a path this pass removes
+    started: bool = False                                  # the branch holds the manifest
 
 
 def _in_targets(path: str) -> bool:
@@ -329,16 +422,17 @@ def manifest_bytes(files: Dict[str, dict]) -> bytes:
     return (json.dumps({"version": VERSION, "files": files}, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
 
 
-def compute(specs: List[Spec], files: Dict[str, Tuple[str, str]], blob: Callable[[str], bytes], known_keys) -> Result:
+def compute(specs: List[Spec], files: Dict[str, Tuple[str, str]], blob: Callable[[str], bytes]) -> Result:
     """The changes that bring one repository's primary branch up to date.
 
-    `files` maps every path under the app folders to (mode, blob id), `blob` reads a blob, and `known_keys` holds the keys of
-    every mirror the configuration names, including those this computer does not run.
+    `files` maps every path under the app folders to (mode, blob id), and `blob` reads a blob. What the manifest records for a
+    mirror that is not among `specs` is left exactly as it is, file and entry both.
     """
     result = Result()
     specs = sorted(specs, key=lambda spec: spec.key)
     active = {spec.key for spec in specs}
     held = files.get(MANIFEST)
+    result.started = held is not None
     recorded, result.problem = read_manifest(blob(held[1]) if held and _regular(held[0]) else None)
     if held and not _regular(held[0]):
         result.problem = f"{MANIFEST} is not a regular file, so nothing was copied."
@@ -347,7 +441,12 @@ def compute(specs: List[Spec], files: Dict[str, Tuple[str, str]], blob: Callable
 
     owned: Dict[str, dict] = {}
     entries: Dict[str, dict] = {}       # the manifest as it will be
+    others: set = set()                 # copies of mirrors this computer does not run
     for path, entry in recorded.items():
+        if entry.get("mirror") not in active:
+            entries[path] = entry
+            others.add(path)
+            continue
         if not _in_targets(path):
             entries[path] = entry        # A place a newer version writes: left exactly as recorded.
             continue
@@ -359,7 +458,7 @@ def compute(specs: List[Spec], files: Dict[str, Tuple[str, str]], blob: Callable
             entries[path] = entry
         else:
             result.released.append(path)
-    hand = set(files) - set(owned)
+    hand = set(files) - set(owned) - others
     desired: Dict[str, Tuple[str, str, Optional[bytes], dict]] = {}   # path: (mode, blob id, new bytes, manifest entry)
     keep: set = set()                                                 # owned copies of a source that cannot be rendered now
 
@@ -368,18 +467,15 @@ def compute(specs: List[Spec], files: Dict[str, Tuple[str, str]], blob: Callable
             result.skipped.append((item, reason))
 
     def want(spec: Spec, path: str, mode: str, ident: str, data: Optional[bytes], source: str, source_hash: str, copy_hash: str) -> None:
-        desired.setdefault(path, (mode, ident, data, {"mirror": spec.key, "source": source, "source_hash": source_hash, "copy_hash": copy_hash}))
+        if path not in others:
+            desired.setdefault(path, (mode, ident, data, {"mirror": spec.key, "source": source, "source_hash": source_hash, "copy_hash": copy_hash}))
 
-    _agents(specs, files, blob, hand, owned, active, known_keys, desired, keep, want, skip)
+    _agents(specs, files, blob, hand, others, desired, keep, want, skip)
     _skills(specs, files, blob, hand, owned, entries, result, keep, want, skip)
 
     for path, entry in owned.items():
         if path not in entries:
             continue    # released above, with its folder
-        owner = entry.get("mirror")
-        if owner not in active and owner in known_keys:
-            desired.pop(path, None)   # Another mirror's copy, which this computer does not run.
-            continue
         if path in desired:
             mode, ident, data, fresh = desired.pop(path)
             content = data if data is not None else blob(ident)
@@ -387,9 +483,11 @@ def compute(specs: List[Spec], files: Dict[str, Tuple[str, str]], blob: Callable
                 result.changes[path] = (mode, "" if data is not None else ident, data)
                 result.updated.append(path)
             entries[path] = fresh
-        elif owner in active and path not in keep:
+        elif path not in keep:
             result.changes[path] = None
             result.removed.append(path)
+            why = "which was deleted" if entry.get("source") not in files else "which is no longer copied"
+            result.notes[path] = f"copy of {entry.get('source')}, {why}"
             del entries[path]
     lowered = {path.lower(): path for path in files}
     folders = {folder.lower(): folder for path in files for folder in _parents(path)}
@@ -401,6 +499,7 @@ def compute(specs: List[Spec], files: Dict[str, Tuple[str, str]], blob: Callable
         for folder in _parents(path):
             clash = clash or lowered.get(folder.lower()) or (folders.get(folder.lower()) if folders.get(folder.lower(), folder) != folder else None)
         if clash:
+            result.again = result.again or any(gone == clash or gone.startswith(clash + "/") for gone in result.removed)
             skip(path, f"{clash} is in the way")
             continue
         result.changes[path] = (mode, "" if data is not None else ident, data)
@@ -413,7 +512,7 @@ def compute(specs: List[Spec], files: Dict[str, Tuple[str, str]], blob: Callable
     result.released.sort()
     result.skipped.sort()
     result.copies = sorted(entries)
-    new = manifest_bytes(entries) if entries else b""
+    new = manifest_bytes(entries) if entries or held else b""   # Once there, it stays: deleting it stops the mirror.
     old = blob(held[1]) if held else b""
     result.manifest = None if new == old else new
     return result
@@ -434,7 +533,7 @@ def _named(paths, folder: str, suffix: str) -> Dict[str, str]:
     return found
 
 
-def _agents(specs, files, blob, hand, owned, active, known_keys, desired, keep, want, skip) -> None:
+def _agents(specs, files, blob, hand, others, desired, keep, want, skip) -> None:
     if not any("agents" in spec.kinds for spec in specs):
         return
     sources = [_named(hand, folder, ".md") for folder in AGENT_SOURCES]
@@ -465,19 +564,16 @@ def _agents(specs, files, blob, hand, owned, active, known_keys, desired, keep, 
             path = f"{target.agents}/{name}{target.suffix}"
             if path in hand:
                 continue
-            others = [f"{TARGETS[a].agents}/{name}{TARGETS[a].suffix}" for a in target.also_reads]
-            if any(other in hand or other in desired or (other in owned and owned[other].get("mirror") not in active and owned[other].get("mirror") in known_keys)
-                   for other in others):
+            read = [f"{TARGETS[a].agents}/{name}{TARGETS[a].suffix}" for a in target.also_reads]
+            if any(other in hand or other in desired or other in others for other in read):
                 continue
             if agent is None:
-                skip(item, broken)
-                keep.add(path)
+                skip(item, broken)    # No copy stays either: an old one may allow more than the source now does.
                 continue
             try:
-                data = target.render(agent).encode("utf-8")
+                data = target.copy(agent).encode("utf-8")
             except (Unrenderable, render.RenderError) as error:
                 skip(item, f"no copy for {app}: {error}")
-                keep.add(path)
                 continue
             want(spec, path, "100644", "", data, source, sha256(blob(files[source][1])), sha256(data))
 
@@ -512,6 +608,8 @@ def _skills(specs, files, blob, hand, owned, entries, result, keep, want, skip) 
         broken = ""
         if any(not _regular(files[path][0]) for path in paths):
             broken = "it holds a link or a submodule"
+        elif any(len(blob(files[path][1])) > SIZE_LIMIT for path in paths):
+            broken = "it holds a file over 1 MB"
         elif any(blob(files[path][1]).startswith(b"version https://git-lfs.github.com/") for path in paths):
             broken = "it holds files stored with Git LFS"
         for folder, spec in sorted(wanted.items()):
@@ -532,6 +630,7 @@ def _skills(specs, files, blob, hand, owned, entries, result, keep, want, skip) 
 def redact(text: str) -> str:
     """`text` with the sign-in part of any URL, and anything shaped like an access token, replaced."""
     text = re.sub(r"([A-Za-z][A-Za-z0-9+.-]*://)[^/\s'\"]*@", r"\1***@", text)
+    text = re.sub(r"(?i)\b(authorization:\s*(?:\w+\s+)?|[\w-]*(?:password|passwd|secret|token|api[_-]?key)[\w-]*\s*[=:]\s*)[^\s'\"]+", r"\1***", text)
     return re.sub(r"\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{20,}|glpat-[A-Za-z0-9_-]{16,})", "***", text)
 
 
@@ -576,20 +675,34 @@ def _read_blobs(root: Path, idents) -> Dict[str, bytes]:
     return found
 
 
-def read_branch(root: Path, base: str, specs: List[Spec], known_keys) -> Result:
+def read_branch(root: Path, base: str, specs: List[Spec]) -> Result:
     """`compute` for the commit `base`, reading only. Gitlinks and links are listed, so `compute` can refuse them."""
     files = _listing(_git(root, "ls-tree", "-r", "-z", base, "--", *top_folders()).stdout)
     inside = tuple(folder + "/" for folder in watched_folders())
     blobs = _read_blobs(root, [ident for path, (mode, ident) in files.items() if mode != "160000" and (path == MANIFEST or path.startswith(inside))])
-    return compute(specs, files, blobs.__getitem__, known_keys)
+    return compute(specs, files, blobs.__getitem__)
 
 
-def fingerprint(root: Path, base: str, specs: List[Spec], known_keys) -> str:
+def _specs_digest(specs: List[Spec]) -> str:
+    text = json.dumps([[VERSION, spec.key, spec.kinds, spec.exclude, spec.trailers, spec.skip_marker, spec.apps] for spec in specs], sort_keys=True)
+    return sha256(text.encode("utf-8"))
+
+
+def fingerprint(root: Path, base: str, specs: List[Spec]) -> str:
     """What decides the outcome: the trees of the watched folders and the manifest, and the mirrors that read them."""
     trees = _git(root, "ls-tree", "-z", base, "--", *watched_folders(), MANIFEST).stdout
-    spec_text = json.dumps([[VERSION, spec.key, spec.kinds, spec.exclude, spec.trailers, spec.skip_marker, spec.apps] for spec in specs]
-                           + [sorted(known_keys)], sort_keys=True)
-    return sha256(trees + spec_text.encode("utf-8"))
+    return sha256(trees + _specs_digest(specs).encode("ascii"))
+
+
+def source_commit(root: Path, base: str, generated) -> str:
+    """The last commit up to `base` that changed a subagent or skill, leaving out the `generated` paths.
+
+    Putting a copy back, or taking one away, does not change it; a person's change to a source does, a deletion included.
+    """
+    paths = [f":(literal){folder}" for folder in sorted(set(AGENT_SOURCES) | {TOML_AGENTS} | set(SKILL_SOURCES))]
+    paths += [f":(exclude,literal){path}" for path in sorted(generated)]
+    asked = "".join(line + "\n" for line in [base, "--"] + paths)
+    return _text(root, "rev-list", "-1", "--stdin", data=asked.encode("utf-8", "surrogateescape"))
 
 
 # ------------------------------------------------------------------------------------ the commit
@@ -604,7 +717,8 @@ def commit_message(result: Result, specs: List[Spec]) -> str:
         if len(subject) > 72:
             counts = [(kind, sum(item.startswith(kind + "/") for item in items)) for kind in KINDS]
             subject = "Update app copies of " + " and ".join(f"{count} {kind}" for kind, count in counts if count)
-    body = [f"Add: {path}" for path in result.added] + [f"Update: {path}" for path in result.updated] + [f"Remove: {path}" for path in result.removed]
+    body = [f"Add: {path}" for path in result.added] + [f"Update: {path}" for path in result.updated]
+    body += [f"Remove: {path}" + (f" ({result.notes[path]})" if path in result.notes else "") for path in result.removed]
     body += [f"Keep as hand-written: {path}" for path in result.released]
     parts = [subject]
     if body:
@@ -666,26 +780,107 @@ def make_commit(layout: Layout, root: Path, base: str, result: Result, message: 
                 pass
 
 
+NETWORK_ERRORS = ("could not resolve host", "couldn't connect", "could not connect", "failed to connect", "timed out", "network is unreachable",
+                  "no route to host", "connection refused", "connection reset", "connection closed", "remote end hung up", "early eof",
+                  "returned error: 5", "internal server error", "ssl connect error", "recv failure", "send failure")
+ACCESS_ERRORS = ("authentication failed", "permission denied", "access denied", "could not read username", "could not read password",
+                 "repository not found", "returned error: 401", "returned error: 403", "terminal prompts disabled", "host key verification failed")
+
+
+def _transient(text: str) -> bool:
+    """Whether Git's own lines say the network or the server failed, rather than that something was refused."""
+    said = [line.strip().lower() for line in text.splitlines()]
+    said = [line for line in said if line.startswith(("fatal:", "ssh:", "error: rpc failed", "kex_exchange_identification", "remote: internal"))]
+    if any(word in line for line in said for word in ACCESS_ERRORS):
+        return False
+    return any(word in line for line in said for word in NETWORK_ERRORS)
+
+
+def _failure(text: str) -> Tuple[str, str]:
+    """("offline" or "failed", the reason) for a command that could not reach or read origin."""
+    return "offline" if _transient(text) else "failed", redact(text.strip()[-400:])
+
+
+def _ask(root: Path, *args: str) -> Tuple[str, str]:
+    """("ok", what the remote answered) | ("offline", why) | ("failed", why)."""
+    try:
+        done = _remote(root, "ls-remote", *args)
+    except gitops.GitError as error:
+        return "offline" if error.code == -1 else "failed", redact(str(error))
+    if done.returncode:
+        return _failure(gitops.messages(done))
+    return "ok", done.stdout.decode("utf-8", "replace")
+
+
+def ask_primary(root: Path) -> Tuple[str, str]:
+    """("ok", the branch origin calls its primary one now) | ("offline", why) | ("failed", why)."""
+    status, answer = _ask(root, "--symref", "origin", "HEAD")
+    if status != "ok":
+        return status, answer
+    found = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", answer, re.MULTILINE)
+    if not found:
+        return "failed", "origin names no primary branch"
+    return "ok", found.group(1)
+
+
+def fetch_primary(root: Path, primary: str) -> Tuple[str, str]:
+    """Fetch the one branch into PRIVATE, moving no other ref and writing no FETCH_HEAD. ("ok", "") or a failure."""
+    try:
+        done = _remote(root, "-c", "core.logAllRefUpdates=false", "-c", "remote.origin.followRemoteHEAD=never", "fetch", "--quiet", "--refmap=",
+                       "--no-write-fetch-head", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-auto-gc", "origin",
+                       f"+refs/heads/{primary}:{PRIVATE}{primary}")
+    except gitops.GitError as error:
+        return "offline" if error.code == -1 else "failed", redact(str(error))
+    if done.returncode:
+        return _failure(gitops.messages(done))
+    forget_fetched(root, keep=primary)
+    return "ok", ""
+
+
+def forget_fetched(root: Path, keep: str = "") -> None:
+    """Delete this tool's private refs, except the one of the branch `keep`."""
+    for ref in _text(root, "for-each-ref", "--format=%(refname)", PRIVATE.rstrip("/")).splitlines():
+        if ref != PRIVATE + keep:
+            _git(root, "update-ref", "-d", ref)
+
+
+def _base(root: Path, ref: str) -> Optional[str]:
+    found = _git(root, "rev-parse", "--verify", "-q", ref + "^{commit}", check=False)
+    return found.stdout.decode("ascii").strip() if found.returncode == 0 else None
+
+
+def _tail(text: str) -> str:
+    """The last lines a refused push printed, without credentials."""
+    lines = [line.rstrip() for line in redact(text).splitlines() if line.strip()]
+    return "\n".join(lines[-15:])[-1500:]
+
+
 def push(root: Path, commit: str, primary: str) -> Tuple[str, str]:
-    """("pushed" | "behind" | "offline" | "refused", the reason). Never forces and never skips a hook."""
+    """("pushed" | "behind" | "offline" | "refused", the reason). Never forces and never skips a hook.
+
+    After a push that ran out of time, the remote is asked what it holds before anything is decided.
+    """
     args = ("push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "origin", f"{commit}:refs/heads/{primary}")
     try:
         done = _remote(root, *args, timeout=PUSH_TIMEOUT)
     except gitops.GitError as error:
-        return "refused", redact(str(error))
+        if error.code != -1:
+            return "refused", redact(str(error))
+        status, answer = _ask(root, "--heads", "origin", f"refs/heads/{primary}")
+        if status == "ok" and answer.split()[:1] == [commit]:
+            return "pushed", ""
+        return "offline", f"the push did not finish within {PUSH_TIMEOUT // 60} minutes"
     if done.returncode == 0:
         return "pushed", ""
-    text = redact(gitops.messages(done))
+    text = gitops.messages(done)
     refused = [line for line in done.stdout.decode("utf-8", "replace").splitlines() if line.startswith("!\t")]
     races = ("(non-fast-forward)", "(fetch first)", "(stale info)", "cannot lock ref", "incorrect old value", "failed to update ref")
     if any(word in line for line in refused for word in races):
-        return "behind", text
-    network = ("could not resolve host", "failed to connect", "connection timed out", "network is unreachable", "connection refused", "could not read from remote repository")
-    if not refused and any(word in text.lower() for word in network):
-        probe = _remote(root, "ls-remote", "--heads", "origin", primary)
-        if probe.returncode:
-            return "offline", text
-    return "refused", (redact("; ".join(refused)) + " " + text.strip()[-600:]).strip()
+        return "behind", redact(text)
+    # A pre-push hook's own output can look like a network failure, so with a hook the remote has the last word.
+    if not refused and _transient(text) and (not mirror_push.active_hook(root) or _ask(root, "--heads", "origin", primary)[0] != "ok"):
+        return "offline", redact(text.strip()[-400:])
+    return "refused", _tail(text)
 
 
 # ------------------------------------------------------------------------------------ the record per repository
@@ -702,18 +897,39 @@ def load_state(layout: Layout) -> Dict[str, dict]:
     return data if isinstance(data, dict) else {}
 
 
-def save_state(layout: Layout, state: Dict[str, dict]) -> None:
-    if state or _state_path(layout).exists():
-        atomic_write(_state_path(layout), (json.dumps(state, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+def change_state(layout: Layout, change: Callable[[Dict[str, dict]], None]) -> None:
+    """Read the records, change them, and write them back as one step. Two syncs can be mirroring different repositories."""
+    with file_lock(layout.state / "mirror-state.lock", 30):
+        state = load_state(layout)
+        change(state)
+        if state or _state_path(layout).exists():
+            atomic_write(_state_path(layout), (json.dumps(state, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def repository_lock(layout: Layout, key: str, wait: float = 0.0):
+    """Held while one repository is fetched, committed to, and pushed."""
+    return file_lock(layout.state / "mirror-locks" / f"{folder_of(key)}.lock", wait)
 
 
 def unblock(layout: Layout) -> None:
-    """Let every repository a push was refused for try again; `repair` calls this."""
-    state = load_state(layout)
-    for record in state.values():
-        if record.pop("blocked", None) is not None:
-            record.pop("fingerprint", None)
-    save_state(layout, state)
+    """Let every stopped or refused repository try again; `repair` calls this."""
+    def change(state):
+        for record in state.values():
+            if any(word in record for word in ("blocked", "stopped", "retry", "commits", "corrected")):
+                for word in ("blocked", "stopped", "retry", "commits", "corrected", "fingerprint"):
+                    record.pop(word, None)
+    change_state(layout, change)
+
+
+def start(layout: Layout, key: str) -> None:
+    """Allow the first commit to the repository `key`."""
+    def change(state):
+        record = state.setdefault(key, {})
+        record["start"] = True
+        for word in ("fingerprint", "retry", "blocked"):
+            record.pop(word, None)
+    with repository_lock(layout, key, 60):
+        change_state(layout, change)
 
 
 def by_repository(specs: List[Spec]) -> Dict[str, Tuple[str, List[Spec]]]:
@@ -735,94 +951,142 @@ def checkout_of(machine, repository: str, origins: dict) -> Tuple[Optional[Path]
     return None, "no main checkout of it is in this computer's projects folder"
 
 
-def primary_branch(root: Path, known: str, ask: bool) -> str:
-    """The branch origin calls its primary one: from origin/HEAD, else as remembered, else by asking the remote once."""
-    head = _git(root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD", check=False)
-    prefix = "refs/remotes/origin/"
-    text = head.stdout.decode("utf-8", "replace").strip()
-    if head.returncode == 0 and text.startswith(prefix):
-        return text[len(prefix):]
-    if known or not ask:
-        return known
-    answer = _remote(root, "ls-remote", "--symref", "origin", "HEAD")
-    found = re.search(r"^ref: refs/heads/(\S+)\tHEAD$", answer.stdout.decode("utf-8", "replace"), re.MULTILINE)
-    return found.group(1) if answer.returncode == 0 and found else ""
-
-
-def fetch_primary(root: Path, primary: str) -> Tuple[bool, str]:
-    """Fetch the one branch, without pruning or tags. (whether it worked, why not)."""
-    try:
-        done = _remote(root, "fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-auto-gc", "origin",
-                       f"+refs/heads/{primary}:refs/remotes/origin/{primary}")
-    except gitops.GitError as error:
-        return False, redact(str(error))
-    return done.returncode == 0, "" if done.returncode == 0 else redact(gitops.messages(done).strip()[-300:])
-
-
-def _base(root: Path, primary: str) -> Optional[str]:
-    found = _git(root, "rev-parse", "--verify", "-q", f"refs/remotes/origin/{primary}^{{commit}}", check=False)
-    return found.stdout.decode("ascii").strip() if found.returncode == 0 else None
-
-
 # ------------------------------------------------------------------------------------ a sync
 
-def run(engine, specs: List[Spec], paused: Dict[str, str], known_keys) -> None:
-    """Bring every mirrored repository up to date. A failure in one is reported and leaves the others to run."""
+def run(engine, specs: List[Spec], paused: Dict[str, str]) -> None:
+    """Bring every mirrored repository up to date. A failure in one is reported and leaves the others to run.
+
+    A repository another run is working on is skipped.
+    """
     layout, alerts = engine.layout, engine.alerts
-    state = load_state(layout)
     for alert in alerts.open():
         if alert.get("key", "").startswith("mirror-edited:") and time.time() - alert.get("since", alert.get("time", 0)) > NOTICE_SECONDS:
             alerts.close(alert["key"])
     repositories = by_repository(specs)
     origins: dict = {}
     for key, (repository, mine) in repositories.items():
-        record = state.setdefault(key, {})
-        record.update(repository=repository, mirrors=[spec.key for spec in mine])
-        record.pop("waiting", None)   # Why the last run could not finish; this run says so again if it still cannot.
-        waiting = [paused[spec.key] for spec in mine if spec.key in paused]
-        if waiting:
-            record["waiting"] = waiting[0]   # Running an older version of a mirror would undo the newer one's copies, so all wait.
-            continue
         try:
-            _one(engine, key, repository, mine, record, known_keys, origins)
-        except Exception as error:  # noqa: BLE001 -- one repository's failure must never fail the sync.
-            record["waiting"] = redact(str(error))[:600]
-            alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not update the copies in {repository}: {record['waiting']}", "agent-kit-sync status")
-        save_state(layout, state)
-    for key in list(state):
+            with repository_lock(layout, key):
+                record = load_state(layout).get(key, {})
+                record.update(repository=repository, mirrors=[spec.key for spec in mine])
+                record.pop("waiting", None)   # Why the last run could not finish; this run says so again if it still cannot.
+                waiting = [paused[spec.key] for spec in mine if spec.key in paused]
+                if waiting:
+                    record["waiting"] = waiting[0]   # Running another version of a mirror would undo the newer one's copies, so all wait.
+                else:
+                    try:
+                        _one(engine, key, repository, mine, record, origins)
+                    except Exception as error:  # noqa: BLE001 -- one repository's failure must never fail the sync.
+                        record["waiting"] = redact(str(error))[:600]
+                        alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not update the copies in {repository}: {record['waiting']}", "agent-kit-sync status")
+                change_state(layout, lambda state: state.__setitem__(key, record))
+        except LockBusy:
+            continue
+    for key in load_state(layout):
         if key not in repositories:
-            del state[key]   # No mirror runs for it any more. The committed files stay.
-            alerts.close(f"mirror:{key}")
-    save_state(layout, state)
+            _drop(engine, key)
 
 
-def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, known_keys, origins: dict) -> None:
-    alerts, alert = engine.alerts, f"mirror:{key}"
+def _drop(engine, key: str) -> None:
+    """No mirror runs for this repository any more. The committed files stay; what this tool added to the checkout goes."""
+    try:
+        with repository_lock(engine.layout, key):
+            record = load_state(engine.layout).get(key, {})
+            _clean_checkout(engine.layout, key, record)
+            _close(engine.alerts, key)
+
+            def change(state):
+                if record.get("start"):
+                    state[key] = {"start": True}   # Asked for, and not yet seen on the branch.
+                else:
+                    state.pop(key, None)
+            change_state(engine.layout, change)
+    except LockBusy:
+        pass
+
+
+def _clean_checkout(layout: Layout, key: str, record: dict) -> None:
+    root = record.get("root")
+    if root and (Path(root) / ".git").is_dir():
+        try:
+            mirror_push.remove_stale(layout, key, Path(root))
+            forget_fetched(Path(root))
+        except (gitops.GitError, OSError):
+            pass
+
+
+def cleanup(layout: Layout) -> None:
+    """Remove the private refs and temporary worktrees from every mirrored checkout, before an uninstall."""
+    for key, record in load_state(layout).items():
+        try:
+            with repository_lock(layout, key, 5):
+                _clean_checkout(layout, key, record)
+        except LockBusy:
+            pass
+
+
+def _close(alerts, key: str) -> None:
+    for kind in ("mirror", "mirror-start", "mirror-loop", "mirror-cap"):
+        alerts.close(f"{kind}:{key}")
+
+
+def _later(record: dict, why: str) -> None:
+    """Try again, after a delay that doubles with each failure in a row."""
+    failures = record.get("retry", {}).get("failures", 0) + 1
+    record["retry"] = {"failures": failures, "after": time.time() + min(FIRST_DELAY * 2 ** (failures - 1), MAX_DELAY), "why": why}
+    record["waiting"] = why
+
+
+def _refresh(engine, key: str, repository: str, root: Path, record: dict) -> Optional[str]:
+    """Ask origin for its primary branch and fetch it. The branch, or None when it could not be had."""
+    status, answer = ask_primary(root)
+    primary = answer
+    if status == "ok":
+        status, answer = fetch_primary(root, primary)
+    if status == "ok":
+        record.update(primary=primary, last_fetch=time.time())
+        record.pop("retry", None)
+        return primary
+    if status == "offline":
+        _later(record, "could not fetch, as when offline: " + answer)
+        return None
+    record["waiting"] = "could not fetch: " + answer
+    engine.alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not fetch {repository}: {answer}", "agent-kit-sync status")
+    return None
+
+
+def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, origins: dict) -> None:
+    layout, alerts, alert = engine.layout, engine.alerts, f"mirror:{key}"
     root, why = checkout_of(engine.machine, repository, origins)
     if root is None:
         record["waiting"] = why
         return
-    primary = primary_branch(root, record.get("primary", ""), True)
-    if not primary:
-        record["waiting"] = "origin's primary branch is unknown and the remote could not be asked"
+    record["root"] = str(root)
+    mirror_push.remove_stale(layout, key, root)
+    retry = record.get("retry")
+    if retry and time.time() < retry["after"]:
+        record["waiting"] = retry["why"]
         return
-    record["primary"] = primary
-    fetch = not engine.throttle_fetch or time.time() - record.get("last_fetch", 0) >= 60
-    for _attempt in range(ATTEMPTS):
+    primary = record.get("primary", "")
+    fetch = not primary or not engine.throttle_fetch or time.time() - record.get("last_fetch", 0) >= 60
+    lost = 0
+    while lost < ATTEMPTS:
+        fresh = fetch
         if fetch:
-            fetched, why = fetch_primary(root, primary)
-            if not fetched:
-                record["waiting"] = "could not fetch, as when offline: " + why
+            primary = _refresh(engine, key, repository, root, record)
+            if primary is None:
                 return
-            record["last_fetch"] = time.time()
-        base = _base(root, primary)
+        base = _base(root, PRIVATE + primary)
         if base is None:
-            record["waiting"] = f"origin/{primary} has not been fetched yet"
-            return
-        seen = fingerprint(root, base, specs, known_keys)
+            if fresh:
+                record["waiting"] = f"{primary} could not be read after fetching it"
+                return
+            fetch = True
+            continue
+        seen = fingerprint(root, base, specs)
         if record.get("fingerprint") == seen:
             return
-        result = read_branch(root, base, specs, known_keys)
+        result = read_branch(root, base, specs)
         record["skipped"] = result.skipped   # `copies` changes only once the branch holds them.
         record.pop("note", None)
         record.pop("blocked", None)
@@ -830,9 +1094,29 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, kno
             record.update(note=result.problem, fingerprint=seen)
             alerts.raise_(alert, f"agent-kit-sync: {repository}: {result.problem}", "agent-kit-sync status")
             return
-        if not result.changes and result.manifest is None:
-            record.update(copies=result.copies, fingerprint=seen)
-            alerts.close(alert)
+        if result.started:
+            record.pop("start", None)
+            alerts.close(f"mirror-start:{key}")
+        needed = bool(result.changes) or result.manifest is not None
+        if not result.started and not record.get("start"):
+            record.update(copies=[], fingerprint=seen)
+            if needed:
+                record["note"] = "waits for its first start"
+                alerts.raise_(f"mirror-start:{key}", f"agent-kit-sync has copies for {repository} and commits none until you start it. "
+                              f"See them with agent-kit-sync mirrors --dry-run, then run agent-kit-sync mirrors --start {repository}.",
+                              f"agent-kit-sync mirrors --start {repository}")
+            return
+        if not needed:
+            record.update(copies=result.copies)
+            if not result.again:
+                record["fingerprint"] = seen
+            record.pop("stopped", None)
+            _close(alerts, key)
+            return
+        if not fresh:
+            fetch = True     # Ask the server what it holds now, right before building on it.
+            continue
+        if _held_back(engine, key, repository, specs, root, base, seen, result, record):
             return
         author = identity(root, engine.machine.git_identity)
         if author is None:
@@ -840,29 +1124,85 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, kno
             alerts.raise_(alert, f"agent-kit-sync has copies to commit in {repository} but no author name and email. Set them in that repository's Git "
                                  "configuration or under [git_identity] in machine.toml.", "agent-kit-sync status")
             return
-        commit = make_commit(engine.layout, root, base, result, commit_message(result, specs), author)
+        commit = make_commit(layout, root, base, result, commit_message(result, specs), author)
         if commit is None:
             record.update(copies=result.copies, fingerprint=seen)
             return
-        outcome, reason = push(root, commit, primary)
+        hooked = mirror_push.active_hook(root)
+        with mirror_push.pushing_from(layout, key, root, commit, hooked) as where:
+            outcome, reason = push(where, commit, primary)
         if outcome == "pushed":
-            record.update(copies=result.copies, fingerprint=fingerprint(root, commit, specs, known_keys))
-            alerts.close(alert)
-            engine.report.notes.append(f"Pushed copies of {repository}'s agents and skills to {primary}.")
-            for path in result.released:
-                alerts.raise_(f"mirror-edited:{key}:{path}", f"{path} in {repository} was edited, so agent-kit-sync now treats it as written by hand "
-                                                            "and will not update or delete it.", "agent-kit-sync status")
+            _pushed(engine, key, repository, specs, root, base, commit, seen, primary, result, record)
             return
         if outcome == "offline":
-            record["waiting"] = "could not push, as when offline"
+            _later(record, "could not push, as when offline: " + reason)
+            if hooked and "did not finish" in reason:
+                alerts.raise_(alert, f"agent-kit-sync: the push to {repository} did not finish within {PUSH_TIMEOUT // 60} minutes, which its pre-push hook "
+                                     "may be taking. It tries again later.", "agent-kit-sync repair")
             return
         if outcome == "refused":
-            record.update(fingerprint=seen, blocked=reason[:800], note="the push was refused")
-            alerts.raise_(alert, f"agent-kit-sync could not push copies to {primary} of {repository}: {reason[:500]} It tries again when the agents or "
-                                 "skills there change, or after agent-kit-sync repair.", "agent-kit-sync status")
+            record.update(fingerprint=seen, blocked=reason, note="the push was refused")
+            alerts.raise_(alert, f"agent-kit-sync could not push copies to {primary} of {repository}. It tries again when the agents or skills there "
+                                 f"change, or after agent-kit-sync repair. The push ended with:\n{reason}", "agent-kit-sync repair")
             return
+        lost += 1
         fetch = True   # Another push landed first: fetch it and build again.
     record["waiting"] = "other pushes kept landing first; the next sync tries again"
+
+
+def _held_back(engine, key, repository, specs, root, base, seen, result, record) -> bool:
+    """Whether loop protection keeps this correction from being made: the branch is back in a state this computer already
+    corrected with no source changed since, or the day's commits are used up."""
+    alerts = engine.alerts
+    definition = _specs_digest(specs)
+    if record.get("definition") != definition:
+        record.update(definition=definition)
+        record.pop("stopped", None)
+        record.pop("corrected", None)
+    generated = set(record.get("written", ())) | set(result.copies) | set(result.removed)
+    source = source_commit(root, base, generated)
+    if record.get("stopped") is not None:
+        if record["stopped"] == source:
+            record["waiting"] = "stopped, because its copies were put back"
+            return True
+        record.pop("stopped")
+        record.pop("corrected", None)
+        alerts.close(f"mirror-loop:{key}")
+    if f"{seen}:{source}" in record.get("corrected", ()):
+        record["stopped"] = source
+        record["waiting"] = "stopped, because its copies were put back"
+        alerts.raise_(f"mirror-loop:{key}", f"agent-kit-sync stopped updating the copies in {repository}: its branch is back in a state this computer "
+                      "already corrected, so something else is putting it back, such as another computer with another version of this tool. It starts "
+                      "again when an agent or skill there changes, or after agent-kit-sync repair.", "agent-kit-sync repair")
+        return True
+    record["commits"] = [at for at in record.get("commits", ()) if time.time() - at < DAY_SECONDS]
+    if len(record["commits"]) >= COMMITS_PER_DAY:
+        record["waiting"] = f"reached {COMMITS_PER_DAY} commits in a day"
+        alerts.raise_(f"mirror-cap:{key}", f"agent-kit-sync made {COMMITS_PER_DAY} commits to {repository} within a day and makes no more until a day has "
+                      "passed or you run agent-kit-sync repair.", "agent-kit-sync repair")
+        return True
+    record["correcting"] = f"{seen}:{source}"
+    return False
+
+
+def _pushed(engine, key, repository, specs, root, base, commit, seen, primary, result, record) -> None:
+    alerts = engine.alerts
+    record.update(copies=result.copies)
+    record.pop("start", None)   # The manifest on the branch says it from now on.
+    _git(root, "update-ref", PRIVATE + primary, commit)   # What origin holds now, so the next run need not fetch to know it.
+    record["corrected"] = (record.get("corrected", []) + [record.pop("correcting")])[-HISTORY:]
+    record["written"] = sorted(set(record.get("written", ())) | set(result.added) | set(result.updated) | set(result.removed))
+    record["commits"] = record.get("commits", []) + [time.time()]
+    record.pop("retry", None)
+    if result.again:
+        record.pop("fingerprint", None)
+    else:
+        record["fingerprint"] = fingerprint(root, commit, specs)
+    _close(alerts, key)
+    engine.report.notes.append(f"Pushed copies of {repository}'s agents and skills to {primary}.")
+    for path in result.released:
+        alerts.raise_(f"mirror-edited:{key}:{path}", f"{path} in {repository} was edited, so agent-kit-sync now treats it as written by hand "
+                                                    "and will not update or delete it.", "agent-kit-sync status")
 
 
 # ------------------------------------------------------------------------------------ status and dry run
@@ -885,7 +1225,7 @@ def report(layout: Layout, specs: List[Spec]) -> List[str]:
     return lines
 
 
-def dry_run(layout: Layout, machine, specs: List[Spec], known_keys, say: Callable[[str], None]) -> int:
+def dry_run(layout: Layout, machine, specs: List[Spec], say: Callable[[str], None]) -> int:
     """Print what a sync would commit from each repository's last fetched primary branch. Writes and pushes nothing."""
     import difflib
     state, origins, failed = load_state(layout), {}, 0
@@ -898,12 +1238,15 @@ def dry_run(layout: Layout, machine, specs: List[Spec], known_keys, say: Callabl
             if root is None:
                 say(f"{repository}: {why}")
                 continue
-            primary = primary_branch(root, state.get(key, {}).get("primary", ""), False)
-            base = _base(root, primary) if primary else None
-            if base is None:
+            primary = state.get(key, {}).get("primary", "")
+            if not primary:
+                head = _git(root, "symbolic-ref", "-q", "--short", "refs/remotes/origin/HEAD", check=False)
+                primary = head.stdout.decode("utf-8", "replace").strip().partition("/")[2]
+            base = primary and (_base(root, PRIVATE + primary) or _base(root, "refs/remotes/origin/" + primary))
+            if not base:
                 say(f"{repository}: its primary branch has not been fetched, so run a sync first.")
                 continue
-            result = read_branch(root, base, mine, known_keys)
+            result = read_branch(root, base, mine)
             say(f"{repository}: origin/{primary} at {base[:12]}, as last fetched")
             if result.problem:
                 say(f"  {result.problem}")

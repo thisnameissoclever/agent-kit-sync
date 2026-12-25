@@ -22,7 +22,7 @@ from agent_kit_sync.project_scope import resolved_path
 
 MANIFEST = ('[[project_mirrors]]\nname = "copies"\nrepositories = ["example-owner/sample-app"]\nkinds = ["agents", "skills"]\n')
 AGENT = "---\nname: reviewer\ndescription: Review a change\ntools: Read, Grep, Bash\nmodel: opus\n---\nLook at the change.\n"
-EDITOR = "---\nname: fixer\ndescription: >\n  Fix a change\n  and test it\ntools: [Read, Edit]\n---\nFix it.\n"
+EDITOR = "---\nname: fixer\ndescription: >\n  Fix a change\n  and test it\ntools: [Read, Edit, Bash]\n---\nFix it.\n"
 SKILL = "---\nname: deploy\ndescription: Deploy the app\n---\nRun the script.\n"
 PROJECT = {".claude/agents/reviewer.md": AGENT, ".claude/skills/deploy/SKILL.md": SKILL, ".claude/skills/deploy/run.sh": "#!/bin/sh\necho ok\n",
            "README.md": "Sample.\n"}
@@ -62,12 +62,16 @@ class MirrorCase(Case):
         git(self.dev, "commit", "-q", "-m", message)
         git(self.dev, "push", "-q", "origin", "HEAD:main")
 
-    def setup_mirror(self, manifest=MANIFEST, name="a", apps=("claude",), start=True, **kwargs):
+    def setup_mirror(self, manifest=MANIFEST, name="a", apps=("claude",), start=True, approve=True, **kwargs):
+        """A computer with a clone of the project. `start` seeds the config repo; `approve` does what `mirrors --start` records."""
         if start:
             self.start(manifest)
         machine = self.machine_with(name, apps=apps, **kwargs)
         repo = machine.path("Projects", "sample-app")
         git(None, "clone", "-q", str(self.bare), str(repo))
+        if approve:
+            machine.layout.state.mkdir(parents=True, exist_ok=True)
+            (machine.layout.state / "mirrors.json").write_text('{"example-owner/sample-app": {"start": true}}', encoding="utf-8")
         return machine, resolved_path(repo)
 
     def files(self):
@@ -245,7 +249,7 @@ class SyncTests(MirrorCase):
         self.publish({".claude/agents/reviewer.md": None, ".claude/skills/deploy/SKILL.md": None, ".claude/skills/deploy/run.sh": None})
         engine, _report = machine.sync()
         self.clean(engine)
-        self.assertEqual(self.files(), {"README.md", ".agents/skills/deploy/notes.txt"})   # The empty manifest goes too.
+        self.assertEqual(self.files(), {"README.md", ".agents/skills/deploy/notes.txt", mirrors.MANIFEST})   # The manifest stays: it says the mirror is started.
 
     def test_files_it_did_not_write_and_excluded_items_are_left_out(self):
         manifest = MANIFEST + 'exclude = ["codex:agents/reviewer", "skills/deploy"]\n'
@@ -259,7 +263,7 @@ class SyncTests(MirrorCase):
 
     def test_cursor_gets_a_copy_only_when_neither_claude_nor_codex_has_one(self):
         machine, _repo = self.setup_mirror('apps = ["cursor", "antigravity"]\n' + MANIFEST, apps=("cursor",))
-        self.publish({".agents/agents/helper.md": "---\nname: helper\ndescription: Help\nsubagent: true\ntools: [view_file]\n---\nHelp.\n",
+        self.publish({".agents/agents/helper.md": "---\nname: helper\ndescription: Help\nsubagent: true\ntools: [view_file, run_command]\n---\nHelp.\n",
                       ".claude/agents/reviewer.md": AGENT})
         machine.sync()
         self.assertIn("readonly: true", self.show(".cursor/agents/helper.md"))
@@ -349,7 +353,7 @@ class SyncTests(MirrorCase):
 
     def test_offline_is_quiet_and_changes_nothing(self):
         machine, repo = self.setup_mirror()
-        git(repo, "remote", "set-url", "origin", str(self.tmp / "gone.git"))
+        git(repo, "remote", "set-url", "origin", "http://127.0.0.1:1/sample-app.git")
         engine, report = machine.sync()
         self.clean(engine)
         self.assertFalse(report.errors)
@@ -413,7 +417,7 @@ class ComputeTests(unittest.TestCase):
 
     def compute(self, contents, spec=None):
         files = {path: ("100644", path) for path in contents}
-        return mirrors.compute([spec or self.SPEC], files, lambda ident: contents[ident], {"m/c"})
+        return mirrors.compute([spec or self.SPEC], files, lambda ident: contents[ident])
 
     def test_a_manifest_cannot_reach_outside_the_app_folders(self):
         data = b"code\n"
