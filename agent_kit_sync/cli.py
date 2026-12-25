@@ -507,6 +507,7 @@ def cmd_mirrors(args, layout: Layout) -> int:
     from .engine import Engine
     from .model import ConfigError
     from .plan import Planner
+    from .state import LockBusy
     from .tree import Tree
     engine = Engine(layout)
     try:
@@ -522,7 +523,11 @@ def cmd_mirrors(args, layout: Layout) -> int:
         if key not in mirrors.by_repository(plan.mirrors):
             say(f"No mirror on this computer names {args.start}.")
             return 1
-        mirrors.start(layout, key)
+        try:
+            mirrors.start(layout, key)
+        except LockBusy:
+            say(f"A sync is working on {args.start} right now. Run this command again when it finishes.")
+            return 1
         return cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False), layout)
     for spec in plan.mirrors:
         if spec.key not in engine.index.items:

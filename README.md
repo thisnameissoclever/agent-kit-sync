@@ -652,6 +652,7 @@ A `[policy]` table in `kit.toml` removes the per-machine protections of the rows
 - Cursor's and Antigravity's settings are not supported yet.
 - Sections for named repositories reach only a session that starts inside a matching repository, and a real client session has not yet confirmed delivery for any app. Cursor-only machines and Antigravity child agents have no route.
 - Skills from other repositories, such as public skill collections, cannot be added as sources yet.
+- Project mirrors need Git 2.29 or later.
 - A new worktree gets its project items at creation only with Git 2.54 or later. A clone made after the last sync gets them at the next sync.
 - A linked worktree reached through a symbolic link or a Windows junction gets no project items.
 - A project mirror has not been checked against running apps: whether each app loads the copies, including the Antigravity tool names, is untested.

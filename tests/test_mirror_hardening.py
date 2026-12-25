@@ -308,6 +308,17 @@ class StartTests(HardCase):
         self.assertIn("No mirror", text)
 
 
+class ErrorTests(unittest.TestCase):
+    def test_only_network_and_server_errors_are_retried_quietly(self):
+        for text in ("fatal: unable to access 'x': Could not resolve host: example.invalid", "ssh: connect to host x port 22: Connection timed out",
+                     "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502"):
+            self.assertTrue(mirrors._transient(text), text)
+        for text in ("fatal: Authentication failed for 'x'", "git@x: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+                     "fatal: unable to access 'x': The requested URL returned error: 403", "fatal: 'x' does not appear to be a git repository",
+                     "remote: lint: connection refused by the test server"):
+            self.assertFalse(mirrors._transient(text), text)
+
+
 class RemoteTests(HardCase):
     def test_a_changed_primary_branch_is_followed(self):
         machine, _repo = self.setup_mirror()
@@ -502,6 +513,23 @@ class PrePushTests(HardCase):
         self.assertFalse(first.is_alive())
         self.assertLessEqual(GENERATED, self.files())
         self.assertEqual(self.worktrees(repo), before)
+
+    def test_a_hook_named_in_the_configuration_runs_in_the_temporary_worktree(self):
+        if mirrors.mirror_push.gitops.out(self.tmp, "version").split()[2].split(".")[:2] < ["2", "54"]:
+            self.skipTest("Git 2.54 or later reads hook.<name>.command")
+        machine, repo = self.setup_mirror()
+        git(repo, "config", "hook.check.command", "git rev-parse --show-toplevel >&2; echo refused-by-config >&2; false")
+        git(repo, "config", "hook.check.event", "pre-push")
+        engine, _report = self.sync(machine)
+        self.assertIn("refused-by-config", self.messages(engine))
+        self.assertIn("agent-kit-sync-push-", self.messages(engine))
+
+    def test_uninstall_cleanup_removes_what_was_added_to_the_checkout(self):
+        machine, repo = self.setup_mirror()
+        self.sync(machine)
+        self.assertNotEqual(git(repo, "for-each-ref", "refs/agent-kit-sync/"), "")
+        mirrors.cleanup(machine.layout)
+        self.assertEqual(git(repo, "for-each-ref", "refs/agent-kit-sync/"), "")
 
     def test_a_worktree_left_by_a_crash_is_removed_and_no_other(self):
         machine, repo = self.setup_mirror()
