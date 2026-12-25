@@ -66,18 +66,21 @@ class Destinations(unittest.TestCase):
         self.assertEqual({root for _, root, _ in self.discover()}, {skills.project_scope.resolved_path(self.root)})
         self.assertFalse(skills.safe_path(moved, moved / '.agents' / 'skills' / 'sample'))
 
-    def test_worktree_behind_a_link_is_left_out(self):
+    def test_worktree_behind_a_link_is_found_at_its_real_folder(self):
         real = self.base / 'real-trees'
         real.mkdir()
         self.worktree('linked', real)
         link = self.base / 'trees-link'
-        try:
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(real), str(link))
+        else:
             link.symlink_to(real, target_is_directory=True)
-        except OSError:
-            self.skipTest('symlink creation unavailable')
         record = self.root / '.git' / 'worktrees' / 'linked' / 'gitdir'
         record.write_text((link / 'linked' / '.git').as_posix() + '\n', encoding='utf-8')
-        self.assertEqual({root for _, root, _ in self.discover()}, {skills.project_scope.resolved_path(self.root)})
+        folder = skills.project_scope.resolved_path(real / 'linked')
+        self.assertIn(folder, {root for _, root, _ in self.discover()})
+        self.assertTrue(skills.safe_path(folder, folder / '.agents' / 'skills' / 'sample'))
 
     def test_tracked_destination_is_refused_in_each_checkout(self):
         path = self.root / '.claude' / 'agents' / 'sample.md'

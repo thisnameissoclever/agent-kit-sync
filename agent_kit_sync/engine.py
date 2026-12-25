@@ -658,7 +658,12 @@ class Engine:
         """Save each installed copy's size and modification time, which the dispatcher compares cheaply."""
         for copy_key, entry in self.index.copies.items():
             before = stat_signature(entry["path"])
-            current = read_or_none(Path(entry["path"]))
+            try:
+                current = read_or_none(Path(entry["path"]))
+            except OSError:
+                if not entry.get("project_root"):
+                    raise
+                current = None   # A checkout that cannot be read now.
             same = current is not None and (sha256(current) == entry["hash"] or self._line_breaks_only(copy_key, entry, current))
             # A save between the read and the stat would give the edited file the signature of the one
             # read, and the dispatcher would not start a sync for it.
@@ -3426,7 +3431,9 @@ class Engine:
                 self.alerts.close(key)
 
     def _write_copies(self, plan: Plan, hooks: Optional[List[dict]] = None) -> None:
-        placement.adopt_placed(self)
+        self._tracked.clear()   # A file may have been committed since this run last asked.
+        self._refusals = {}
+        noted = placement.adopt_placed(self)
         wanted: Dict[str, Copy] = {}
         for copy in plan.copies:
             if self.frozen(f"{copy.module}/{copy.item}"):
@@ -3443,6 +3450,7 @@ class Engine:
         for copy_key in list(wanted):
             if f"{wanted[copy_key].app}|{wanted[copy_key].module}/{wanted[copy_key].item}" in collisions:
                 del wanted[copy_key]
+        self._follow_moved_checkouts(wanted)
         seen_targets: Dict[Path, str] = {}
         journal = []
         checked: Dict[str, Optional[str]] = {}   # copy key: the hash of the file when it was checked
@@ -3486,9 +3494,7 @@ class Engine:
             if current is None and not copy.scoped and not copy.project_root and self._deleted_since_found(copy.key, entry, target, f"{copy.module}/{copy.item}", copy.data, self.index.rendered(copy.key)):
                 continue  # Deleted since this run found it; the next run carries the deletion.
             if current == copy.data:
-                if copy.project_root:
-                    self.alerts.close(f"project-skill:{copy.key}")
-                elif copy.fixed_place:
+                if copy.fixed_place:
                     self.alerts.close(f"fixed-place:{copy.key}")
                 if entry is None and copy.key not in self.carried and not copy.scoped and not copy.project_root:
                     # The file was already here, written by someone else: keep a copy so uninstall leaves it.
@@ -3504,10 +3510,11 @@ class Engine:
         if rebased:
             self.index.save()  # Rebased entries do not depend on a write, so a crash below must not lose them.
         self.journal.begin(journal)
+        current_tracked: Dict[Path, Optional[set]] = {}   # Asked again now, just before anything in a checkout is replaced.
         for record in journal:
             copy = wanted[record["copy_key"]]
-            if copy.project_root and not project_skills.contained(copy.project_root, copy.path):
-                self._refuse_project(copy.key, copy.project_root, copy.main_root, copy.path, f"agent-kit-sync could not safely install {copy.path}. Check the destination and sync again.")
+            if copy.project_root and self._refused_now(f"{copy.module}/{copy.item}", copy.project_root, copy.main_root, copy.path, current_tracked,
+                                                       f"agent-kit-sync could not safely install {copy.path}. Check the destination and sync again."):
                 continue
             entry = self.index.copies.get(copy.key)
             current = read_or_none(copy.path)
@@ -3521,9 +3528,7 @@ class Engine:
                     backup.unlink()  # Nothing was replaced, so there is nothing to put back.
                 continue
             self.record.file(real(copy.path), current, kind="project-skill" if copy.project_root else "copy")
-            if copy.project_root:
-                self.alerts.close(f"project-skill:{copy.key}")
-            elif copy.fixed_place:
+            if copy.fixed_place:
                 self.alerts.close(f"fixed-place:{copy.key}")
             self.index.put_copy(copy.key, record["index"], copy.data)
             self._settled(copy.key)
@@ -3534,27 +3539,135 @@ class Engine:
             self.index.hooks = [h for h in hooks if Path(h["path"]).is_file()]
         self.index.save()
         self.journal.finish()
-        self._drop_vanished_worktrees(set(wanted))
-        self._remove_stale(set(wanted), plan)
+        self._listed: Dict[str, Optional[set]] = {}
+        kept = set(wanted) | self._placed_after_plan(noted, wanted, plan)
+        self._drop_removed_worktrees(kept)
+        self._remove_stale(kept, plan)
+        self._raise_project_alerts(plan)
         placement.update_git_hooks(self, set(wanted), set(plan.failed))
         self._close_retired_fixed_place_alerts(set(wanted), collided_fixed)
         self._sweep_scoped_orphans(plan)
 
-    def _refuse_project(self, copy_key: str, root: Path, main: Optional[Path], path: Path, message: str, *, by_git: bool = False) -> None:
-        """Say why a destination in a checkout is left alone.
+    def _refuse_project(self, item_key: str, root: Path, main: Optional[Path], path: Path, message: str, *, tracked: bool = False) -> None:
+        """Note that a destination in a checkout is left alone; `_raise_project_alerts` reports the notes together.
 
-        The detail records whether it is in a linked worktree and, for a refusal that took Git to decide, what the destination
-        looked like, so the next sync does not ask again until something there changes.
+        Only a refusal because Git tracks the file is remembered, so every other cause is tried again at the next sync.
         """
-        kind = "worktree" if main is not None and main != root else "main"
-        # No signature when Git could not answer, so that is tried again at the next sync.
-        signature = project_skills.refusal_signature(root, path) if by_git and self._tracked.get(Path(os.path.abspath(root))) is not None else ""
-        self.alerts.raise_(f"project-skill:{copy_key}", message, "agent-kit-sync status", kind + ":" + signature)
+        signature = project_skills.refusal_signature(root, path) if tracked else ""
+        self._refusals.setdefault((item_key, str(main or root)), []).append((str(root), str(path), message, signature))
 
-    def _refused_before(self, copy_key: str, root: Path, path: Path) -> bool:
-        """Whether Git already refused this destination and neither the file nor the checkout's Git index has changed since."""
-        signature = project_skills.refusal_signature(root, path)
-        return any(alert.get("key") == f"project-skill:{copy_key}" and alert.get("detail", "").partition(":")[2] == signature for alert in self.alerts.open())
+    def _refused_before(self, item_key: str, root: Path, main: Optional[Path], path: Path) -> bool:
+        """Whether Git already tracked this destination and neither the file nor the checkout's Git index has changed since."""
+        wanted = f"project-skill:{item_key}|{main or root}"
+        for alert in self.alerts.open():
+            if alert.get("key") == wanted:
+                try:
+                    signature = json.loads(alert.get("detail") or "{}").get(str(path))
+                except (ValueError, AttributeError):
+                    return False
+                return bool(signature) and signature == project_skills.refusal_signature(root, path)
+        return False
+
+    def _refused_now(self, item_key: str, root: Path, main: Optional[Path], path: Path, cache: dict, message: str) -> bool:
+        """Check a destination again just before it is written or removed; note it and return True when it must be left."""
+        if not project_skills.contained(root, path):
+            self._refuse_project(item_key, root, main, path, message)
+            return True
+        held = project_skills.tracked(root, path, cache)
+        if held is False:
+            return False
+        self._refuse_project(item_key, root, main, path, message, tracked=bool(held))
+        return True
+
+    def _raise_project_alerts(self, plan: Plan) -> None:
+        """One alert for each item and repository that left something alone, and none for what no longer does."""
+        raised = set()
+        for (item_key, main), notes in self._refusals.items():
+            key = f"project-skill:{item_key}|{main}"
+            count = len({root for root, _path, _message, _signature in notes})
+            detail = json.dumps({path: signature for _root, path, _message, signature in notes if signature}, sort_keys=True)
+            self.alerts.raise_(key, f"{notes[0][2]} Checkouts of {main} where {item_key} is left alone: {count}.", "agent-kit-sync status", detail)
+            raised.add(key)
+        for alert in self.alerts.open():
+            key = alert.get("key", "")
+            if not key.startswith("project-skill:") or key in raised:
+                continue
+            found = re.match(r"project-skill:project:(\d+):", key)
+            # An interrupted write is reported for one copy, under its key: root, app folder, item, and source file.
+            item_key = key[found.end() + int(found.group(1)):].split("|")[2] if found else key[len("project-skill:"):].split("|")[0]
+            if not self.frozen(item_key) and item_key.split("/", 1)[0] not in plan.failed:
+                self.alerts.close(key)
+
+    def _follow_moved_checkouts(self, wanted: Dict[str, Copy]) -> None:
+        """Move the record of a file to its new path when a checkout's real folder changed, as when a parent folder became a link.
+
+        The old record names the same file as a wanted copy, so retiring it would delete what the new copy installs.
+        """
+        stale = [key for key, entry in self.index.copies.items() if entry.get("project_root") and key not in wanted]
+        if not stale:
+            return
+        files = {project_scope.path_key(copy.path): copy for copy in wanted.values() if copy.project_root}
+        for key in stale:
+            entry = self.index.copies[key]
+            copy = files.get(project_scope.path_key(entry["path"]))
+            if copy is None:
+                continue
+            installed = self.index.rendered(key)
+            if copy.key not in self.index.copies and installed is not None:
+                self.index.put_copy(copy.key, dict(entry, path=str(copy.path), project_root=str(copy.project_root),
+                                                   main_root=str(copy.main_root), sig=None), installed)
+            self.index.drop_copy(key)
+
+    def _placed_after_plan(self, noted: Set[str], wanted: Dict[str, Copy], plan: Plan) -> Set[str]:
+        """The copies the checkout hook placed in a worktree this plan never saw, whose item the plan still wants there.
+
+        The plan was built before the worktree existed, so their absence from it says nothing about them.
+        """
+        seen = {str(copy.project_root) for copy in plan.copies if copy.project_root}
+        planned = {(f"{copy.module}/{copy.item}", str(copy.main_root), copy.path.relative_to(copy.project_root).parts[0])
+                   for copy in wanted.values() if copy.project_root}
+        found = set()
+        for key in noted:
+            entry = self.index.copies.get(key)
+            if entry and entry["project_root"] not in seen:
+                folder = Path(entry["path"]).relative_to(entry["project_root"]).parts[0]
+                if (entry["item_key"], entry.get("main_root"), folder) in planned:
+                    found.add(key)
+        return found
+
+    def _worktree_record(self, entry: dict) -> str:
+        """What to do with the record of a copy in a linked worktree that no plan wants: "drop", "keep", or "judge".
+
+        A record is dropped only when the repository no longer lists the worktree and the worktree has left its folder.
+        A worktree that is listed and away, as on a drive that is not mounted, and anything that cannot be read, keeps it.
+        "judge" leaves it to the ordinary rules for retiring a copy.
+        """
+        root, main = entry.get("project_root"), entry.get("main_root")
+        if not root or not main or main == root:
+            return "judge"
+        if main not in self._listed:
+            self._listed[main] = project_skills.listed_worktrees(main)
+        listed, absent = self._listed[main], project_skills.gone(root)
+        if listed is None or absent is None:
+            return "keep"
+        if project_scope.path_key(root) in listed:
+            return "keep" if absent else "judge"
+        if absent or (project_skills.gone(entry["path"]) and not project_skills.belongs(root, main)):
+            return "drop"   # Removed, or removed leaving empty folders, as Git can on Windows.
+        return "judge"
+
+    def _drop_removed_worktrees(self, wanted: Set[str]) -> None:
+        """Forget the copies of a removed linked worktree. Removing a worktree is ordinary work, so nothing is reported."""
+        for copy_key, entry in list(self.index.copies.items()):
+            if copy_key in wanted:
+                continue
+            verdict = self._worktree_record(entry)
+            if verdict == "drop":
+                self.index.drop_copy(copy_key)
+            elif verdict == "keep" and not os.path.lexists(entry["path"]):
+                entry["away"] = True   # So the dispatcher does not start a sync for a file it cannot see; see copies_changed.
+            else:
+                entry.pop("away", None)
 
     def _project_copy_settled(self, copy: Copy, entry: Optional[dict]) -> bool:
         """Deal with a copy in a checkout that must not or need not be written. False when the ordinary write follows.
@@ -3564,8 +3677,12 @@ class Engine:
         """
         root, path, key = copy.project_root, copy.path, copy.key
 
-        def refuse(message: str, by_git: bool = False) -> bool:
-            self._refuse_project(key, root, copy.main_root, path, message, by_git=by_git)
+        item_key = f"{copy.module}/{copy.item}"
+        if entry is not None:
+            entry.pop("away", None)
+
+        def refuse(message: str, tracked: bool = False) -> bool:
+            self._refuse_project(item_key, root, copy.main_root, path, message, tracked=tracked)
             return True
 
         unsafe = f"agent-kit-sync left {path} alone because its destination is linked, tracked, or unavailable. Fix the destination and sync again."
@@ -3587,38 +3704,21 @@ class Engine:
         elif planned and entry["hash"] == sha256(copy.data):
             if not project_skills.add_exclude_rule(root, path):
                 return refuse(f"agent-kit-sync could not protect {path} from Git. Check the destination and sync again.")
-            self.alerts.close(f"project-skill:{key}")
             self._settled(key)
             return True
-        if self._refused_before(key, root, path):
-            return True
-        if not project_skills.safe_path(root, path, self._tracked):
-            return refuse(unsafe, by_git=True)
+        if self._refused_before(item_key, root, copy.main_root, path):
+            return refuse(unsafe, tracked=True)
+        held = project_skills.tracked(root, path, self._tracked)
+        if held is not False:
+            return refuse(unsafe, tracked=bool(held))
         if not project_skills.ensure_excluded(root, path, self._tracked):
-            return refuse(f"agent-kit-sync could not protect {path} from Git. Check the destination and sync again.", by_git=True)
+            return refuse(f"agent-kit-sync could not protect {path} from Git. Check the destination and sync again.")
         if planned and entry is not None:
             # The record is from an earlier worktree at this place, and the file already holds what belongs there now.
             self.index.put_copy(key, self._copy_entry(copy), copy.data)
-            self.alerts.close(f"project-skill:{key}")
             self._settled(key)
             return True
         return False
-
-    def _drop_vanished_worktrees(self, wanted: Set[str]) -> None:
-        """Forget the copies and alerts of a linked worktree that is gone. Removing a worktree is ordinary work, so nothing is reported."""
-        for copy_key, entry in list(self.index.copies.items()):
-            main = entry.get("main_root")
-            if main and main != entry.get("project_root") and not os.path.lexists(entry["project_root"]):
-                self.index.drop_copy(copy_key)
-                self.alerts.close(f"project-skill:{copy_key}")
-        for alert in self.alerts.open():
-            key = alert.get("key", "")
-            found = re.match(r"project-skill:project:(\d+):", key)
-            if found is None or not alert.get("detail", "").startswith("worktree:"):
-                continue
-            root = key[found.end():found.end() + int(found.group(1))]
-            if key[len("project-skill:"):] not in wanted and not os.path.lexists(root):
-                self.alerts.close(key)
 
     def _inside_scoped_folder(self, path: Path) -> bool:
         """Whether `path` is inside the folder of installed copies and no part of it, from that folder down, is a link.
@@ -3841,13 +3941,15 @@ class Engine:
             fixed_place = bool(entry.get("fixed_place"))
             path = Path(entry["path"])
             project_root = Path(entry["project_root"]) if entry.get("project_root") else None
+            if project_root and self._worktree_record(entry) == "keep":
+                continue
             main = Path(entry["main_root"]) if entry.get("main_root") else project_root
             unsafe = f"agent-kit-sync left {path} alone because its destination is linked, tracked, or unavailable. Check it before removing the file."
             if project_root and not project_skills.contained(project_root, path):
-                self._refuse_project(copy_key, project_root, main, path, unsafe)
+                self._refuse_project(entry["item_key"], project_root, main, path, unsafe)
                 continue
             if project_root and os.path.lexists(path) and not path.is_file():
-                self.alerts.raise_(f"project-skill:{copy_key}", f"agent-kit-sync left {path} alone because it is no longer a file. Check it before removing it.", "agent-kit-sync status")
+                self._refuse_project(entry["item_key"], project_root, main, path, f"agent-kit-sync left {path} alone because it is no longer a file. Check it before removing it.")
                 continue
             if fixed_place and os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
                 backup = self._backup_path(path)
@@ -3866,7 +3968,7 @@ class Engine:
             unpreserved_fixed = fixed_place and current is not None and not self._carried_fixed_survived(copy_key)
             if current is not None and ((sha256(current) != expected and not breaks_only) or unpreserved_fixed):
                 if project_root:
-                    self._refuse_project(copy_key, project_root, main, path, f"agent-kit-sync left the edited project file {path} alone. Remove it by hand when it is no longer needed.")
+                    self._refuse_project(entry["item_key"], project_root, main, path, f"agent-kit-sync left the edited project file {path} alone. Remove it by hand when it is no longer needed.")
                 elif fixed_place:
                     backup = self._backup_path(path)
                     if backup is not None and backup.is_file():
@@ -3879,10 +3981,10 @@ class Engine:
             # The user's own file comes back when the copy that replaced it is retired. When the copy is
             # already gone, someone deleted it, and bringing the older file back would undo that.
             if project_root and current is not None:
-                if self._refused_before(copy_key, project_root, path):
+                if self._refused_before(entry["item_key"], project_root, main, path):
+                    self._refuse_project(entry["item_key"], project_root, main, path, unsafe, tracked=True)
                     continue
-                if not project_skills.safe_path(project_root, path, self._tracked):
-                    self._refuse_project(copy_key, project_root, main, path, unsafe, by_git=True)
+                if self._refused_now(entry["item_key"], project_root, main, path, self._tracked, unsafe):
                     continue
             backup = None if project_root else self._backup_path(path)
             if current is None and backup is not None and backup.is_file():
@@ -3899,9 +4001,12 @@ class Engine:
         # Record the removals first, so a run that stops halfway is finished by the next run instead of
         # its missing copies being read as deletions to carry to every machine.
         self.journal.begin([removal[-1] for removal in removals])
+        current_tracked: Dict[Path, Optional[set]] = {}   # Asked again now, just before anything in a checkout is removed.
         for copy_key, entry, path, current, expected, breaks_only, backup, _journal in removals:
             project_root = Path(entry["project_root"]) if entry.get("project_root") else None
-            if project_root and not project_skills.contained(project_root, path):
+            if project_root and current is not None and self._refused_now(
+                    entry["item_key"], project_root, Path(entry.get("main_root") or project_root), path, current_tracked,
+                    f"agent-kit-sync left {path} alone because its destination is linked, tracked, or unavailable. Check it before removing the file."):
                 continue
             if entry.get("fixed_place") and os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
                 continue
@@ -3924,9 +4029,7 @@ class Engine:
             restored = self._restore_backup(path, backup)
             self.record.file(real(path), current, kind="project-skill" if project_root else "remove", backup=restored)
             self.index.drop_copy(copy_key)
-            if project_root:
-                self.alerts.close(f"project-skill:{copy_key}")
-            elif entry.get("fixed_place"):
+            if entry.get("fixed_place"):
                 self.alerts.close(f"fixed-place:{copy_key}")
             self.report.removed.append(copy_key)
         self.index.save()

@@ -129,8 +129,9 @@ def main_checkouts(machine, repositories, origins=None):
 def linked_worktrees(main):
     """The working folders of the main checkout's linked worktrees, read from Git's files.
 
-    A worktree counts when its folder exists, holds no link on the way, and its `.git` file and the repository's record
-    of it point at each other.
+    A worktree counts when its folder exists and its `.git` file and the repository's record of it point at each other.
+    A link or junction on the way to it is followed: its real folder is what is returned, and nothing below that folder
+    may be a link.
     """
     records = main.common_dir / "worktrees"
     try:
@@ -145,8 +146,13 @@ def linked_worktrees(main):
         except project_scope._Unreadable:
             continue
         gitfile = Path(os.path.abspath(value if os.path.isabs(value) else os.path.join(record, value)))
-        folder = gitfile.parent
-        if gitfile.name != ".git" or not _no_links(Path(folder.anchor), gitfile) or not gitfile.is_file():
+        if gitfile.name != ".git":
+            continue
+        try:
+            folder = project_scope.resolved_path(gitfile.parent)
+        except (OSError, ValueError):
+            continue
+        if not _no_links(folder, folder / ".git") or not (folder / ".git").is_file():
             continue
         checkout = _checkout(folder)
         if checkout is None or not checkout.linked or not project_scope.same_path(checkout.git_dir, record):
@@ -156,6 +162,50 @@ def linked_worktrees(main):
             seen.add(key)
             found.append(checkout.root)
     return found
+
+
+def listed_worktrees(main):
+    """A comparison key for each folder the repository lists as a linked worktree, present or not.
+
+    None when the list cannot be read, which says nothing about whether a worktree is gone.
+    """
+    git_dir = Path(main) / ".git"
+    records = git_dir / "worktrees"
+    try:
+        names = os.listdir(records)
+    except FileNotFoundError:
+        return set() if gone(records) and git_dir.is_dir() else None
+    except OSError:
+        return None
+    listed = set()
+    for name in names:
+        try:
+            value = (records / name / "gitdir").read_bytes()
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except OSError:
+            return None
+        gitfile = os.fsdecode(value).rstrip("\r\n")
+        if gitfile:
+            listed.add(project_scope.path_key(Path(os.path.abspath(os.path.join(records / name, gitfile))).parent))
+    return listed
+
+
+def gone(path):
+    """True when nothing is at `path`, False when something is, and None when that cannot be told."""
+    try:
+        os.lstat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return True
+    except OSError:
+        return None
+    return False
+
+
+def belongs(root, main) -> bool:
+    """Whether `root` is still a checkout of the repository whose main checkout is `main`."""
+    checkout = _checkout(root)
+    return checkout is not None and project_scope.same_path(checkout.common_dir, Path(main) / ".git")
 
 
 def _checkout(root):
@@ -232,16 +282,22 @@ def _unit(parts):
 
 
 def contained(root: Path, path: Path) -> bool:
-    """Whether `path` is a project destination inside a checkout, with no link on the way. Starts no process."""
+    """Whether `path` is a project destination inside a checkout, with no link on the way. Starts no process.
+
+    A main checkout must be reached without a link from the top of the filesystem. A linked worktree may be reached
+    through one, so only what lies at and below its folder is checked.
+    """
     root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
-    if (not root.is_dir() or not _no_links(Path(root.anchor), root)
-            or not _no_links(root, path) or not _no_links(root, root / ".git")):
+    if not root.is_dir() or not _no_links(root, path) or not _no_links(root, root / ".git"):
         return False
     try:
         parts = path.relative_to(root).parts
     except ValueError:
         return False
-    return _unit(parts) is not None and _checkout(root) is not None
+    if _unit(parts) is None:
+        return False
+    checkout = _checkout(root)
+    return checkout is not None and (checkout.linked or _no_links(Path(root.anchor), root))
 
 
 def tracked_paths(root: Path) -> set:
@@ -256,34 +312,38 @@ def tracked_paths(root: Path) -> set:
     return found
 
 
-def safe_path(root: Path, path: Path, cache=None) -> bool:
-    """Whether a project destination is inside a checkout and clear of links and tracked files.
+def tracked(root: Path, path: Path, cache: dict):
+    """Whether Git tracks a destination that `contained` accepts. None when Git cannot say.
 
-    `cache` is a dictionary kept for one sync, so Git is asked for a checkout's tracked paths once.
+    `cache` holds each checkout's tracked paths, so Git is asked about a checkout once per cache.
     """
-    if not contained(root, path):
-        return False
     root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
-    cache = {} if cache is None else cache
     if root not in cache:
         try:
             cache[root] = tracked_paths(root)
         except (gitops.GitError, OSError, UnicodeError):
             cache[root] = None
     if cache[root] is None:
-        return False
+        return None
     unit = "/".join(_unit(path.relative_to(root).parts))
     if os.name == "nt":
         unit = unit.casefold()
-    return not any(tracked == unit or tracked.startswith(unit + "/") or unit.startswith(tracked + "/") for tracked in cache[root])
+    return any(held == unit or held.startswith(unit + "/") or unit.startswith(held + "/") for held in cache[root])
+
+
+def safe_path(root: Path, path: Path, cache=None) -> bool:
+    """Whether a project destination is inside a checkout and clear of links and tracked files.
+
+    `cache` is a dictionary of tracked paths to reuse; see `tracked`.
+    """
+    return contained(root, path) and tracked(root, path, {} if cache is None else cache) is False
 
 
 def refusal_signature(root: Path, path: Path) -> str:
-    """What a refused destination looked like, so an unchanged one is not put to Git again at the next sync."""
+    """What a tracked destination looked like, so an unchanged one is not put to Git again at the next sync."""
     lookup = project_scope.identify_at(root)
     index = lookup.checkout.git_dir / "index" if lookup.state == project_scope.FOUND else None
-    return json.dumps([fsutil.stat_signature(path), None if index is None else fsutil.stat_signature(index),
-                       fsutil.stat_signature(Path(root) / ".gitignore")])
+    return json.dumps([fsutil.stat_signature(path), None if index is None else fsutil.stat_signature(index)])
 
 
 def add_exclude_rule(root: Path, path: Path) -> bool:

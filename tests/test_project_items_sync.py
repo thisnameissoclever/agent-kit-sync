@@ -111,7 +111,7 @@ class InstallTests(ItemCase):
         with mock.patch.object(project_skills, "tracked_paths", wraps=project_skills.tracked_paths) as tracked:
             machine.sync()
         asked = [Path(call.args[0]) for call in tracked.call_args_list]
-        self.assertEqual(sorted(asked), sorted([repo] + trees))   # Once each, though each checkout got two files.
+        self.assertEqual(sorted(asked), sorted([repo, *trees] * 2))   # To decide, and again just before writing.
         with mock.patch.object(gitops, "run", wraps=gitops.run) as run:
             engine, _report = machine.sync()
         self.clean(engine)
@@ -132,7 +132,8 @@ class InstallTests(ItemCase):
         self.assertEqual(self.agent(tree).read_text(encoding="utf-8"), "committed\n")
         self.assertEqual(self.agent(other).read_text(encoding="utf-8"), "mine\n")
         self.assertEqual(self.records(machine), {})
-        self.assertEqual(len(engine.alerts.open()), 3)
+        alert, = engine.alerts.open()
+        self.assertIn(": 3.", alert["message"])
         with mock.patch.object(project_skills, "tracked_paths", wraps=project_skills.tracked_paths) as tracked:
             machine.sync()
         self.assertEqual(tracked.call_count, 0)   # Nothing changed, so Git is not asked again.
@@ -373,10 +374,20 @@ class RealWorktreeTests(HookCase):
         self.launcher(machine)
         machine.sync()
         shutil.rmtree(machine.layout.root / "tool")
-        tree = self.worktree(machine, repo)
-        self.assertFalse(self.agent(tree).exists())
+        self.assertEqual(self.add_quietly(machine, repo, "feature"), b"")
         data = machine.machine_data()
         data["python"] = str(self.tmp / "no-such-python")
         machine.write_machine(data)
         machine.sync()
-        self.worktree(machine, repo, "second")
+        self.assertEqual(self.add_quietly(machine, repo, "second"), b"")
+        machine.layout.launcher.unlink()
+        self.assertEqual(self.add_quietly(machine, repo, "third"), b"")
+
+    def add_quietly(self, machine, repo, name):
+        """Add a worktree and return what Git printed to standard error."""
+        path = machine.path("trees", name)
+        path.parent.mkdir(exist_ok=True)
+        with machine.env():
+            result = gitops.run(repo, "worktree", "add", "-q", "-b", name, str(path))
+        self.assertFalse(self.agent(path).exists())
+        return result.stderr

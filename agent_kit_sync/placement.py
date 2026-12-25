@@ -35,11 +35,16 @@ TIME_LIMIT = 20   # Seconds before the command gives up, so it never holds up `g
 
 
 def hook_command(layout: Layout, python: Optional[str]) -> str:
-    """The shell text Git runs. Git appends the hook's arguments, and the function swallows every failure."""
+    """The shell text Git runs, in the `sh` that comes with it. Git appends the hook's arguments.
+
+    Only a new checkout, whose first argument is all zeros, starts Python. The function prints nothing and succeeds even
+    when Python or the launcher is missing.
+    """
     parts = [python or sys.executable, "-I", "-S", str(layout.launcher), COMMAND_NAME]
     if os_name() == "windows":
         parts = [part.replace("\\", "/") for part in parts]   # Git runs hooks in its own sh, where a backslash escapes.
-    return "f() { " + " ".join(shlex.quote(part) for part in parts) + ' "$@" || :; }; f'
+    run = " ".join(shlex.quote(part) for part in parts) + ' "$@" >/dev/null 2>&1 || :'
+    return 'f() { case "$1" in \'\'|*[!0]*) return 0;; esac; ' + run + "; }; f"
 
 
 def git_places() -> Tuple[bool, str]:
@@ -142,6 +147,11 @@ def update_git_hooks(engine, wanted: set, failed: set) -> None:
             _each(engine, root, _set_hook, files)
     for root in [root for root in engine.index.project_hooks if root not in repositories]:
         _each(engine, root, _remove_hook)
+    for alert in engine.alerts.open():
+        key = alert.get("key", "")
+        root = key[len("project-hook:"):]
+        if key.startswith("project-hook:") and root not in repositories and root not in engine.index.project_hooks:
+            engine.alerts.close(key)   # The repository has no item left, so there is no hook to set up.
     if json.dumps(engine.index.project_hooks, sort_keys=True) != before:
         engine.index.save()
 
@@ -159,12 +169,15 @@ def _note_path(layout: Layout, path: Path) -> Path:
     return layout.state / "placed" / (sha256(os.fsencode(str(path))) + ".json")
 
 
-def adopt_placed(engine) -> None:
-    """Take the files the checkout hook created into the index, so this sync updates and removes them like its own."""
+def adopt_placed(engine) -> set:
+    """Take the files the checkout hook created into the index, so this sync updates and removes them like its own.
+
+    Returns the key of every copy such a note recorded.
+    """
     folder = engine.layout.state / "placed"
     if not folder.is_dir():
-        return
-    adopted = []
+        return set()
+    adopted, recorded = [], set()
     for note in sorted(folder.glob("*.json")):
         try:
             data = json.loads(note.read_text(encoding="utf-8"))
@@ -177,8 +190,11 @@ def adopt_placed(engine) -> None:
                     if project_skills.safe_path(root, path, engine._tracked):
                         engine.index.put_copy(key, entry, current)
                         adopted.append(key)
+                        recorded.add(key)
                     elif engine._tracked.get(root) is None:
                         continue   # Git could not answer, so the note waits for the next sync.
+                else:
+                    recorded.add(key)
             elif not path.exists() and time.time() - note.stat().st_mtime < TIME_LIMIT:
                 continue   # The command may still be writing the file.
         except (OSError, ValueError, KeyError, TypeError):
@@ -186,6 +202,7 @@ def adopt_placed(engine) -> None:
         note.unlink()
     if adopted:
         engine.index.save()
+    return recorded
 
 
 # ------------------------------------------------------------------------------------ what status says
