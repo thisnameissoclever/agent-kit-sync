@@ -585,6 +585,11 @@ def kiro_report(layout: Layout, machine, index) -> Tuple[List[str], List[str]]:
                 problems.append(f"Kiro CLI {'.'.join(map(str, found))} is older than {'.'.join(map(str, minimum))}, so {effect}.")
         if found < kiro.SHARED_SKILLS_VERSION and "codex" in machine.apps:
             problems.append(f"Kiro CLI {'.'.join(map(str, found))} is older than {'.'.join(map(str, kiro.SHARED_SKILLS_VERSION))}, so it does not read ~/.agents/skills, and skills that Codex gets do not reach it. Update Kiro.")
+    if any("stop" in h.get("events", []) and (not h.get("apps") or "kiro" in h["apps"]) for h in index.hooks):
+        notes.append("Kiro's Stop input has no reply text or transcript, so a Stop hook that checks the reply finds nothing to check in Kiro.")
+    log = layout.logs / kiro.LOG_FILE
+    if log.is_file() and time.time() - log.stat().st_mtime < 7 * 86400:
+        notes.append(f"Kiro could not show some hook messages in a session, such as a failed hook that let a tool call through. Read {log}.")
     notes.extend(kiro_rules.size_warnings(home / "steering"))
     notes.extend(_kiro_dropped_tools(layout, machine, index))
     return notes, problems
@@ -847,8 +852,11 @@ def cmd_repair(args, layout: Layout) -> int:
     write_launcher(layout)
     machine = load_machine(layout)
     hooks = Index(layout).hooks
-    changed = register(layout, machine, hooks)
+    kiro_problems: List[str] = []
+    changed = register(layout, machine, hooks, kiro_problems)
     say(f"Registered the dispatcher again with {sys.executable}.")
+    for problem in kiro_problems:
+        say(f"Kiro's hooks were not registered: {problem}")
     from .codex_trust import settle
     from .state import Alerts
     trust = settle(layout, machine, hooks, Alerts(layout), bool(changed.get("codex")), force=True)
@@ -858,7 +866,7 @@ def cmd_repair(args, layout: Layout) -> int:
         if not trust.ok:
             say(f"Could not approve agent-kit-sync's hook entries in Codex: {trust.error}. Open /hooks in Codex and approve them.")
             return 1
-    return 0
+    return 1 if kiro_problems else 0
 
 
 # ---------------------------------------------------------------- undo
@@ -1027,11 +1035,12 @@ def cmd_uninstall(args, layout: Layout) -> int:
             from . import mcp_sync
             mcp_sync.sync_mcp_servers(layout, machine, [], engine.index, engine.alerts, removing=True)
             engine.index.save()
-            unregister(layout, machine)
+            kiro_problems: List[str] = []
+            unregister(layout, machine, kiro_problems)
             engine.write_antigravity_plugin(plan, everything_removed=True)
             engine.write_kiro_steering(plan, everything_removed=True)
             from .setup import restore_registrations
-            restore_registrations(layout)
+            restore_registrations(layout, kiro_problems)
     except LockBusy:
         say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
         return 1
@@ -1041,7 +1050,9 @@ def cmd_uninstall(args, layout: Layout) -> int:
             "and settings edited since agent-kit-sync last wrote them are left as they are, except an installed copy of a section for named "
             "repositories, which is saved under state/backups first and then removed. The config repo checkout, with any commit "
             f"it has not pushed, and any held changes stay in {layout.root}.")
-    return 0
+    for problem in kiro_problems:
+        say(f"Kiro's hooks file was left as it is. Correct it, or remove agent-kit-sync's entries from it: {problem}")
+    return 1 if kiro_problems else 0
 
 
 def _sync_before_uninstall(layout: Layout) -> int:

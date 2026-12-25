@@ -24,17 +24,31 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 HOOKS_FILE = "agent-kit-sync.json"
+LOG_FILE = "kiro-hooks.log"
+LOG_LIMIT = 200_000
 NAME_PREFIX = "agent-kit-sync-"
 # Kiro saves hook output over 3,000 characters to a file and gives the agent only the first part.
 CONTEXT_LIMIT = 3000
 CONTEXT_MARGIN = 200
-# A Stop hook that keeps asking the agent to go on is not run again after this many turns in a row.
+# Stop hooks are not run again after they have asked for another turn this many times with no new prompt.
+# Kiro CLI 3.8.1 runs Stop once for each prompt, so there the count never passes one; the limit guards an
+# engine that runs Stop again on the continued turn.
 STOP_LIMIT = 5
 # Claude Code's name for each Kiro tool ID. A tool not listed keeps Kiro's name.
 TOOL_NAMES = {
     "execute_bash": "Bash", "execute_pwsh": "PowerShell", "read_file": "Read", "fs_write": "Write",
     "str_replace": "Edit", "fs_append": "Edit", "grep_search": "Grep", "file_search": "Glob",
     "web_fetch": "WebFetch", "remote_web_search": "WebSearch", "invoke_sub_agent": "Agent",
+    "control_bash_process": "Bash", "control_pwsh_process": "PowerShell",
+}
+# For each tool, Kiro's argument name and the names Claude Code gives the same value. Kiro CLI 3.8.1's
+# names; hooks receive both, so a guard that reads `file_path` or `content` sees a Kiro call.
+ARGUMENTS = {
+    "read_file": {"path": ("file_path",)},
+    "fs_write": {"path": ("file_path",), "text": ("content",)},
+    "fs_append": {"path": ("file_path",), "text": ("content", "new_string")},
+    "str_replace": {"path": ("file_path",), "oldStr": ("old_string",), "newStr": ("new_string",)},
+    "delete_file": {"targetFile": ("file_path",)},
 }
 # The oldest Kiro CLI that reads ~/.agents/skills, where Codex's skills are.
 SHARED_SKILLS_VERSION = (3, 7, 1)
@@ -182,12 +196,17 @@ def _server_names(state: str) -> List[str]:
         return []
 
 
+def _mcp_part(name: str) -> str:
+    """A server or tool name as Kiro CLI 3.8.1 writes it inside an MCP tool ID."""
+    return re.sub(r"[^a-zA-Z0-9_]", "", re.sub(r"[\s-]", "_", name)).lower()
+
+
 def tool_name(name: str, state: str) -> str:
     """Claude Code's name for a Kiro tool. An MCP tool is mcp_<server>_<tool>, which splits only
     where the server is one agent-kit-sync manages; any other keeps Kiro's name."""
     if name.startswith("mcp_"):
         for server in sorted(_server_names(state), key=len, reverse=True):
-            prefix = "mcp_" + re.sub(r"[^a-z0-9_]", "_", server.lower()) + "_"
+            prefix = "mcp_" + _mcp_part(server) + "_"
             if name.startswith(prefix):
                 return "mcp__" + server + "__" + name[len(prefix):]
         return name
@@ -197,16 +216,17 @@ def tool_name(name: str, state: str) -> str:
 def to_claude(event: str, raw: dict, state: str) -> dict:
     """The input Claude Code would send for this event, built from Kiro's.
 
-    Tool arguments stay as Kiro sent them, because Kiro documents only read_file's `path`, which
-    is also given as Claude Code's `file_path`.
+    A file tool's arguments are given under Kiro's names and under Claude Code's (ARGUMENTS).
     """
     out = dict(raw)
     name = raw.get("tool_name")
     if isinstance(name, str):
         out["tool_name"] = tool_name(name, state)
     tool_input = raw.get("tool_input")
-    if name == "read_file" and isinstance(tool_input, dict) and "path" in tool_input:
-        out["tool_input"] = dict(tool_input, file_path=tool_input["path"])
+    if name in ARGUMENTS and isinstance(tool_input, dict):
+        added = {alias: tool_input[key] for key, aliases in ARGUMENTS[name].items() if key in tool_input
+                 for alias in aliases if alias not in tool_input}
+        out["tool_input"] = dict(tool_input, **added)
     if event == "subagent_stop" and raw.get("agent_name"):
         out["agent_type"] = raw["agent_name"]
     if event == "stop":
@@ -215,14 +235,24 @@ def to_claude(event: str, raw: dict, state: str) -> dict:
 
 
 def _updated_input(updated, raw: dict):
-    """A hook's replacement input in Kiro's field names, undoing the file_path added by to_claude."""
-    sent = raw.get("tool_input")
-    if raw.get("tool_name") != "read_file" or not isinstance(updated, dict) or not isinstance(sent, dict) or "path" not in sent:
+    """A hook's replacement input in Kiro's field names.
+
+    The hook may return the input it was given with either name changed, or only Claude Code's names.
+    A change to Kiro's own name wins.
+    """
+    sent, fields = raw.get("tool_input"), ARGUMENTS.get(raw.get("tool_name"))
+    if not fields or not isinstance(updated, dict) or not isinstance(sent, dict):
         return updated
     out = dict(updated)
-    path = out.pop("file_path", sent["path"])
-    if path != sent["path"] and out.get("path") == sent["path"]:
-        out["path"] = path
+    for key, aliases in fields.items():
+        given = [out.pop(alias) for alias in aliases if alias in out and alias not in sent]
+        if key in out and out[key] != sent.get(key):
+            continue
+        changed = [value for value in given if value != sent.get(key)]
+        if changed:
+            out[key] = changed[0]
+        elif given and key not in out:
+            out[key] = given[0]
     return out
 
 
@@ -284,6 +314,26 @@ def remove_old(state: str, days: int = 7) -> None:
 
 
 # ---------------------------------------------------------------- answers
+
+
+def carries_lines(event: str, combined) -> bool:
+    """Whether the answer holds the lines meant for the user, such as alerts and a failed hook's name."""
+    return event == "session_start" or (event == "user_prompt" and combined.decision not in ("deny", "continue"))
+
+
+def log(layout_root: str, lines: List[str]) -> None:
+    """Keep what Kiro cannot show, such as a failed hook that let a tool call through."""
+    import time
+    path = os.path.join(layout_root, "logs", LOG_FILE)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        if os.path.exists(path) and os.path.getsize(path) > LOG_LIMIT:
+            os.replace(path, path + ".1")
+        with open(path, "a", encoding="utf-8") as handle:
+            for line in lines:
+                handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {line}\n")
+    except OSError:
+        pass
 
 
 def answer(event: str, combined, raw: dict, state: str) -> tuple:

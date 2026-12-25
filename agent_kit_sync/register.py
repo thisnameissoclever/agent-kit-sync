@@ -386,7 +386,11 @@ def _kiro_hooks_path(machine: Machine) -> Path:
 def kiro_commands(layout: Layout, machine: Machine, hooks: List[dict]) -> Tuple[Dict[str, dict], List[str]]:
     """(the Kiro hook for each event, the events whose command cannot be written for Windows' shells)."""
     commands, unwritable = {}, []
-    for event, spec in needed(hooks, "kiro").items():
+    events = needed(hooks, "kiro")
+    if "stop" in events:
+        # A new prompt is what ends the count of turns a Stop hook asked for.
+        events.setdefault("user_prompt", {"matcher": None, "seconds": 0})
+    for event, spec in events.items():
         command = kiro.shell_command(command_parts(layout, machine, "kiro", event), os_name() == "windows")
         if command is None:
             unwritable.append(event)
@@ -396,7 +400,18 @@ def kiro_commands(layout: Layout, machine: Machine, hooks: List[dict]) -> Tuple[
     return commands, unwritable
 
 
-def register(layout: Layout, machine: Machine, hooks: List[dict]) -> Dict[str, bool]:
+def _update_kiro(path: Path, layout: Layout, desired: List[dict], changed: Dict[str, bool], problems: Optional[List[str]]) -> None:
+    """Kiro's hooks file is one the user may also edit. One that cannot be read is reported in `problems`,
+    when the caller gives the list, so the other apps are still handled."""
+    try:
+        changed["kiro"] = kiro.update_hooks_file(path, layout.launcher, desired)
+    except (OSError, ValueError) as error:
+        if problems is None:
+            raise
+        problems.append(str(error))
+
+
+def register(layout: Layout, machine: Machine, hooks: List[dict], problems: Optional[List[str]] = None) -> Dict[str, bool]:
     """Write the dispatcher entries for each app. Returns which apps' files changed."""
     changed = {}
     version = claude_version() if "claude" in machine.apps else None
@@ -416,13 +431,13 @@ def register(layout: Layout, machine: Machine, hooks: List[dict]) -> Dict[str, b
         _rmdir_if_empty(plugin_dir)
     kiro_path = _kiro_hooks_path(machine)
     if "kiro" in machine.apps:
-        changed["kiro"] = kiro.update_hooks_file(kiro_path, layout.launcher, kiro.entries(kiro_commands(layout, machine, hooks)[0]))
+        _update_kiro(kiro_path, layout, kiro.entries(kiro_commands(layout, machine, hooks)[0]), changed, problems)
     elif kiro_path.exists():
-        changed["kiro"] = kiro.update_hooks_file(kiro_path, layout.launcher, [])
+        _update_kiro(kiro_path, layout, [], changed, problems)
     return changed
 
 
-def unregister(layout: Layout, machine: Machine) -> Dict[str, bool]:
+def unregister(layout: Layout, machine: Machine, problems: Optional[List[str]] = None) -> Dict[str, bool]:
     changed = {}
     for app in ("claude", "codex"):
         if app not in machine.apps:
@@ -437,5 +452,5 @@ def unregister(layout: Layout, machine: Machine) -> Dict[str, bool]:
         _rmdir_if_empty(plugin_dir)
     kiro_path = _kiro_hooks_path(machine)
     if kiro_path.exists():
-        changed["kiro"] = kiro.update_hooks_file(kiro_path, layout.launcher, [])
+        _update_kiro(kiro_path, layout, [], changed, problems)
     return changed

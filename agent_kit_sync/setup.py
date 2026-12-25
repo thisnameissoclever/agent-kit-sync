@@ -19,7 +19,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from . import VERSION, gitops, toml
 from .fsutil import atomic_write, read_or_none
@@ -351,7 +351,8 @@ def apply(args, layout: Layout) -> int:
     engine.replace_existing = set(answers.get("replace_existing", []))
     result = engine.run()  # The run uses the network only when the checkout has a remote.
     write_launcher(layout)
-    changed = register(layout, engine.machine, engine.index.hooks)
+    kiro_problems: List[str] = []
+    changed = register(layout, engine.machine, engine.index.hooks, kiro_problems)
     # Only now that the dispatcher runs the adopted hooks, remove their old registrations.
     installed_scripts = {Path(h["path"]).name for h in engine.index.hooks}
     wanted = [e for e in answers.get("remove_registrations", []) if any(name in str(e.get("command", "")) for name in installed_scripts)]
@@ -359,7 +360,7 @@ def apply(args, layout: Layout) -> int:
     removed = remove_registrations(layout, wanted)
     # Approve last: removing a registration can move the dispatcher's group, and Codex keys each approval by position.
     codex_trust = _settle_codex(layout, engine.machine, engine.index.hooks, changed)
-    out({"installed": len(result.installed), "held": result.held, "errors": result.errors, "registered": changed, "removed_registrations": removed, "codex_approval": codex_trust,
+    out({"installed": len(result.installed), "held": result.held, "errors": result.errors, "registered": changed, "kiro_hooks_errors": kiro_problems, "removed_registrations": removed, "codex_approval": codex_trust,
          "kept_registrations": [e.get("command") for e in skipped], "pushed": result.pushed})
     return 1 if result.errors else 0
 
@@ -464,18 +465,26 @@ def _private(path: Path) -> None:
         pass
 
 
-def restore_registrations(layout: Layout) -> List[str]:
-    """Put back the hook entries setup removed, from the saved backup of each file."""
+def restore_registrations(layout: Layout, problems: Optional[List[str]] = None) -> List[str]:
+    """Put back the hook entries setup removed, from the saved backup of each file. A file that cannot
+    be read is named in `problems`, when the caller gives the list, and its entries stay recorded."""
     record = layout.state / "backups" / "registrations" / "removed.json"
     if not record.exists():
         return []
-    restored = []
+    restored, left = [], []
     for entry in json.loads(record.read_text(encoding="utf-8")):
         path = Path(entry["file"])
         backup = layout.state / "backups" / "registrations" / (path.parent.name + "-" + path.name)
         original = read_json(backup)
         raw = read_or_none(path)
-        data = json.loads(raw.decode("utf-8")) if raw else {}
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError as error:
+            if problems is None:
+                raise
+            problems.append(f"{path} is not valid JSON, so a hook entry setup removed from it was not put back: {error}")
+            left.append(entry)
+            continue
         if isinstance(original.get("hooks"), list):
             item = next((h for h in original["hooks"] if isinstance(h, dict) and h.get("trigger") == entry["event"] and str((h.get("action") or {}).get("command")) == entry["command"]), None)
             listed = data.setdefault("hooks", [])
@@ -523,7 +532,10 @@ def restore_registrations(layout: Layout) -> List[str]:
         text = raw.decode("utf-8") if raw else ""
         atomic_write(path, (json.dumps(data, indent=json_indent(text), ensure_ascii=False) + ("\n" if text.endswith("\n") or not text else "")).encode("utf-8"))
         restored.append(entry["command"])
-    record.unlink()
+    if left:
+        atomic_write(record, json.dumps(left, indent=2).encode("utf-8"))
+    else:
+        record.unlink()
     return restored
 
 
@@ -533,6 +545,7 @@ def register_step(args, layout: Layout) -> int:
     from .state import Index
     machine = load_machine(layout)
     hooks = Index(layout).hooks
-    changed = register(layout, machine, hooks)
-    out({"registered": changed, "codex_approval": _settle_codex(layout, machine, hooks, changed)})
+    kiro_problems: List[str] = []
+    changed = register(layout, machine, hooks, kiro_problems)
+    out({"registered": changed, "kiro_hooks_errors": kiro_problems, "codex_approval": _settle_codex(layout, machine, hooks, changed)})
     return 0

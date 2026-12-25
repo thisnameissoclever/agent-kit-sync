@@ -35,8 +35,8 @@ APP_TOOLS = {
                     "search": ["grep_search", "find_by_name", "list_dir"],
                     "web": ["search_web", "read_url_content"],
                     "task": ["invoke_subagent"], "mcp": ["call_mcp_tool", "mcp_.*"]},
-    "kiro": {"shell": ["execute_bash", "execute_pwsh"], "read": ["read_file", "list_directory"], "write": ["fs_write"],
-             "edit": ["str_replace", "fs_append", "delete_file", "code"], "search": ["grep_search", "file_search"],
+    "kiro": {"shell": ["execute_bash", "execute_pwsh", "control_bash_process", "control_pwsh_process"], "read": ["read_file", "list_directory"], "write": ["fs_write"],
+             "edit": ["str_replace", "fs_append", "delete_file", "code", "semantic_rename", "smart_relocate"], "search": ["grep_search", "file_search"],
              "web": ["web_fetch", "remote_web_search"], "task": ["invoke_sub_agent"], "mcp": ["mcp_.*"]},
 }
 # Cursor runs Claude Code's entries and tests each matcher as a regular expression against its own
@@ -48,7 +48,7 @@ WRITE_TOOLS = {
     "claude": ["Write", "Edit", "MultiEdit", "NotebookEdit"],
     "codex": ["apply_patch"],
     "antigravity": ["write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"],
-    "kiro": ["fs_write", "fs_append", "str_replace", "delete_file"],
+    "kiro": ["fs_write", "fs_append", "str_replace", "delete_file", "semantic_rename", "smart_relocate"],
 }
 CLAUDE_MIN_ON_FAILURE = (2, 1, 295)
 
@@ -536,13 +536,17 @@ def cursor_fallback(event: str, combined: Combined) -> bytes:
 
 
 def main(layout_root, launcher, app: str, event: str) -> int:
-    if app == "kiro" and event in ("stop", "subagent_stop"):
-        # Kiro starts another turn when a Stop hook exits with 1, so a crash here would loop the agent.
+    if app == "kiro":
+        # Kiro shows nothing for a dispatcher that crashed, so it is logged. At a stop, Kiro starts
+        # another turn when a hook exits with 1, so a crash there exits 0 to avoid a loop.
         try:
             return _run(layout_root, launcher, app, event)
         except Exception as error:  # noqa: BLE001
-            sys.stderr.write(f"agent-kit-sync: the {event} dispatch failed: {error}\n")
-            return 0
+            from . import kiro
+            message = f"the {event} dispatch failed: {error}"
+            sys.stderr.write(f"agent-kit-sync: {message}\n")
+            kiro.log(str(layout_root), [message])
+            return 0 if event in ("stop", "subagent_stop") else 1
     return _run(layout_root, launcher, app, event)
 
 
@@ -719,6 +723,10 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
             sys.stderr.write(f"agent-kit-sync could not start its background worker: {error}\n")
     if calling == "kiro":
         code, out, err = kiro.answer(event, combined, raw_payload, state)
+        if not kiro.carries_lines(event, combined):
+            delivered = []   # Alerts wait for an answer that carries them.
+            if combined.user:
+                kiro.log(layout_root, [f"{event}: {line}" for line in combined.user])
     elif passed is None:
         code, out = emit(app, event, combined, payload, cursor_ask_is_deny)
         # A lone native hook that succeeded keeps its own error text even when its answer is combined.

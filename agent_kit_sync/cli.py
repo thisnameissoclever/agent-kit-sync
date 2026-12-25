@@ -113,7 +113,12 @@ def _one_run(args, layout: Layout) -> int:
     report = engine.run(network=network)
     alerts.close("run")
     try:
-        changed = register(layout, engine.machine, engine.index.hooks)
+        kiro_problems: list = []
+        changed = register(layout, engine.machine, engine.index.hooks, kiro_problems)
+        if kiro_problems:
+            alerts.raise_("register-kiro", f"agent-kit-sync could not register its hooks in Kiro: {kiro_problems[0]}", "agent-kit-sync doctor")
+        else:
+            alerts.close("register-kiro")
         from .codex_trust import settle
         settle(layout, engine.machine, engine.index.hooks, alerts, bool(changed.get("codex")))
     except ValueError as error:

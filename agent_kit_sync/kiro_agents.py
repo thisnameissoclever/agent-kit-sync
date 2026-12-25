@@ -101,23 +101,49 @@ def _disallowed(fields: Dict[str, object]) -> List[str]:
     return list(fields.get("claude.disallowedTools", fields.get("disallowedTools", [])))
 
 
-def _tools(fields: Dict[str, object]) -> List[str]:
-    """The agent's tools list. A disallowed tool takes its whole Kiro selector out of the list, which can
-    only narrow what the agent may do; a list works on both engines, as excludedTools would not."""
-    if "kiro.tools" in fields:
-        return list(fields["kiro.tools"])
-    named = _source_tools(fields)
-    denied = [_selector(name.partition("(")[0]) for name in _disallowed(fields)]
-    if named is None:
-        if not denied:
-            return [ALL_BUILTIN]
+# Kiro's category for each tool ID that a kiro.tools line may name on its own.
+TOOL_CATEGORY = {
+    "fs_read": "read", "read_file": "read", "list_directory": "read", "grep_search": "read", "file_search": "read",
+    "fs_write": "write", "fs_append": "write", "str_replace": "write", "delete_file": "write", "code": "write",
+    "semantic_rename": "write", "smart_relocate": "write",
+    "execute_bash": "shell", "execute_pwsh": "shell", "control_bash_process": "shell", "control_pwsh_process": "shell",
+    "web_fetch": "web", "remote_web_search": "web", "invoke_sub_agent": "subagent",
+}
+
+
+def _allowed(selector: str, denied: List[str]) -> List[str]:
+    """What is left of one selector once the denied ones are taken out. Where Kiro cannot say "all of this
+    except that", the whole selector goes."""
+    if not denied:
+        return [selector]
+    if "*" in denied:
+        return []
+    if selector in ("*", ALL_BUILTIN):
         return [category for category in CATEGORIES if category not in denied]
-    tools = []
-    for name in named:
-        # A scoped rule such as Bash(git:*) would widen to every command, so it maps to nothing.
-        selector = _selector(name)
-        if selector and selector not in tools and not any(d and (d == selector or d.startswith(selector + "/")) for d in denied):
-            tools.append(selector)
+    name = selector[len("@builtin/"):] if selector.startswith("@builtin/") else selector
+    servers = [d for d in denied if d.startswith("@")]
+    if name == "@mcp" or name.startswith("mcp_"):
+        blocked = bool(servers)
+    elif name.startswith("@"):
+        blocked = any(d == "@*" or d == name or d.startswith(name + "/") or name.startswith(d + "/") for d in servers)
+    else:
+        blocked = TOOL_CATEGORY.get(name, name) in denied
+    return [] if blocked else [selector]
+
+
+def _tools(fields: Dict[str, object]) -> List[str]:
+    """The agent's tools list, without anything the source denies, also when kiro.tools sets it. A list
+    works on both engines, as excludedTools would not."""
+    # A scoped rule such as Bash(git:*) cannot be expressed: allowing it maps to nothing, denying it takes the category.
+    denied = [d for d in (_selector(name.partition("(")[0]) for name in _disallowed(fields)) if d]
+    if "kiro.tools" in fields:
+        selectors = list(fields["kiro.tools"])
+    else:
+        named = _source_tools(fields)
+        selectors = [ALL_BUILTIN] if named is None else [s for s in (_selector(name) for name in named) if s]
+    tools: List[str] = []
+    for selector in selectors:
+        tools.extend(kept for kept in _allowed(selector, denied) if kept not in tools)
     return tools
 
 
@@ -179,6 +205,9 @@ def carry_back_agent_kiro(source: str, old_render: str, edited: str, values: Val
         elif key == "tools":
             if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
                 raise RenderError("the Kiro field tools must be a list of names")
+            fields = _fields(source, values)[0]
+            if _tools(dict(fields, **{"kiro.tools": value})) != value:
+                raise RenderError("the edit adds a tool that disallowedTools denies; make this change in the module's file")
             line = f"{source_key}: {json.dumps(value)}\n"
         elif isinstance(value, str) and "\n" not in value:
             line = f"{source_key}: {yaml_quote(value)}\n"

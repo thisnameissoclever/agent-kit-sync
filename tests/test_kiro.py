@@ -98,6 +98,24 @@ class AgentRenderTests(unittest.TestCase):
         self.assertEqual(_render("tools: mcp__sample, Read\ndisallowedTools: mcp__sample__remove\n")["tools"], ["read"])
         self.assertEqual(_render("tools: Read, Edit\ndisallowedTools: Write\n")["tools"], ["read"])
 
+    def test_a_denied_tool_is_never_rendered(self):
+        self.assertEqual(_render('tools: "*"\ndisallowedTools: Write\n')["tools"], ["read", "shell", "web", "subagent"])
+        self.assertEqual(_render('tools: "*"\ndisallowedTools: mcp__sample\n')["tools"], ["read", "write", "shell", "web", "subagent"])
+        self.assertEqual(_render('tools: "*"\n')["tools"], ["*"])
+        self.assertEqual(_render('kiro.tools: ["@sample/remove", "@other"]\ndisallowedTools: mcp__sample\n')["tools"], ["@other"])
+        self.assertEqual(_render('kiro.tools: ["@sample", "read"]\ndisallowedTools: mcp__sample__remove\n')["tools"], ["read"])
+        self.assertEqual(_render('kiro.tools: ["@builtin", "@mcp", "fs_write", "knowledge"]\ndisallowedTools: Write, mcp__sample\n')["tools"],
+                         ["read", "shell", "web", "subagent", "knowledge"])
+        self.assertEqual(_render('tools: Read, mcp__sample__lookup\ndisallowedTools: mcp__*\n')["tools"], ["read"])
+        self.assertEqual(_render('tools: Read\ndisallowedTools: "*"\n')["tools"], [])
+
+    def test_an_edit_that_adds_a_denied_tool_is_not_carried_back(self):
+        source = _agent("tools: Read\ndisallowedTools: Write\n")
+        old = kiro_agents.render_agent_kiro(source, _values())
+        edited = json.dumps(dict(json.loads(old), tools=["read", "write"]))
+        with self.assertRaisesRegex(render.RenderError, "disallowedTools"):
+            kiro_agents.carry_back_agent_kiro(source, old, edited, _values())
+
     def test_tools_without_a_selector_are_reported(self):
         source = _agent("claude.tools: Read, TodoWrite\n")
         self.assertEqual(kiro_agents.unmapped_tools(source, _values()), ["TodoWrite"])
@@ -223,7 +241,7 @@ class KiroSyncTests(TwoMachines):
         self.assertFalse([name for name in kiro_files if "claude" in name or "only-claude" in name], kiro_files)
         hooks = json.loads(kiro.hooks_path(m1.path(".kiro")).read_text(encoding="utf-8"))
         self.assertEqual(hooks["version"], "v1")
-        self.assertEqual({h["trigger"] for h in hooks["hooks"]}, {"SessionStart", "PostToolUse", "Stop"})
+        self.assertEqual({h["trigger"] for h in hooks["hooks"]}, {"SessionStart", "UserPromptSubmit", "PostToolUse", "Stop"})
 
         data["prompt"] += "Verify edge cases.\n"
         m1.write(agent, json.dumps(data))
@@ -249,6 +267,24 @@ class KiroSyncTests(TwoMachines):
         self.assertFalse(steering.exists())
         self.assertEqual(user_steering.read_text(encoding="utf-8"), "Mine.\n")
         self.assertEqual(sorted(json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]), ["mine"])
+
+    def test_sync_and_uninstall_carry_on_past_a_broken_kiro_hooks_file(self):
+        self.standard_config()
+        m1 = self.machine("m1", apps=("claude", "codex", "kiro"))
+        path = kiro.hooks_path(m1.path(".kiro"))
+        m1.write(path, "{ broken")
+        output = io.StringIO()
+        with m1.env(), contextlib.redirect_stdout(output), mock.patch("agent_kit_sync.codex_trust.settle") as settle:
+            commands.write_launcher(m1.layout)
+            cli.main(["sync"])
+        self.assertTrue(settle.called, output.getvalue())
+        self.assertIn("register-kiro", [a["key"] for a in Alerts(m1.layout).open()])
+        output = io.StringIO()
+        with m1.env(), contextlib.redirect_stdout(output):
+            commands.cmd_uninstall(SimpleNamespace(yes=True, without_sync=True), m1.layout)
+        self.assertIn("agent-kit-sync.json is not valid JSON", output.getvalue())
+        self.assertIn("Removed agent-kit-sync from this machine", output.getvalue())
+        self.assertEqual(path.read_text(encoding="utf-8"), "{ broken")
 
     def test_codex_skill_folder_serves_kiro_unless_the_module_leaves_codex_out(self):
         self.standard_config()
@@ -283,7 +319,7 @@ class HooksFileTests(unittest.TestCase):
             data = json.loads(path.read_text(encoding="utf-8"))
             by_trigger = {h["trigger"]: h for h in data["hooks"]}
             self.assertEqual(set(by_trigger), {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"})
-            self.assertEqual(by_trigger["PreToolUse"]["matcher"], "^(?:code|delete_file|fs_append|str_replace)$")
+            self.assertEqual(by_trigger["PreToolUse"]["matcher"], "^(?:code|delete_file|fs_append|semantic_rename|smart_relocate|str_replace)$")
             self.assertNotIn("matcher", by_trigger["Stop"])
             self.assertEqual(by_trigger["PreToolUse"]["timeout"], 95)
             foreign = {"name": "agent-kit-sync-mine", "trigger": "Stop", "action": {"type": "command", "command": "echo mine"}}
@@ -323,6 +359,40 @@ class HooksFileTests(unittest.TestCase):
             with mock.patch.object(kiro, "version", return_value=(3, 12, 0)):
                 self.assertEqual(commands.kiro_report(layout, machine, Index(layout))[1], [])
 
+    def test_doctor_says_a_stop_hook_gets_no_reply_text(self):
+        with tempfile.TemporaryDirectory(prefix="aks-kiro-stop-") as folder:
+            layout, machine = self._setup(Path(folder))
+            hooks = [{"module": "m", "name": "h", "events": ["stop"], "apps": ["kiro"]}]
+            register.register(layout, machine, hooks)
+            index = SimpleNamespace(hooks=hooks, items={}, copies={})
+            with mock.patch.object(kiro, "version", return_value=(3, 12, 0)):
+                notes = commands.kiro_report(layout, machine, index)[0]
+            self.assertIn("no reply text", "\n".join(notes))
+
+    def test_a_hooks_file_that_cannot_be_read_stops_only_kiro(self):
+        with tempfile.TemporaryDirectory(prefix="aks-kiro-bad-") as folder:
+            home = Path(folder)
+            layout, machine = self._setup(home)
+            machine.apps.insert(0, "claude")
+            machine.app_homes["claude"] = home / ".claude"
+            path = kiro.hooks_path(home / ".kiro")
+            path.parent.mkdir(parents=True)
+            path.write_text("{ broken", encoding="utf-8")
+            problems = []
+            changed = register.register(layout, machine, [], problems)
+            self.assertTrue(changed["claude"])
+            self.assertIn("not valid JSON", problems[0])
+            problems = []
+            self.assertTrue(register.unregister(layout, machine, problems)["claude"])
+            self.assertIn("not valid JSON", problems[0])
+            record = layout.state / "backups" / "registrations" / "removed.json"
+            record.parent.mkdir(parents=True)
+            record.write_text(json.dumps([{"file": str(path), "event": "Stop", "command": "x"}]), encoding="utf-8")
+            problems = []
+            self.assertEqual(setup.restore_registrations(layout, problems), [])
+            self.assertEqual(len(problems), 1)
+            self.assertTrue(record.exists())
+
     def test_setup_scan_remove_and_restore(self):
         with tempfile.TemporaryDirectory(prefix="aks-kiro-setup-") as folder:
             home = Path(folder)
@@ -347,13 +417,60 @@ class HooksFileTests(unittest.TestCase):
             self.assertEqual(json.loads(hooks.read_text(encoding="utf-8")), original)
 
 
+class ToolInputTests(unittest.TestCase):
+    def _claude(self, tool, given):
+        return kiro.to_claude("pre_tool_use", {"tool_name": tool, "tool_input": given}, "no-state")["tool_input"]
+
+    def test_hooks_get_claude_argument_names_for_kiro_file_tools(self):
+        write = self._claude("fs_write", {"path": "a.txt", "text": "new"})
+        self.assertEqual((write["file_path"], write["content"]), ("a.txt", "new"))
+        append = self._claude("fs_append", {"path": "a.txt", "text": "more"})
+        self.assertEqual((append["file_path"], append["content"], append["new_string"]), ("a.txt", "more", "more"))
+        edit = self._claude("str_replace", {"path": "a.txt", "oldStr": "a", "newStr": "b"})
+        self.assertEqual((edit["file_path"], edit["old_string"], edit["new_string"]), ("a.txt", "a", "b"))
+        self.assertEqual(self._claude("delete_file", {"targetFile": "a.txt", "explanation": "x"})["file_path"], "a.txt")
+
+    def test_a_rewritten_input_changes_kiros_own_fields(self):
+        def back(tool, sent, updated):
+            return kiro._updated_input(updated, {"tool_name": tool, "tool_input": sent})
+
+        sent = {"path": "a.txt", "text": "new"}
+        # A hook that copies the input and changes a Claude Code name.
+        full = dict(self._claude("fs_write", sent), content="checked")
+        self.assertEqual(back("fs_write", sent, full), {"path": "a.txt", "text": "checked"})
+        # A hook that returns only Claude Code names.
+        self.assertEqual(back("fs_write", sent, {"file_path": "b.txt", "content": "c"}), {"path": "b.txt", "text": "c"})
+        self.assertEqual(back("str_replace", {"path": "a", "oldStr": "o", "newStr": "n"}, {"file_path": "a", "old_string": "o2", "new_string": "n2"}),
+                         {"path": "a", "oldStr": "o2", "newStr": "n2"})
+        appended = dict(self._claude("fs_append", sent), new_string="edited")
+        self.assertEqual(back("fs_append", sent, appended), {"path": "a.txt", "text": "edited"})
+        self.assertEqual(back("delete_file", {"targetFile": "a", "explanation": "x"}, {"file_path": "b", "explanation": "x"}),
+                         {"targetFile": "b", "explanation": "x"})
+        # A hook that changes Kiro's own name keeps its change.
+        self.assertEqual(back("fs_write", sent, dict(self._claude("fs_write", sent), text="own")), {"path": "a.txt", "text": "own"})
+
+    def test_every_tool_that_writes_or_runs_a_command_reaches_guards(self):
+        for name in ("semantic_rename", "smart_relocate"):
+            self.assertIn(name, dispatch.APP_TOOLS["kiro"]["edit"])
+            self.assertIn(name, dispatch.WRITE_TOOLS["kiro"])
+        for name, claude in (("control_bash_process", "Bash"), ("control_pwsh_process", "PowerShell")):
+            self.assertIn(name, dispatch.APP_TOOLS["kiro"]["shell"])
+            self.assertEqual(kiro.tool_name(name, "no-state"), claude)
+
+
 HOOK = """
     import json, sys
     data = json.load(sys.stdin)
     event = data["hook_event_name"]
     tool = data.get("tool_name")
     given = data.get("tool_input") or {}
-    if event == "PreToolUse" and tool in ("Bash", "PowerShell"):
+    if event == "PreToolUse" and given.get("command") == "crash":
+        sys.exit(1)
+    elif event == "PreToolUse" and tool in ("Write", "Edit"):
+        if given["file_path"].endswith(".env"):
+            sys.stderr.write("secret")
+            sys.exit(2)
+    elif event == "PreToolUse" and tool in ("Bash", "PowerShell"):
         if given.get("command") == "ask":
             print(json.dumps({"hookSpecificOutput": {"permissionDecision": "ask", "permissionDecisionReason": "confirm"}}))
         else:
@@ -410,6 +527,28 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(rewritten["hookSpecificOutput"], {"updatedInput": {"path": "other.txt"}})
         self.assertEqual(json.loads(self.call("post_tool_use", tool_name="fs_append", tool_input={})), {"decision": "block", "reason": "fix it"})
 
+    def test_a_guard_on_file_path_refuses_a_kiro_write(self):
+        self.index["hooks"][0]["tools"] = ["write", "edit"]
+        self._save()
+        for tool, given in (("fs_write", {"path": "a/.env", "text": "x"}), ("str_replace", {"path": ".env", "oldStr": "a", "newStr": "b"}),
+                            ("fs_append", {"path": ".env", "text": "x"})):
+            answer = json.loads(self.call("pre_tool_use", tool_name=tool, tool_input=given))
+            self.assertEqual(answer["hookSpecificOutput"]["permissionDecision"], "deny", tool)
+
+    def _log(self):
+        path = self.layout.logs / "kiro-hooks.log"
+        return path.read_text(encoding="utf-8") if path.exists() else ""
+
+    def test_a_failed_guard_that_lets_the_call_through_is_logged(self):
+        self.assertEqual(self.call("pre_tool_use", tool_name="execute_bash", tool_input={"command": "crash"}), "")
+        self.assertIn("m/h hook failed", self._log())
+
+    def test_alerts_a_blocked_prompt_cannot_carry_wait_for_the_next_one(self):
+        with as_home(self.home):
+            Alerts(self.layout).raise_("sample", "sample alert", "agent-kit-sync status")
+        self.assertNotIn("sample alert", self.call("user_prompt", prompt="bad"))
+        self.assertIn("sample alert", self.call("user_prompt", prompt="good"))
+
     def test_context_is_plain_text_and_prompts_can_be_rejected(self):
         with as_home(self.home):
             Alerts(self.layout).raise_("sample", "sample alert", "agent-kit-sync status")
@@ -419,20 +558,34 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(self.call("user_prompt", prompt="good"), "prompt context")
         self.assertEqual(json.loads(self.call("user_prompt", prompt="bad")), {"decision": "block", "reason": "not yet"})
 
-    def test_stop_knows_it_is_a_continuation_and_cannot_loop_forever(self):
+    def test_with_one_stop_for_each_prompt_no_stop_is_taken_for_a_continuation(self):
+        # Kiro CLI 3.8.1 runs Stop once for a prompt: a continued turn ends without another Stop.
+        machine = MachineModel(name="box", apps=["kiro"], app_homes={"kiro": self.home / ".kiro"}, python=sys.executable, tags=[],
+                               projects=None, worktrees=None, git_identity={}, policy={}, overrides={}, cloud=False)
+        self.index["hooks"][0]["events"] = ["stop"]
+        self._save()
+        registered = register.kiro_commands(self.layout, machine, self.index["hooks"])[0]
+        self.assertIn("user_prompt", registered)
+        for prompt in ("one", "two", "three"):
+            if "user_prompt" in registered:
+                self.call("user_prompt", prompt=prompt)
+            self.assertEqual(json.loads(self.call("stop")), {"decision": "block", "reason": "first"}, prompt)
+
+    def test_an_engine_that_runs_stop_on_a_continued_turn_cannot_loop_forever(self):
         self.assertEqual(json.loads(self.call("stop")), {"decision": "block", "reason": "first"})
-        self.call("user_prompt", prompt="first")   # The reason Kiro sends back does not reset the count.
+        self.call("user_prompt", prompt="first")   # The reason sent back as a prompt does not reset the count.
         self.assertEqual(json.loads(self.call("stop")), {"decision": "block", "reason": "seen"})
         for _turn in range(kiro.STOP_LIMIT - 2):
             self.call("stop")
         self.assertEqual(self.call("stop"), "")
-        self.assertEqual(json.loads(self.call("stop")), {"decision": "block", "reason": "first"})
 
-    def test_a_crashing_stop_dispatch_still_exits_zero(self):
+    def test_a_crashing_dispatch_is_logged_and_never_asks_for_another_turn(self):
         with mock.patch.object(dispatch, "_run", side_effect=RuntimeError("boom")), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(dispatch.main(self.layout.root, self.layout.launcher, "kiro", "stop"), 0)
+            self.assertEqual(dispatch.main(self.layout.root, self.layout.launcher, "kiro", "pre_tool_use"), 1)
             with self.assertRaises(RuntimeError):
-                dispatch.main(self.layout.root, self.layout.launcher, "kiro", "pre_tool_use")
+                dispatch.main(self.layout.root, self.layout.launcher, "claude", "pre_tool_use")
+        self.assertIn("pre_tool_use dispatch failed: boom", self._log())
 
     def test_sections_for_a_named_repository_arrive_at_session_start(self):
         repo = self.home / "sample-app"
@@ -457,6 +610,8 @@ class DispatchTests(unittest.TestCase):
         state = str(self.layout.state)
         self.assertEqual(kiro.tool_name("mcp_sample_server_look_up", state), "mcp__sample-server__look_up")
         self.assertEqual(kiro.tool_name("mcp_unknown_tool", state), "mcp_unknown_tool")
+        (self.layout.state / "index.json").write_text(json.dumps({"mcp": {"a": {"app": "kiro", "name": "sample.docs-server"}}}), encoding="utf-8")
+        self.assertEqual(kiro.tool_name("mcp_sampledocs_server_look_up", state), "mcp__sample.docs-server__look_up")
         self.assertEqual(dispatch.tool_kind("kiro", "mcp_unknown_tool"), "mcp")
 
 
