@@ -121,13 +121,16 @@ def _allowed(selector: str, denied: List[str]) -> List[str]:
     if selector in ("*", ALL_BUILTIN):
         return [category for category in CATEGORIES if category not in denied]
     name = selector[len("@builtin/"):] if selector.startswith("@builtin/") else selector
+    if "*" in name or "?" in name:
+        return []   # A wildcard could reach a denied tool.
     servers = [d for d in denied if d.startswith("@")]
     if name == "@mcp" or name.startswith("mcp_"):
         blocked = bool(servers)
     elif name.startswith("@"):
         blocked = any(d == "@*" or d == name or d.startswith(name + "/") or name.startswith(d + "/") for d in servers)
     else:
-        blocked = TOOL_CATEGORY.get(name, name) in denied
+        category = "subagent" if name.startswith("subagent/") else name if name in CATEGORIES else TOOL_CATEGORY.get(name)
+        blocked = category is None or category in denied   # An unknown name could be a denied tool.
     return [] if blocked else [selector]
 
 

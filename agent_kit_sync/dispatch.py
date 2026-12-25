@@ -694,6 +694,8 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
             if calling == "kiro":
                 from .kiro import CONTEXT_LIMIT as limit, CONTEXT_MARGIN as margin
             budget = limit - margin - hook_length - 2 * len(results)
+            if calling == "kiro":
+                budget -= sum(len(line) + 2 for line in alert_lines(event, fresh)[0])   # They go ahead of this text.
             scoped = startup_sections.render(selection, budget)
             scoped_length = len(scoped.encode("utf-16-le", "surrogatepass")) // 2
             scoped_first = bool(scoped) and scoped_length > budget
@@ -704,7 +706,7 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
     if passed is None:
         combined = combine(app, event, results, bool(scoped))
         user, context = alert_lines(event, fresh)
-        combined.user += user
+        combined.user = user + combined.user if calling == "kiro" else combined.user + user
         scoped_context = [scoped] if scoped else []
         combined.context = (scoped_context + combined.context if scoped_first else combined.context + scoped_context) + context
         delivered = fresh
@@ -725,8 +727,9 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
         code, out, err = kiro.answer(event, combined, raw_payload, state)
         if not kiro.carries_lines(event, combined):
             delivered = []   # Alerts wait for an answer that carries them.
-            if combined.user:
-                kiro.log(layout_root, [f"{event}: {line}" for line in combined.user])
+            dropped = combined.user[len(user):]
+            if dropped:
+                kiro.log(layout_root, [f"{event}: {line}" for line in dropped])
     elif passed is None:
         code, out = emit(app, event, combined, payload, cursor_ask_is_deny)
         # A lone native hook that succeeded keeps its own error text even when its answer is combined.

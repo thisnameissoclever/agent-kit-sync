@@ -411,6 +411,11 @@ def _update_kiro(path: Path, layout: Layout, desired: List[dict], changed: Dict[
         problems.append(str(error))
 
 
+def kiro_unwritable_message(events: List[str]) -> str:
+    return (f"Kiro hooks for {', '.join(events)} are not registered, because the path to Python or to agent-kit-sync holds a space or a shell character "
+            "that cmd and PowerShell cannot both read, and Windows gives no short form of it. Install them under a path without one, then run agent-kit-sync repair.")
+
+
 def register(layout: Layout, machine: Machine, hooks: List[dict], problems: Optional[List[str]] = None) -> Dict[str, bool]:
     """Write the dispatcher entries for each app. Returns which apps' files changed."""
     changed = {}
@@ -431,7 +436,10 @@ def register(layout: Layout, machine: Machine, hooks: List[dict], problems: Opti
         _rmdir_if_empty(plugin_dir)
     kiro_path = _kiro_hooks_path(machine)
     if "kiro" in machine.apps:
-        _update_kiro(kiro_path, layout, kiro.entries(kiro_commands(layout, machine, hooks)[0]), changed, problems)
+        commands, unwritable = kiro_commands(layout, machine, hooks)
+        _update_kiro(kiro_path, layout, kiro.entries(commands), changed, problems)
+        if unwritable and problems is not None:
+            problems.append(kiro_unwritable_message(unwritable))
     elif kiro_path.exists():
         _update_kiro(kiro_path, layout, [], changed, problems)
     return changed

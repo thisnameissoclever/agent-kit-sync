@@ -105,9 +105,17 @@ class AgentRenderTests(unittest.TestCase):
         self.assertEqual(_render('kiro.tools: ["@sample/remove", "@other"]\ndisallowedTools: mcp__sample\n')["tools"], ["@other"])
         self.assertEqual(_render('kiro.tools: ["@sample", "read"]\ndisallowedTools: mcp__sample__remove\n')["tools"], ["read"])
         self.assertEqual(_render('kiro.tools: ["@builtin", "@mcp", "fs_write", "knowledge"]\ndisallowedTools: Write, mcp__sample\n')["tools"],
-                         ["read", "shell", "web", "subagent", "knowledge"])
+                         ["read", "shell", "web", "subagent"])
         self.assertEqual(_render('tools: Read, mcp__sample__lookup\ndisallowedTools: mcp__*\n')["tools"], ["read"])
         self.assertEqual(_render('tools: Read\ndisallowedTools: "*"\n')["tools"], [])
+
+    def test_no_selector_that_could_reach_a_denied_tool_is_kept(self):
+        for denied in ("Agent", "Task"):
+            self.assertEqual(_render(f'kiro.tools: ["subagent/reviewer", "read"]\ndisallowedTools: {denied}\n')["tools"], ["read"])
+        self.assertEqual(_render('kiro.tools: ["subagent/reviewer"]\ndisallowedTools: Bash\n')["tools"], ["subagent/reviewer"])
+        self.assertEqual(_render('kiro.tools: ["execute_*", "web"]\ndisallowedTools: Bash\n')["tools"], ["web"])
+        self.assertEqual(_render('kiro.tools: ["fs_*", "@sample/*", "made_up", "web"]\ndisallowedTools: Write\n')["tools"], ["web"])
+        self.assertEqual(_render('kiro.tools: ["execute_*", "made_up"]\n')["tools"], ["execute_*", "made_up"])
 
     def test_an_edit_that_adds_a_denied_tool_is_not_carried_back(self):
         source = _agent("tools: Read\ndisallowedTools: Write\n")
@@ -300,6 +308,104 @@ class KiroSyncTests(TwoMachines):
         self.assertFalse(m2.path(".agents", "skills", "review").exists())
 
 
+def _guard_config(case: TwoMachines, apps: str = "") -> None:
+    case.standard_config()
+    case.seed_files({
+        "kit.toml": """
+            format = 1
+
+            [[modules]]
+            name = "guard"
+        """,
+        "modules/guard/module.toml": apps + textwrap.dedent("""
+            description = "A guard"
+
+            [[hooks]]
+            name = "guard"
+            file = "sample_guard.py"
+            events = ["pre_tool_use"]
+            tools = ["shell"]
+            tests = ["tests/test_guard.py"]
+        """),
+        "modules/guard/sample_guard.py": "import sys\n",
+        "modules/guard/tests/test_guard.py": "import unittest\n\n\nclass T(unittest.TestCase):\n    def test_nothing(self):\n        pass\n",
+    })
+
+
+class SetupKeepsGuardsTests(TwoMachines):
+    """The user's own Kiro registration of an adopted guard stays unless agent-kit-sync's replaces it."""
+
+    def apply(self, broken=False, unwritable=False, apps=""):
+        _guard_config(self, apps)
+        m1 = self.machine("m1", apps=("claude", "kiro"), policy={"new_items": "apply", "code_changes": "apply", "other_changes": "apply"})
+        own = m1.path(".kiro", "hooks", "mine.json")
+        original = json.dumps({"version": "v1", "hooks": [{"name": "m", "trigger": "PreToolUse", "action": {"type": "command", "command": "python sample_guard.py"}}]})
+        m1.write(own, original)
+        if broken:
+            m1.write(kiro.hooks_path(m1.path(".kiro")), "{ broken")
+        answers = m1.layout.root / "answers.toml"
+        m1.write(answers, m1.layout.machine_file.read_text(encoding="utf-8") + "\n[[remove_registrations]]\n"
+                 f"file = {json.dumps(str(own))}\nevent = \"PreToolUse\"\ncommand = \"python sample_guard.py\"\n")
+        output = io.StringIO()
+        with m1.env(), contextlib.redirect_stdout(output), mock.patch("agent_kit_sync.codex_trust.settle", return_value=None):
+            if unwritable:
+                with mock.patch.object(kiro, "shell_command", return_value=None):
+                    code = setup.apply(SimpleNamespace(answers=str(answers)), m1.layout)
+            else:
+                code = setup.apply(SimpleNamespace(answers=str(answers)), m1.layout)
+        result = json.loads(output.getvalue()[output.getvalue().index("{"):])
+        return code, result, own.read_text(encoding="utf-8") == original
+
+    def test_a_registration_replaced_by_the_dispatcher_is_removed(self):
+        code, result, unchanged = self.apply()
+        self.assertEqual((code, unchanged, result["kept_registrations"]), (0, False, []), result)
+
+    def test_a_broken_hooks_file_keeps_the_guard(self):
+        code, result, unchanged = self.apply(broken=True)
+        self.assertEqual((code, unchanged, result["kept_registrations"]), (1, True, ["python sample_guard.py"]), result)
+
+    def test_a_command_that_cannot_be_written_keeps_the_guard_and_is_reported(self):
+        code, result, unchanged = self.apply(unwritable=True)
+        self.assertEqual((code, unchanged, result["kept_registrations"]), (1, True, ["python sample_guard.py"]), result)
+        self.assertIn("pre_tool_use", " ".join(result["kiro_hooks_errors"]))
+
+    def test_a_guard_the_dispatcher_does_not_run_in_kiro_is_kept(self):
+        code, result, unchanged = self.apply(apps='apps = ["claude"]\n')
+        self.assertEqual((code, unchanged, result["kept_registrations"]), (0, True, ["python sample_guard.py"]), result)
+
+    def test_repair_fails_when_kiro_is_not_registered(self):
+        _guard_config(self)
+        m1 = self.machine("m1", apps=("claude", "kiro"), policy={"new_items": "apply", "code_changes": "apply", "other_changes": "apply"})
+        self.assertEqual(m1.sync()[1].errors, [])
+        for patch, content in ((mock.patch.object(kiro, "shell_command", return_value=None), None), (contextlib.nullcontext(), "{ broken")):
+            if content:
+                m1.write(kiro.hooks_path(m1.path(".kiro")), content)
+            output = io.StringIO()
+            with m1.env(), contextlib.redirect_stdout(output), mock.patch("agent_kit_sync.codex_trust.settle", return_value=None), patch:
+                code = commands.cmd_repair(SimpleNamespace(), m1.layout)
+            self.assertEqual(code, 1, output.getvalue())
+            self.assertIn("Kiro's hooks were not registered", output.getvalue())
+
+    def test_uninstall_says_what_to_remove_and_names_each_broken_file(self):
+        self.standard_config()
+        m1 = self.machine("m1", apps=("claude", "kiro"))
+        self.assertEqual(m1.sync()[1].errors, [])
+        other = m1.path(".claude", "sample-hooks.json")
+        m1.write(other, "{ broken")
+        m1.write(m1.layout.state / "backups" / "registrations" / "removed.json", json.dumps([{"file": str(other), "event": "Stop", "command": "x"}]))
+        m1.write(kiro.hooks_path(m1.path(".kiro")), "{ broken")
+        output = io.StringIO()
+        with m1.env(), contextlib.redirect_stdout(output):
+            code = commands.cmd_uninstall(SimpleNamespace(yes=True, without_sync=True), m1.layout)
+        text = output.getvalue()
+        self.assertEqual(code, 1, text)
+        self.assertIn("before you delete the kit folder", text)
+        self.assertNotIn("Correct it", text)
+        self.assertNotIn("delete it yourself when", text)
+        about_other = [line for line in text.splitlines() if "sample-hooks.json" in line]
+        self.assertTrue(about_other and not any("Kiro" in line for line in about_other), text)
+
+
 class HooksFileTests(unittest.TestCase):
     def _setup(self, home: Path):
         layout = Layout(home / ".agent-kit-sync")
@@ -429,6 +535,11 @@ class ToolInputTests(unittest.TestCase):
         edit = self._claude("str_replace", {"path": "a.txt", "oldStr": "a", "newStr": "b"})
         self.assertEqual((edit["file_path"], edit["old_string"], edit["new_string"]), ("a.txt", "a", "b"))
         self.assertEqual(self._claude("delete_file", {"targetFile": "a.txt", "explanation": "x"})["file_path"], "a.txt")
+        self.assertEqual(self._claude("semantic_rename", {"path": "a.py", "line": 1})["file_path"], "a.py")
+        self.assertEqual(self._claude("smart_relocate", {"sourcePath": "a.py", "destinationPath": "b.py"})["file_path"], "b.py")
+        moved = {"sourcePath": "a.py", "destinationPath": "b.py"}
+        self.assertEqual(kiro._updated_input({"file_path": "c.py", "sourcePath": "a.py"}, {"tool_name": "smart_relocate", "tool_input": moved}),
+                         {"sourcePath": "a.py", "destinationPath": "c.py"})
 
     def test_a_rewritten_input_changes_kiros_own_fields(self):
         def back(tool, sent, updated):
@@ -549,13 +660,21 @@ class DispatchTests(unittest.TestCase):
         self.assertNotIn("sample alert", self.call("user_prompt", prompt="bad"))
         self.assertIn("sample alert", self.call("user_prompt", prompt="good"))
 
+    def test_alerts_come_before_long_hook_output(self):
+        (self.layout.root / "hook.py").write_text("print('x' * 3500)\n", encoding="utf-8")
+        with as_home(self.home):
+            Alerts(self.layout).raise_("sample", "sample alert", "agent-kit-sync status")
+        for event in ("session_start", "user_prompt"):
+            answer = self.call(event, prompt="good", session_id=event)
+            self.assertIn("sample alert", answer[:kiro.CONTEXT_LIMIT], event)
+
     def test_context_is_plain_text_and_prompts_can_be_rejected(self):
         with as_home(self.home):
             Alerts(self.layout).raise_("sample", "sample alert", "agent-kit-sync status")
         started = self.call("session_start")
-        self.assertTrue(started.startswith("start context"), started)
+        self.assertIn("start context", started)
         self.assertIn("sample alert", started)
-        self.assertEqual(self.call("user_prompt", prompt="good"), "prompt context")
+        self.assertEqual(self.call("user_prompt", prompt="good"), "prompt context")   # The alert was shown at the start.
         self.assertEqual(json.loads(self.call("user_prompt", prompt="bad")), {"decision": "block", "reason": "not yet"})
 
     def test_with_one_stop_for_each_prompt_no_stop_is_taken_for_a_continuation(self):

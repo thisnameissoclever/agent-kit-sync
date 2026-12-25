@@ -49,6 +49,8 @@ ARGUMENTS = {
     "fs_append": {"path": ("file_path",), "text": ("content", "new_string")},
     "str_replace": {"path": ("file_path",), "oldStr": ("old_string",), "newStr": ("new_string",)},
     "delete_file": {"targetFile": ("file_path",)},
+    "semantic_rename": {"path": ("file_path",)},
+    "smart_relocate": {"destinationPath": ("file_path",)},
 }
 # The oldest Kiro CLI that reads ~/.agents/skills, where Codex's skills are.
 SHARED_SKILLS_VERSION = (3, 7, 1)
@@ -345,7 +347,8 @@ def answer(event: str, combined, raw: dict, state: str) -> tuple:
         if event == "user_prompt" and decision in ("deny", "continue"):
             out = {"decision": "block", "reason": reason or "Blocked by a hook."}
         else:
-            text = "\n\n".join(list(combined.context) + list(combined.user))
+            # The user's lines come first, because Kiro gives the agent only the start of a long output.
+            text = "\n\n".join(list(combined.user) + list(combined.context))
             return 0, text.encode("utf-8"), b""
     elif event == "pre_tool_use":
         specific: dict = {}

@@ -23,7 +23,8 @@ from typing import Dict, List, Optional
 
 from . import VERSION, gitops, toml
 from .fsutil import atomic_write, read_or_none
-from .paths import APPS, Layout, detect_apps, os_name
+from .dispatch import APP_EVENTS
+from .paths import APPS, Layout, default_app_home, detect_apps, os_name
 
 re_network = re.compile(r"^(?:https?://|ssh://|git://|[\w.-]+@[\w.-]+:)")
 SKIP_FOLDERS = {"node_modules", ".git", "Library", "AppData", ".Trash", ".cache", "Applications", "Pictures", "Music", "Movies"}
@@ -355,14 +356,29 @@ def apply(args, layout: Layout) -> int:
     changed = register(layout, engine.machine, engine.index.hooks, kiro_problems)
     # Only now that the dispatcher runs the adopted hooks, remove their old registrations.
     installed_scripts = {Path(h["path"]).name for h in engine.index.hooks}
-    wanted = [e for e in answers.get("remove_registrations", []) if any(name in str(e.get("command", "")) for name in installed_scripts)]
+    wanted = [e for e in answers.get("remove_registrations", []) if any(name in str(e.get("command", "")) for name in installed_scripts)
+              and not _kiro_still_needs(e, engine.machine, engine.index.hooks, bool(kiro_problems))]
     skipped = [e for e in answers.get("remove_registrations", []) if e not in wanted]
     removed = remove_registrations(layout, wanted)
     # Approve last: removing a registration can move the dispatcher's group, and Codex keys each approval by position.
     codex_trust = _settle_codex(layout, engine.machine, engine.index.hooks, changed)
     out({"installed": len(result.installed), "held": result.held, "errors": result.errors, "registered": changed, "kiro_hooks_errors": kiro_problems, "removed_registrations": removed, "codex_approval": codex_trust,
          "kept_registrations": [e.get("command") for e in skipped], "pushed": result.pushed})
-    return 1 if result.errors else 0
+    return 1 if result.errors or kiro_problems else 0
+
+
+def _kiro_still_needs(entry: dict, machine, hooks: List[dict], failed: bool) -> bool:
+    """True for a registration in one of Kiro's hooks files that nothing replaces: Kiro's registration
+    failed or is incomplete, or the dispatcher does not run that script in Kiro at that event."""
+    home = machine.app_homes.get("kiro") or default_app_home("kiro")
+    folder = os.path.normcase(os.path.abspath(Path(str(entry.get("file", ""))).parent))
+    if folder != os.path.normcase(os.path.abspath(home / "hooks")):
+        return False
+    if failed or "kiro" not in machine.apps:
+        return True
+    events = [event for event, trigger in APP_EVENTS["kiro"].items() if trigger == entry.get("event")]
+    return not any(Path(h["path"]).name in str(entry.get("command", "")) and (not h.get("apps") or "kiro" in h["apps"])
+                   and set(events) & set(h.get("events", [])) for h in hooks)
 
 
 def _settle_codex(layout: Layout, machine, hooks: List[dict], changed: Dict[str, bool]) -> Dict[str, object]:
@@ -548,4 +564,4 @@ def register_step(args, layout: Layout) -> int:
     kiro_problems: List[str] = []
     changed = register(layout, machine, hooks, kiro_problems)
     out({"registered": changed, "kiro_hooks_errors": kiro_problems, "codex_approval": _settle_codex(layout, machine, hooks, changed)})
-    return 0
+    return 1 if kiro_problems else 0

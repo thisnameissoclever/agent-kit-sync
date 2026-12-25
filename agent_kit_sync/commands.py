@@ -562,7 +562,7 @@ def unlisted_apps(machine) -> List[str]:
 def kiro_report(layout: Layout, machine, index) -> Tuple[List[str], List[str]]:
     """(notes, problems) about what agent-kit-sync installed for Kiro."""
     from . import kiro, kiro_agents, kiro_rules
-    from .register import kiro_commands
+    from .register import kiro_commands, kiro_unwritable_message
     home = machine.app_homes["kiro"]
     notes, problems = [], []
     path = kiro.hooks_path(home)
@@ -571,8 +571,7 @@ def kiro_report(layout: Layout, machine, index) -> Tuple[List[str], List[str]]:
                  "including a headless run without --v3, runs none of these hooks. Kiro has no child-agent start event, and alerts reach a session only at its start and on a prompt.")
     wanted, unwritable = kiro_commands(layout, machine, index.hooks)
     if unwritable:
-        problems.append(f"Kiro hooks for {', '.join(unwritable)} are not registered, because the path to Python or to agent-kit-sync holds a space or a shell character "
-                        "that cmd and PowerShell cannot both read, and Windows gives no short form of it. Install them under a path without one, then run agent-kit-sync repair.")
+        problems.append(kiro_unwritable_message(unwritable))
     missing = [spec["trigger"] for spec in wanted.values() if spec["trigger"] not in mine]
     if missing:
         problems.append(f"{path} has no agent-kit-sync entry for {', '.join(missing)}. Run agent-kit-sync repair.")
@@ -1036,23 +1035,28 @@ def cmd_uninstall(args, layout: Layout) -> int:
             mcp_sync.sync_mcp_servers(layout, machine, [], engine.index, engine.alerts, removing=True)
             engine.index.save()
             kiro_problems: List[str] = []
+            restore_problems: List[str] = []
             unregister(layout, machine, kiro_problems)
             engine.write_antigravity_plugin(plan, everything_removed=True)
             engine.write_kiro_steering(plan, everything_removed=True)
             from .setup import restore_registrations
-            restore_registrations(layout, kiro_problems)
+            restore_registrations(layout, restore_problems)
     except LockBusy:
         say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
         return 1
-    say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
+    # Entries left in Kiro's file run the kit folder's launcher, so deleting the folder first would make each of them block.
+    later = "" if kiro_problems else "; delete it yourself when you no longer need its backups and logs"
+    say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place{later}. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
     if skip:
         say("The last sync was skipped, so edits not yet synced were not carried back to the config repo. Copies, instruction blocks, "
             "and settings edited since agent-kit-sync last wrote them are left as they are, except an installed copy of a section for named "
             "repositories, which is saved under state/backups first and then removed. The config repo checkout, with any commit "
             f"it has not pushed, and any held changes stay in {layout.root}.")
+    for problem in restore_problems:
+        say(problem)
     for problem in kiro_problems:
-        say(f"Kiro's hooks file was left as it is. Correct it, or remove agent-kit-sync's entries from it: {problem}")
-    return 1 if kiro_problems else 0
+        say(f"agent-kit-sync's entries are still in Kiro's hooks file. Remove them before you delete the kit folder, or Kiro blocks every prompt and tool call: {problem}")
+    return 1 if kiro_problems or restore_problems else 0
 
 
 def _sync_before_uninstall(layout: Layout) -> int:
