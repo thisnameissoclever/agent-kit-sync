@@ -29,7 +29,7 @@ class ProjectSkillPlanTests(unittest.TestCase):
 
     def test_schema_and_invalid_allowlists(self):
         item = self.load(self.entry('repositories = ["Example/Repo"]')).items[0]
-        self.assertEqual((item.kind, item.name, item.table, item.scoped, item.project_skill), ("skill", "AB-review", "project_skills", False, True))
+        self.assertEqual((item.kind, item.name, item.table, item.scoped, item.project), ("skill", "AB-review", "project_skills", False, True))
         for rows in ('', 'repositories = []', 'repositories = ["x/y", "X/Y"]', 'repositories = ["https://github.com/x/y"]', 'repositories = ["x/../y"]', 'repositories = ["x/*"]'):
             with self.subTest(rows=rows), self.assertRaises(ConfigError):
                 self.load(self.entry(rows))
@@ -55,7 +55,7 @@ class ProjectSkillPlanTests(unittest.TestCase):
         planner = Planner(Layout(self.root / "kit"), self.machine, [module], lambda m, i: Tree(m.root))
         with mock.patch("agent_kit_sync.project_skills.destinations", return_value=targets) as discover:
             first, second = planner.build(), planner.build()
-        discover.assert_called_with(self.machine, ["codex"], ["Example/Repo"], "AB-review")
+        discover.assert_called_with(self.machine, ["codex"], ["Example/Repo"], "AB-review", mock.ANY)
         self.assertEqual([c.project_root for c in first.copies], [one, two])
         self.assertEqual(len({c.key for c in first.copies}), 2)
         self.assertEqual([c.key for c in first.copies], [c.key for c in second.copies])
@@ -82,5 +82,5 @@ class ProjectSkillPlanTests(unittest.TestCase):
 
     def test_global_pinned_version_is_suppressed(self):
         module = self.load(self.entry('', table="skills", name="review"))
-        planner = Planner(Layout(self.root / "kit"), self.machine, [module], lambda m, i: Tree(m.root), project_skill_keys={"sample/review"})
+        planner = Planner(Layout(self.root / "kit"), self.machine, [module], lambda m, i: Tree(m.root), project_keys={"sample/review"})
         self.assertEqual(planner.build().copies, [])

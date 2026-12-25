@@ -1,6 +1,12 @@
-"""Discover eligible checkouts and protect project skill destinations."""
+"""Discover eligible checkouts and protect the destinations of project skills and subagents.
+
+A checkout here is the main checkout of a named repository or one of its linked worktrees. Everything but the question
+of which paths Git tracks is answered by reading files, so a repository with many worktrees costs no process for a
+checkout where nothing is written or removed.
+"""
 from __future__ import annotations
 
+import json
 import os
 import re
 import stat
@@ -10,6 +16,11 @@ from . import fsutil, gitops, project_scope
 
 _ORIGIN = re.compile(r"^(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$", re.IGNORECASE | re.ASCII)
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+# The project folder each app reads subagents from, and the file type it loads there.
+AGENT_FOLDERS = {"claude": (".claude", ".md"), "codex": (".codex", ".toml"), "antigravity": (".agents", ".md"), "cursor": (".cursor", ".md")}
+_SKILL_FOLDERS = {"claude": ".claude", "codex": ".agents", "cursor": ".agents", "antigravity": ".agents"}
+# Every top folder a destination can lie in; one question to Git about these answers for all of a checkout's copies.
+_APP_FOLDERS = (".agents", ".claude", ".codex", ".cursor")
 
 
 def _git(root, *args):
@@ -49,26 +60,30 @@ def _no_links(base, path, *, report_error=False):
     return True
 
 
-def _origin(root, allowed):
+def _origin(root):
+    """The `owner/repository` of the one GitHub URL origin names, or None."""
     try:
         urls = _git(root, "remote", "get-url", "--all", "origin").decode("utf-8").splitlines()
     except gitops.GitReadError as error:
         if error.code == 2:
-            return False
+            return None
         raise ValueError("cannot read project origin") from None
     except (gitops.GitError, UnicodeError, OSError):
         raise ValueError("cannot read project origin") from None
     if len(urls) != 1:
-        return False
+        return None
     match = _ORIGIN.fullmatch(urls[0])
-    return bool(match and match.group(2).casefold() == root.name.casefold()
-                and (match.group(1) + "/" + match.group(2)).casefold() in allowed)
+    return match.group(1) + "/" + match.group(2) if match else None
 
 
-def destinations(machine, apps, repositories, name):
-    """Yield eligible (app, checkout root, skill directory) triples without writing."""
-    if project_scope.check_project_name(name) or machine.projects is None:
+def main_checkouts(machine, repositories, origins=None):
+    """Yield the eligible main checkouts of the named repositories, as `project_scope.Checkout`s, without writing.
+
+    `origins` caches what each checkout's origin names, so planning many items asks Git once for each.
+    """
+    if machine.projects is None:
         return
+    origins = {} if origins is None else origins
     allowed = {r.casefold() for r in repositories if isinstance(r, str) and _REPOSITORY.fullmatch(r)}
     basenames = {r.split("/", 1)[1] for r in allowed}
     try:
@@ -98,21 +113,126 @@ def destinations(machine, apps, repositories, name):
         main = lookup.checkout
         if not _inside(project_scope.resolved_path(machine.projects), main.root):
             continue
-        if not _origin(main.root, allowed):
+        key = project_scope.path_key(main.root)
+        if key in seen:
             continue
-        for app in apps:
-            folder = ".claude" if app == "claude" else ".agents" if app in ("codex", "cursor", "antigravity") else None
-            if folder is None:
-                continue
-            dest = main.root / folder / "skills" / name
-            key = project_scope.path_key(dest)
-            if key not in seen:
-                seen.add(key)
-                yield app, main.root, dest
+        if key not in origins:
+            origins[key] = _origin(main.root)
+        origin = origins[key]
+        if (origin is None or origin.casefold() not in allowed
+                or origin.split("/", 1)[1].casefold() != main.root.name.casefold()):
+            continue
+        seen.add(key)
+        yield main
 
 
-def safe_path(root: Path, path: Path) -> bool:
-    """Whether a project skill path is inside a checkout and clear of links and tracked files."""
+def linked_worktrees(main):
+    """The working folders of the main checkout's linked worktrees, read from Git's files.
+
+    A worktree counts when its folder exists, holds no link on the way, and its `.git` file and the repository's record
+    of it point at each other.
+    """
+    records = main.common_dir / "worktrees"
+    try:
+        names = sorted(os.listdir(records))
+    except OSError:
+        return []
+    found, seen = [], {project_scope.path_key(main.root)}
+    for name in names:
+        record = records / name
+        try:
+            value = project_scope._line_value(project_scope._read_small(record / "gitdir", "gitdir"), "gitdir", record / "gitdir")
+        except project_scope._Unreadable:
+            continue
+        gitfile = Path(os.path.abspath(value if os.path.isabs(value) else os.path.join(record, value)))
+        folder = gitfile.parent
+        if gitfile.name != ".git" or not _no_links(Path(folder.anchor), gitfile) or not gitfile.is_file():
+            continue
+        checkout = _checkout(folder)
+        if checkout is None or not checkout.linked or not project_scope.same_path(checkout.git_dir, record):
+            continue
+        key = project_scope.path_key(checkout.root)
+        if key not in seen:
+            seen.add(key)
+            found.append(checkout.root)
+    return found
+
+
+def _checkout(root):
+    """The checkout whose working folder is exactly `root`, when Git's files tie it to its repository; else None."""
+    lookup = project_scope.identify_at(root)
+    if lookup.state != project_scope.FOUND or not project_scope.same_path(root, lookup.checkout.root):
+        return None
+    checkout = lookup.checkout
+    if not checkout.linked:
+        entry = Path(root) / ".git"
+        return checkout if entry.is_dir() and project_scope.same_path(entry, checkout.common_dir) else None
+    # A linked worktree: its Git folder is one of the shared folder's records, and that record names this folder back.
+    record = checkout.git_dir
+    if not (Path(root) / ".git").is_file() or not project_scope.same_path(record.parent, checkout.common_dir / "worktrees"):
+        return None
+    try:
+        value = project_scope._line_value(project_scope._read_small(record / "gitdir", "gitdir"), "gitdir", record / "gitdir")
+    except project_scope._Unreadable:
+        return None
+    gitfile = value if os.path.isabs(value) else os.path.join(record, value)
+    return checkout if project_scope.same_path(gitfile, Path(root) / ".git") else None
+
+
+def main_root(root):
+    """The main checkout of the repository a checkout belongs to; `root` itself when it is one, or when it cannot tell."""
+    checkout = _checkout(root)
+    return checkout.common_dir.parent if checkout is not None and checkout.linked else root
+
+
+def destinations(machine, apps, repositories, name, origins=None):
+    """Yield eligible (app, checkout root, skill directory) triples without writing."""
+    if project_scope.check_project_name(name):
+        return
+    seen = set()
+    for main in main_checkouts(machine, repositories, origins):
+        for root in [main.root] + linked_worktrees(main):
+            for app in apps:
+                folder = _SKILL_FOLDERS.get(app)
+                if folder is None:
+                    continue
+                dest = root / folder / "skills" / name
+                key = project_scope.path_key(dest)
+                if key not in seen:
+                    seen.add(key)
+                    yield app, root, dest
+
+
+def agent_destinations(machine, apps, repositories, name, origins=None):
+    """Yield eligible (app, checkout root, subagent file) triples without writing.
+
+    Cursor reads Claude Code's and Codex's project folders, so it gets a file of its own only when neither does.
+    """
+    if project_scope.check_project_name(name):
+        return
+    if "claude" in apps or "codex" in apps:
+        apps = [app for app in apps if app != "cursor"]
+    for main in main_checkouts(machine, repositories, origins):
+        for root in [main.root] + linked_worktrees(main):
+            for app in apps:
+                if app in AGENT_FOLDERS:
+                    folder, suffix = AGENT_FOLDERS[app]
+                    yield app, root, root / folder / "agents" / (name + suffix)
+
+
+def _unit(parts):
+    """The part of a destination the tool owns as a whole: a skill's folder, or a subagent's file."""
+    if len(parts) >= 3 and parts[0] in (".agents", ".claude") and parts[1] == "skills" and not project_scope.check_project_name(parts[2]):
+        return parts[:3]
+    if len(parts) == 3 and parts[1] == "agents":
+        stem, suffix = os.path.splitext(parts[2])
+        if (parts[0], suffix) in AGENT_FOLDERS.values() and not project_scope.check_project_name(stem):
+            return parts
+    return None
+
+
+def contained(root: Path, path: Path) -> bool:
+    """Whether `path` is a project destination inside a checkout, with no link on the way. Starts no process."""
     root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
     if (not root.is_dir() or not _no_links(Path(root.anchor), root)
             or not _no_links(root, path) or not _no_links(root, root / ".git")):
@@ -121,40 +241,56 @@ def safe_path(root: Path, path: Path) -> bool:
         parts = path.relative_to(root).parts
     except ValueError:
         return False
-    if len(parts) < 3 or parts[0] not in (".agents", ".claude") or parts[1] != "skills" or project_scope.check_project_name(parts[2]):
-        return False
-    checkout = project_scope.identify_at(root)
-    if (checkout.state != project_scope.FOUND or checkout.checkout.linked
-            or not (root / ".git").is_dir()
-            or not project_scope.same_path(root / ".git", checkout.checkout.common_dir)
-            or not project_scope.same_path(root, checkout.checkout.root)):
-        return False
-    skill = "/".join(parts[:3])
-    try:
-        paths = [":(literal)" + "/".join(parts[:n]) for n in (1, 2, 3)]
-        tracked = (_git(root, "ls-files", "-z", "--", *paths) + _git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", *paths)).split(b"\0")
-        if os.name == "nt":
-            skill = skill.casefold()
-        for raw in tracked:
-            if not raw:
-                continue
-            tracked_path = os.fsdecode(raw).replace("\\", "/")
-            if os.name == "nt":
-                tracked_path = tracked_path.casefold()
-            if tracked_path == skill or tracked_path.startswith(skill + "/") or skill.startswith(tracked_path + "/"):
-                return False
-    except (gitops.GitError, OSError, UnicodeError):
-        return False
-    return True
+    return _unit(parts) is not None and _checkout(root) is not None
 
 
-def ensure_excluded(root: Path, skill_file: Path) -> bool:
-    """Add one anchored local exclude rule, preserving existing bytes and shared worktrees."""
-    root, skill_file = Path(os.path.abspath(root)), Path(os.path.abspath(skill_file))
-    if not safe_path(root, skill_file):
+def tracked_paths(root: Path) -> set:
+    """Every path under the app folders that the index or HEAD of a checkout holds. Raises when Git cannot say."""
+    paths = [":(literal)" + folder for folder in _APP_FOLDERS]
+    listed = (_git(root, "ls-files", "-z", "--", *paths) + _git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", *paths)).split(b"\0")
+    found = set()
+    for raw in listed:
+        if raw:
+            tracked = os.fsdecode(raw).replace("\\", "/")
+            found.add(tracked.casefold() if os.name == "nt" else tracked)
+    return found
+
+
+def safe_path(root: Path, path: Path, cache=None) -> bool:
+    """Whether a project destination is inside a checkout and clear of links and tracked files.
+
+    `cache` is a dictionary kept for one sync, so Git is asked for a checkout's tracked paths once.
+    """
+    if not contained(root, path):
         return False
-    parts = skill_file.relative_to(root).parts
-    if len(parts) < 4 or any("\n" in part or "\r" in part for part in parts):
+    root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
+    cache = {} if cache is None else cache
+    if root not in cache:
+        try:
+            cache[root] = tracked_paths(root)
+        except (gitops.GitError, OSError, UnicodeError):
+            cache[root] = None
+    if cache[root] is None:
+        return False
+    unit = "/".join(_unit(path.relative_to(root).parts))
+    if os.name == "nt":
+        unit = unit.casefold()
+    return not any(tracked == unit or tracked.startswith(unit + "/") or unit.startswith(tracked + "/") for tracked in cache[root])
+
+
+def refusal_signature(root: Path, path: Path) -> str:
+    """What a refused destination looked like, so an unchanged one is not put to Git again at the next sync."""
+    lookup = project_scope.identify_at(root)
+    index = lookup.checkout.git_dir / "index" if lookup.state == project_scope.FOUND else None
+    return json.dumps([fsutil.stat_signature(path), None if index is None else fsutil.stat_signature(index),
+                       fsutil.stat_signature(Path(root) / ".gitignore")])
+
+
+def add_exclude_rule(root: Path, path: Path) -> bool:
+    """Add one anchored local exclude rule for `path`, preserving existing bytes. Starts no process."""
+    root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
+    parts = path.relative_to(root).parts
+    if len(parts) < 3 or any("\n" in part or "\r" in part for part in parts):
         return False
     found = project_scope.identify_at(root)
     if found.state != project_scope.FOUND:
@@ -173,8 +309,18 @@ def ensure_excluded(root: Path, skill_file: Path) -> bool:
             if content and not content.endswith(b"\n"):
                 content += b"\n"
             fsutil.atomic_write(exclude, content + rule + b"\n", expect=None if old is None else fsutil.sha256(old))
-        probe = "/".join(parts)
-        _git(root, "check-ignore", "--no-index", "-q", "--", probe)
         return True
-    except (OSError, UnicodeError, fsutil.ChangedUnderneath, gitops.GitError):
+    except (OSError, fsutil.ChangedUnderneath):
+        return False
+
+
+def ensure_excluded(root: Path, path: Path, cache=None) -> bool:
+    """Protect a safe destination from Git with an exclude rule, and confirm that Git ignores it."""
+    root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
+    if not safe_path(root, path, cache) or not add_exclude_rule(root, path):
+        return False
+    try:
+        _git(root, "check-ignore", "--no-index", "-q", "--", "/".join(path.relative_to(root).parts))
+        return True
+    except (OSError, UnicodeError, gitops.GitError):
         return False

@@ -42,7 +42,8 @@ class Copy:
     code: bool
     local: bool              # from a local module, which never syncs
     fixed_place: bool = False  # a file kept at a fixed place under the projects folder, not under installed/
-    project_root: Optional[Path] = None  # checkout containing a project skill
+    project_root: Optional[Path] = None  # checkout holding a project skill or subagent
+    main_root: Optional[Path] = None     # the main checkout of that repository; differs from project_root in a linked worktree
     scoped: bool = False       # an installed copy of a section meant for named repositories; see Planner._scoped_section
     projects: Tuple[str, ...] = ()   # for a scoped copy, the repositories its section names; the startup hook matches a session against them
 
@@ -480,6 +481,11 @@ def agent_dest(machine: Machine, app: str, name: str) -> Optional[Path]:
     return None
 
 
+def project_key(root: Path, dest: Path, item_key: str, rel: str) -> str:
+    """The index key of one copy in a checkout: its root, the app folder under it, the item, and the source file."""
+    return f"project:{len(str(root))}:{root}|{dest.relative_to(root).parts[0]}|{item_key}|{rel}"
+
+
 def scoped_routes(machine: Machine, apps: List[str]) -> List[Tuple[str, str]]:
     """The (profile, rendering app) pairs that each read their own installed copy of a scoped section.
 
@@ -498,7 +504,7 @@ def scoped_routes(machine: Machine, apps: List[str]) -> List[Tuple[str, str]]:
 
 
 class Planner:
-    def __init__(self, layout: Layout, machine: Machine, modules: List[Module], tree_for, scope_last: Optional[dict] = None, scoped_keys: Optional[Set[str]] = None, *, project_skill_keys: Optional[Set[str]] = None):
+    def __init__(self, layout: Layout, machine: Machine, modules: List[Module], tree_for, scope_last: Optional[dict] = None, scoped_keys: Optional[Set[str]] = None, *, project_keys: Optional[Set[str]] = None):
         """`tree_for(module, item)` returns the Tree to read one item's files from.
 
         `scope_last` is the record of the last install's view of the repositories scoped sections name (`Index.scope`), which
@@ -508,7 +514,9 @@ class Planner:
         """
         self.scope_last = scope_last
         self.scoped_keys = scoped_keys or set()
-        self.project_skill_keys = project_skill_keys or set()
+        self.project_keys = project_keys or set()
+        self.origins: Dict[str, Optional[str]] = {}   # What each main checkout's origin names, asked once.
+        self.mains: Dict[Path, Path] = {}
         self.layout = layout
         self.machine = machine
         self.modules = modules
@@ -651,6 +659,14 @@ class Planner:
             elif item.kind == "mcp_server":
                 self._mcp_server(plan, module, item)
 
+    def _main_of(self, root: Optional[Path]) -> Optional[Path]:
+        if root is None:
+            return None
+        if root not in self.mains:
+            from . import project_skills
+            self.mains[root] = project_skills.main_root(root)
+        return self.mains[root]
+
     def _values(self, module: Module, app: str) -> render.Values:
         return values_for(self.layout, self.machine, module.name, app, self.hook_commands)
 
@@ -722,10 +738,10 @@ class Planner:
         rel_dir = item.data["dir"].rstrip("/")
         templates = set(item.data.get("templates", []))
         files = tree.files(rel_dir, module.ignore)
-        if item.project_skill:
+        if item.project:
             from . import project_skills
-            destinations = project_skills.destinations(self.machine, apps, item.data["repositories"], item.name)
-        elif item.key in self.project_skill_keys:
+            destinations = project_skills.destinations(self.machine, apps, item.data["repositories"], item.name, self.origins)
+        elif item.key in self.project_keys:
             return
         else:
             destinations = [(app, None, skill_dest(self.machine, app, item.name)) for app in apps]
@@ -745,8 +761,8 @@ class Planner:
                 if local:
                     kind = "override-" + local + "-" + kind
                 plan.copies.append(Copy(
-                    key=(f"project:{len(str(root))}:{root}|{dest.relative_to(root).parts[0]}|{item.key}|{rel}" if root is not None else f"{app}|{item.key}|{rel}"), app=app, module=module.name, item=item.name, kind="skill",
-                    project_root=root, path=dest / Path(*PurePosixPath(rel).parts), source_rel=f"{rel_dir}/{rel}", data=data,
+                    key=(project_key(root, dest, item.key, rel) if root is not None else f"{app}|{item.key}|{rel}"), app=app, module=module.name, item=item.name, kind="skill",
+                    project_root=root, main_root=self._main_of(root), path=dest / Path(*PurePosixPath(rel).parts), source_rel=f"{rel_dir}/{rel}", data=data,
                     executable=executable, render_kind=kind, code=is_code_path(rel, "skill", raw, executable), local=module.local,
                 ))
 
@@ -757,8 +773,16 @@ class Planner:
             raise render.RenderError(f"subagent {item.name} file {rel} is missing")
         source = raw.decode("utf-8")
         has_hooks = agent_is_code(raw)
-        for app in apps:
-            dest = agent_dest(self.machine, app, item.name)
+        if item.project:
+            from . import project_skills
+            narrowed = item.data.get("apps")
+            chosen = [app for app in apps if narrowed is None or app in narrowed]
+            destinations = project_skills.agent_destinations(self.machine, chosen, item.data["repositories"], item.name, self.origins)
+        elif item.key in self.project_keys:
+            return
+        else:
+            destinations = [(app, None, agent_dest(self.machine, app, item.name)) for app in apps]
+        for app, root, dest in destinations:
             if dest is None:
                 continue
             values = self._values(module, app)
@@ -771,8 +795,8 @@ class Planner:
                 if local:
                     data, kind = encoded.decode("utf-8"), "override-" + local + "-" + kind
             plan.copies.append(Copy(
-                key=f"{app}|{item.key}|{rel}", app=app, module=module.name, item=item.name, kind="agent", path=dest,
-                source_rel=rel, data=data.encode("utf-8"), executable=False, render_kind=kind, code=has_hooks, local=module.local,
+                key=(project_key(root, dest, item.key, rel) if root is not None else f"{app}|{item.key}|{rel}"), app=app, module=module.name, item=item.name, kind="agent",
+                project_root=root, main_root=self._main_of(root), path=dest, source_rel=rel, data=data.encode("utf-8"), executable=False, render_kind=kind, code=has_hooks, local=module.local,
             ))
 
     def _hook_args(self, module: Module, item: Item) -> List[str]:
