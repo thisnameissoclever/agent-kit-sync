@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path, PurePosixPath
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from . import VERSION, gitops, sections, toml, tomledit
 from .fsutil import atomic_write, inside_without_links, read_or_none, real, sha256
@@ -532,6 +532,15 @@ def cmd_doctor(args, layout: Layout) -> int:
                 if not isinstance(parsed, dict):
                     problems.append(f"The Antigravity dispatcher returned non-JSON output on a sample {event} event: {out[:200]}")
     from .state import Index
+    if "kiro" in machine.apps:
+        kiro_notes, kiro_problems = kiro_report(layout, machine, Index(layout))
+        notes.extend(kiro_notes)
+        problems.extend(kiro_problems)
+        for event in ("session_start", "pre_tool_use", "stop"):
+            code, out = _dry_dispatch(layout, "kiro", event)
+            if code != 0:
+                problems.append(f"The Kiro dispatcher exited with {code} on a sample {event} event: {out[:200]}")
+    notes.extend(unlisted_apps(machine))
     scoped_notes, scoped_problems = scoped_report(layout, machine, Index(layout))
     notes.extend(scoped_notes)
     problems.extend(scoped_problems)
@@ -542,6 +551,71 @@ def cmd_doctor(args, layout: Layout) -> int:
     if not problems:
         say("No problems found.")
     return 1 if problems else 0
+
+
+def unlisted_apps(machine) -> List[str]:
+    """One line for each supported app this computer has and machine.toml does not list, so nothing is synced to it."""
+    return [f"{name} is installed, but machine.toml's apps list leaves out \"{name}\", so agent-kit-sync installs nothing for it. Add it to apps, then run agent-kit-sync sync and agent-kit-sync repair."
+            for name in sorted(detect_apps()) if name not in machine.apps]
+
+
+def kiro_report(layout: Layout, machine, index) -> Tuple[List[str], List[str]]:
+    """(notes, problems) about what agent-kit-sync installed for Kiro."""
+    from . import kiro, kiro_agents, kiro_rules
+    from .register import kiro_commands
+    home = machine.app_homes["kiro"]
+    notes, problems = [], []
+    path = kiro.hooks_path(home)
+    mine = kiro.registered(_json(path), layout.launcher)
+    notes.append(f"Kiro: {len(mine)} agent-kit-sync hook entries in {path}. Only the Kiro CLI V3 engine reads that file; a V2 or V1 session, "
+                 "including a headless run without --v3, runs none of these hooks. Kiro has no child-agent start event, and alerts reach a session only at its start and on a prompt.")
+    wanted, unwritable = kiro_commands(layout, machine, index.hooks)
+    if unwritable:
+        problems.append(f"Kiro hooks for {', '.join(unwritable)} are not registered, because the path to Python or to agent-kit-sync holds a space or a shell character "
+                        "that cmd and PowerShell cannot both read, and Windows gives no short form of it. Install them under a path without one, then run agent-kit-sync repair.")
+    missing = [spec["trigger"] for spec in wanted.values() if spec["trigger"] not in mine]
+    if missing:
+        problems.append(f"{path} has no agent-kit-sync entry for {', '.join(missing)}. Run agent-kit-sync repair.")
+    found = kiro.version()
+    if found is None:
+        notes.append("The Kiro CLI version could not be read, so agent-kit-sync cannot say which hook features it has.")
+    else:
+        for minimum, effect in kiro.VERSION_LIMITS:
+            if found < minimum:
+                problems.append(f"Kiro CLI {'.'.join(map(str, found))} is older than {'.'.join(map(str, minimum))}, so {effect}.")
+        if found < kiro.SHARED_SKILLS_VERSION and "codex" in machine.apps:
+            problems.append(f"Kiro CLI {'.'.join(map(str, found))} is older than {'.'.join(map(str, kiro.SHARED_SKILLS_VERSION))}, so it does not read ~/.agents/skills, and skills that Codex gets do not reach it. Update Kiro.")
+    notes.extend(kiro_rules.size_warnings(home / "steering"))
+    notes.extend(_kiro_dropped_tools(layout, machine, index))
+    return notes, problems
+
+
+def _kiro_dropped_tools(layout: Layout, machine, index) -> List[str]:
+    """A line for each installed Kiro agent that lacks a tool its source names."""
+    from . import kiro_agents
+    from .model import load_inventory, load_local_modules
+    from .plan import values_for
+    notes = []
+    try:
+        modules = {m.name: m for m in list(load_inventory(layout.config).modules) + list(load_local_modules(layout))}
+    except Exception as error:  # noqa: BLE001 - doctor reports the config repo's problems elsewhere.
+        return [f"Kiro agents' tools were not checked: {error}"]
+    for entry in index.copies.values():
+        if entry.get("render_kind") != "agent-kiro":
+            continue
+        module = modules.get(entry["item_key"].split("/", 1)[0])
+        if module is None:
+            continue
+        source = read_or_none(module.root / entry["source_rel"])
+        if source is None:
+            continue
+        try:
+            dropped = kiro_agents.unmapped_tools(source.decode("utf-8"), values_for(layout, machine, module.name, "kiro", {}))
+        except Exception:  # noqa: BLE001 - such as a hook placeholder, which only a sync can fill in.
+            continue
+        if dropped:
+            notes.append(f"Kiro agent {entry['item_key']} does not get {', '.join(dropped)}, which Kiro has no tool selector for. A kiro.tools line in its file sets the list.")
+    return notes
 
 
 def _snake(event: str) -> str:
@@ -652,9 +726,12 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
         registered["claude"] = _registered(_json(machine.app_homes["claude"] / "settings.json"), layout)
     if "codex" in machine.apps:
         registered["codex"] = _registered(_json(machine.app_homes["codex"] / "hooks.json"), layout)
+    if "kiro" in machine.apps:
+        from . import kiro
+        registered["kiro"] = kiro.registered(_json(kiro.hooks_path(machine.app_homes["kiro"])), layout.launcher)
     if "antigravity" in machine.apps:
         registered["antigravity"] = _antigravity_registered(_json(antigravity_plugin_dir(machine.app_homes["antigravity"]) / "hooks.json"), layout)
-    names = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity"}
+    names = {"claude": "Claude Code", "codex": "Codex", "antigravity": "Antigravity", "kiro": "Kiro"}
     try:
         failure_path = layout.state / "startup-error.txt"
         failure = read_or_none(failure_path) if failure_path.is_file() else None
@@ -690,6 +767,10 @@ def scoped_report(layout: Layout, machine, index, decisions=None):
         notes.append("Antigravity gets its copies at SessionStart through the plugin's hooks. That route has been checked only against a saved startup request and response, not a real session, and the dispatcher has no child-agent start event for it.")
         if "SessionStart" not in registered.get("antigravity", []):
             problems.append("Antigravity's plugin has no agent-kit-sync SessionStart entry, so sections for named repositories do not reach it. Run agent-kit-sync repair.")
+    if "kiro" in apps:
+        notes.append("Kiro gets its copies at SessionStart, which only the CLI V3 engine runs. No real session has confirmed delivery, Kiro has no child-agent start event, and text over 3,000 characters is given as a list of copies to read.")
+        if "SessionStart" not in registered.get("kiro", []):
+            problems.append("Kiro has no agent-kit-sync SessionStart entry, so sections for named repositories do not reach it. Run agent-kit-sync repair.")
     for entry in entries:
         path = Path(entry["path"])
         base = layout.project_sections
@@ -948,6 +1029,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.index.save()
             unregister(layout, machine)
             engine.write_antigravity_plugin(plan, everything_removed=True)
+            engine.write_kiro_steering(plan, everything_removed=True)
             from .setup import restore_registrations
             restore_registrations(layout)
     except LockBusy:

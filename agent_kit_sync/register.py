@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from . import kiro
 from .dispatch import APP_EVENTS, WRITE_TOOLS, matcher_for
 from .fsutil import ChangedUnderneath, atomic_write, read_or_none, remove_file, sha256
 from .model import Machine
@@ -378,6 +379,23 @@ def desired_entries(layout: Layout, machine: Machine, app: str, hooks: List[dict
     return result
 
 
+def _kiro_hooks_path(machine: Machine) -> Path:
+    return kiro.hooks_path(machine.app_homes.get("kiro") or default_app_home("kiro"))
+
+
+def kiro_commands(layout: Layout, machine: Machine, hooks: List[dict]) -> Tuple[Dict[str, dict], List[str]]:
+    """(the Kiro hook for each event, the events whose command cannot be written for Windows' shells)."""
+    commands, unwritable = {}, []
+    for event, spec in needed(hooks, "kiro").items():
+        command = kiro.shell_command(command_parts(layout, machine, "kiro", event), os_name() == "windows")
+        if command is None:
+            unwritable.append(event)
+            continue
+        commands[event] = {"trigger": APP_EVENTS["kiro"][event], "matcher": spec["matcher"] if event in ("pre_tool_use", "post_tool_use") else None,
+                           "command": command, "timeout": max(60, spec.get("seconds", 0) + 5)}
+    return commands, unwritable
+
+
 def register(layout: Layout, machine: Machine, hooks: List[dict]) -> Dict[str, bool]:
     """Write the dispatcher entries for each app. Returns which apps' files changed."""
     changed = {}
@@ -396,6 +414,11 @@ def register(layout: Layout, machine: Machine, hooks: List[dict]) -> Dict[str, b
         _rmdir_if_empty(plugin_dir)
     else:
         _rmdir_if_empty(plugin_dir)
+    kiro_path = _kiro_hooks_path(machine)
+    if "kiro" in machine.apps:
+        changed["kiro"] = kiro.update_hooks_file(kiro_path, layout.launcher, kiro.entries(kiro_commands(layout, machine, hooks)[0]))
+    elif kiro_path.exists():
+        changed["kiro"] = kiro.update_hooks_file(kiro_path, layout.launcher, [])
     return changed
 
 
@@ -412,4 +435,7 @@ def unregister(layout: Layout, machine: Machine) -> Dict[str, bool]:
         changed["antigravity"] = update_antigravity_file(ag_path, layout, {})
     if "antigravity" in machine.apps:
         _rmdir_if_empty(plugin_dir)
+    kiro_path = _kiro_hooks_path(machine)
+    if kiro_path.exists():
+        changed["kiro"] = kiro.update_hooks_file(kiro_path, layout.launcher, [])
     return changed

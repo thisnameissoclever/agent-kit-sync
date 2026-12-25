@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import gitops, project_scope, render
+from . import kiro_agents
 from .mcp_sync import MCP_APPS, McpSpec
 from .model import Inventory, Item, Machine, Module, module_applies
 from .paths import Layout, antigravity_plugin_dir, os_name
@@ -38,7 +39,7 @@ class Copy:
     source_rel: str          # source file, relative to the module folder
     data: bytes              # rendered bytes
     executable: bool
-    render_kind: str         # copy, text, agent-md, agent-codex
+    render_kind: str         # copy, text, agent-md, agent-codex, agent-kiro
     code: bool
     local: bool              # from a local module, which never syncs
     fixed_place: bool = False  # a file kept at a fixed place under the projects folder, not under installed/
@@ -127,6 +128,7 @@ class Plan:
     unread: Dict[str, gitops.GitReadError] = field(default_factory=dict)   # failed modules Git could not read a file of
     cursor_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Cursor
     antigravity_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Antigravity
+    kiro_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Kiro
     scoped: List[ScopedDecision] = field(default_factory=list)   # one per scoped section planned, installed or not
     scope: Optional[project_scope.Assessment] = None   # what this plan relied on for the repositories scoped sections name
 
@@ -143,6 +145,7 @@ class Plan:
         self.mcp_servers = [m for m in self.mcp_servers if m.module != name]
         self.cursor_blocks = [b for b in self.cursor_blocks if b[0] != name]
         self.antigravity_blocks = [b for b in self.antigravity_blocks if b[0] != name]
+        self.kiro_blocks = [b for b in self.kiro_blocks if b[0] != name]
         self.scoped = [d for d in self.scoped if d.module != name]
         if name not in self.failed:
             self.failed.append(name)
@@ -452,8 +455,13 @@ def item_templates(item) -> List[str]:
     return [f"{base}/{rel}" for rel in listed] if isinstance(listed, list) else []
 
 
-def skill_dest(machine: Machine, app: str, name: str) -> Optional[Path]:
+def skill_dest(machine: Machine, app: str, name: str, apps: Optional[List[str]] = None) -> Optional[Path]:
+    """`apps` are the apps this item installs to on this machine."""
     homes = machine.app_homes
+    if app == "kiro":
+        if "codex" in (machine.apps if apps is None else apps):
+            return None  # Kiro CLI 3.7.1 and later reads Codex's skill folder, ~/.agents/skills.
+        return homes["kiro"] / "skills" / name
     if app == "claude":
         return homes["claude"] / "skills" / name
     if app == "codex":
@@ -477,6 +485,8 @@ def agent_dest(machine: Machine, app: str, name: str) -> Optional[Path]:
         return homes["cursor"] / "agents" / f"{name}.md"
     if app == "antigravity":
         return antigravity_plugin_dir(homes["antigravity"]) / "agents" / f"{name}.md"
+    if app == "kiro":
+        return homes["kiro"] / "agents" / f"{name}.json"  # Kiro CLI 3.8.1 lists JSON agents and ignores Markdown ones.
     return None
 
 
@@ -581,13 +591,13 @@ class Planner:
             if reason is not None:
                 plan.skipped[module.name] = reason
                 continue
-            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.vault_files), len(plan.mcp_servers), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped))
+            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.vault_files), len(plan.mcp_servers), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped), len(plan.kiro_blocks))
             try:
                 self._module(plan, module, order)
             except (render.RenderError, gitops.GitError, OSError, ValueError, UnicodeDecodeError) as error:
                 # Drop whatever this module planned, so the engine keeps its previous copies. A file of a
                 # pinned or held version that Git could not read fails the module with Git's own error.
-                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.vault_files[before[4]:], plan.mcp_servers[before[5]:], plan.cursor_blocks[before[6]:], plan.antigravity_blocks[before[7]:], plan.scoped[before[8]:]
+                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.vault_files[before[4]:], plan.mcp_servers[before[5]:], plan.cursor_blocks[before[6]:], plan.antigravity_blocks[before[7]:], plan.scoped[before[8]:], plan.kiro_blocks[before[9]:]
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)
                 plan.skipped[module.name] = f"error: {error}"
@@ -663,7 +673,7 @@ class Planner:
             return
         prepend, append, replace = self._local_text(module.name, item.name)
         for app in apps:
-            if app not in ("cursor", "antigravity") and app not in INSTRUCTION_FILES:
+            if app not in ("cursor", "antigravity", "kiro") and app not in INSTRUCTION_FILES:
                 continue
             rel = dict(item.data.get("variants", {})).get(app, item.data["file"])
             raw = replace if replace is not None else tree.read(rel)
@@ -679,6 +689,9 @@ class Planner:
             elif app == "antigravity":
                 # Antigravity reads plugin rule files, written as output only; see antigravity_rules.
                 plan.antigravity_blocks.append((module.name, item.name, text))
+            elif app == "kiro":
+                # Kiro reads steering files, written as output only; see kiro_rules.
+                plan.kiro_blocks.append((module.name, item.name, text))
             else:
                 plan.sections.append(SectionBlock(app, item.key, module.name, item.name, rel, text, module.local))
 
@@ -699,7 +712,7 @@ class Planner:
         prepend, append, replace = self._local_text(module.name, item.name)
         from .sections import with_local
         texts: Dict[str, Tuple[str, str]] = {}
-        routes = scoped_routes(self.machine, [app for app in apps if app in INSTRUCTION_FILES or app in ("cursor", "antigravity")])
+        routes = scoped_routes(self.machine, [app for app in apps if app in INSTRUCTION_FILES or app in ("cursor", "antigravity", "kiro")])
         for profile, app in routes:
             if app not in texts:
                 rel = dict(item.data.get("variants", {})).get(app, item.data["file"])
@@ -728,7 +741,7 @@ class Planner:
         elif item.key in self.project_skill_keys:
             return
         else:
-            destinations = [(app, None, skill_dest(self.machine, app, item.name)) for app in apps]
+            destinations = [(app, None, skill_dest(self.machine, app, item.name, apps)) for app in apps]
         for app, root, dest in destinations:
             if dest is None:
                 continue
@@ -764,9 +777,11 @@ class Planner:
             values = self._values(module, app)
             if app == "codex":
                 data, kind = render.render_agent_codex(source, values), "agent-codex"
+            elif app == "kiro":
+                data, kind = kiro_agents.render_agent_kiro(source, values), "agent-kiro"
             else:
                 data, kind = render.render_agent_md(source, app, values).text, "agent-md"
-            if app != "codex":
+            if app not in ("codex", "kiro"):
                 encoded, local = self._overridden(module, item, data.encode("utf-8"), True)
                 if local:
                     data, kind = encoded.decode("utf-8"), "override-" + local + "-" + kind
@@ -874,6 +889,8 @@ class Planner:
 
     def _mcp_server(self, plan: Plan, module: Module, item: Item) -> None:
         apps = [a for a in item.data.get("apps", MCP_APPS) if a in MCP_APPS]
+        if "apps" not in item.data and "kiro" not in module.apps:
+            apps.remove("kiro")  # A module that names its apps without Kiro installs nothing into it.
         plan.mcp_servers.append(McpSpec(
             name=item.name,
             item_key=item.key,

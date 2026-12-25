@@ -1,0 +1,205 @@
+"""Kiro's copy of a subagent definition: a JSON agent file, and carrying an edit of it back.
+
+Kiro accepts Markdown and JSON agent files, but Kiro CLI 3.8.1 lists only JSON ones, so
+agent-kit-sync writes JSON with name, description, prompt, tools, and, only when the source
+sets kiro.model, model. It never writes permissions or anything else that approves a tool
+ahead of time. See https://kiro.dev/docs/custom-agents/configuration-reference.md.
+
+Kiro agents keep Kiro's default resources (steering files, skills, and AGENTS.md), so no
+`resources` entry is written; declaring `file://` resources would replace the parent's
+resources when the agent runs as a subagent.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Dict, List, Optional, Tuple
+
+from .render import (ONLY_END, ONLY_START, RenderError, Values, carry_back_text, front_entries,
+                     render_text, split_frontmatter, substitute, yaml_quote, yaml_scalar, FRONT_KEY)
+
+# Claude Code's tool names and the Kiro tool selector that covers each one.
+SELECTORS = {
+    "Read": "read", "Grep": "read", "Glob": "read",
+    "Write": "write", "Edit": "write", "MultiEdit": "write", "NotebookEdit": "write",
+    "Bash": "shell", "PowerShell": "shell",
+    "WebFetch": "web", "WebSearch": "web",
+    "Agent": "subagent", "Task": "subagent",
+}
+# The documented selector for every built-in tool, written when the source names no tools.
+ALL_BUILTIN = "@builtin"
+CATEGORIES = ("read", "write", "shell", "web", "subagent")
+# The JSON keys an edited copy can change and have carried back.
+KEYS = ("name", "description", "prompt", "tools", "model")
+OWN_FIELDS = ("kiro.tools", "kiro.model")
+
+
+def _fields(source: str, values: Values) -> Tuple[Dict[str, object], str, int]:
+    """The header fields this copy is built from, the rendered body, and the body's first source line."""
+    lines = source.splitlines(keepends=True)
+    _, start, end = split_frontmatter(source)
+    fields: Dict[str, object] = {}
+    if start < 0:
+        return fields, render_text(source, values).text, 0
+    if any(ONLY_START.match(line) or ONLY_END.match(line) for line in lines[start:end + 1]):
+        raise RenderError("a {{kit.only}} block is in the header block; write a field for one app with its name in front, such as kiro.tools")
+    for key, first, after in front_entries(lines, start, end):
+        if key.startswith("kiro.") and key not in OWN_FIELDS:
+            raise RenderError(f"agent-kit-sync writes only kiro.tools and kiro.model to a Kiro agent, not {key}")
+        if key in ("name", "description", "claude.tools", "tools", "claude.disallowedTools", "disallowedTools") or key in OWN_FIELDS:
+            first_value = substitute(FRONT_KEY.match(lines[first]).group(2), values, header=True).strip()
+            more = [substitute(line, values, header=True).rstrip("\r\n") for line in lines[first + 1:after]]
+            more = [line for line in more if line.strip() and not line.lstrip().startswith("#")]
+            if key.endswith("ools"):
+                fields[key] = _names(first_value, more, key)
+            else:
+                fields[key] = _scalar(first_value, more)
+    return fields, render_text("".join(lines[end + 1:]), values, end + 1).text, end + 1
+
+
+def _scalar(first: str, more: List[str]):
+    """A header value written on one line, as a | or > block, or continued on indented lines."""
+    if not more:
+        return yaml_scalar(first)
+    if first[:1] in ("|", ">"):
+        indent = min(len(line) - len(line.lstrip()) for line in more)
+        return ("\n" if first[0] == "|" else " ").join(line[indent:].rstrip() for line in more)
+    return yaml_scalar(" ".join([first] + [line.strip() for line in more]).strip())
+
+
+def _names(first: str, more: List[str], key: str) -> List[str]:
+    """A list of tool names: `a, b`, `["a", "b"]`, or one `- a` line each."""
+    if more:
+        if first or not all(line.lstrip().startswith("- ") for line in more):
+            raise RenderError(f"field {key} must be a comma-separated list, a [list], or one - item per line")
+        items = [line.lstrip()[2:] for line in more]
+    else:
+        text = first[1:-1] if first.startswith("[") and first.endswith("]") else first
+        # A comma inside parentheses, as in Bash(git add:*, git commit:*), does not separate two names.
+        items = re.split(r",(?![^()]*\))", text)
+    return [str(yaml_scalar(item)).strip() for item in items if item.strip()]
+
+
+def _selector(name: str) -> Optional[str]:
+    if name == "*":
+        return "*"
+    if name.startswith("mcp__"):
+        server, _, tool = name[len("mcp__"):].partition("__")
+        return "@" + server + ("/" + tool if tool and tool != "*" else "")
+    return SELECTORS.get(name)
+
+
+def _source_tools(fields: Dict[str, object]) -> Optional[List[str]]:
+    for key in ("claude.tools", "tools"):
+        if key in fields:
+            return fields[key]
+    return None
+
+
+def _disallowed(fields: Dict[str, object]) -> List[str]:
+    return list(fields.get("claude.disallowedTools", fields.get("disallowedTools", [])))
+
+
+def _tools(fields: Dict[str, object]) -> List[str]:
+    """The agent's tools list. A disallowed tool takes its whole Kiro selector out of the list, which can
+    only narrow what the agent may do; a list works on both engines, as excludedTools would not."""
+    if "kiro.tools" in fields:
+        return list(fields["kiro.tools"])
+    named = _source_tools(fields)
+    denied = [_selector(name.partition("(")[0]) for name in _disallowed(fields)]
+    if named is None:
+        if not denied:
+            return [ALL_BUILTIN]
+        return [category for category in CATEGORIES if category not in denied]
+    tools = []
+    for name in named:
+        # A scoped rule such as Bash(git:*) would widen to every command, so it maps to nothing.
+        selector = _selector(name)
+        if selector and selector not in tools and not any(d and (d == selector or d.startswith(selector + "/")) for d in denied):
+            tools.append(selector)
+    return tools
+
+
+def unmapped_tools(source: str, values: Values) -> List[str]:
+    """The tool names the source lists that the Kiro agent does not get, because Kiro has no selector for them."""
+    fields = _fields(source, values)[0]
+    if "kiro.tools" in fields:
+        return []
+    return [name for name in (_source_tools(fields) or []) if _selector(name) is None]
+
+
+def render_agent_kiro(source: str, values: Values) -> str:
+    fields, body, _line = _fields(source, values)
+    if "name" not in fields:
+        raise RenderError("a subagent definition needs a name field")
+    agent: Dict[str, object] = {"name": str(fields["name"])}
+    if "description" in fields:
+        agent["description"] = str(fields["description"])
+    agent["prompt"] = body
+    agent["tools"] = _tools(fields)
+    if "kiro.model" in fields:
+        agent["model"] = str(fields["kiro.model"])
+    return json.dumps(agent, indent=2, ensure_ascii=False) + "\n"
+
+
+def _parsed(text: str) -> dict:
+    try:
+        data = json.loads(text)
+    except ValueError as error:
+        raise RenderError(f"the edited Kiro agent file is not valid JSON: {error}") from None
+    if not isinstance(data, dict):
+        raise RenderError("the edited Kiro agent file is not a JSON object")
+    return data
+
+
+def carry_back_agent_kiro(source: str, old_render: str, edited: str, values: Values) -> str:
+    """Map an edit of the Kiro JSON copy back to the Markdown source."""
+    new, old = _parsed(edited), _parsed(old_render)
+    if old != json.loads(render_agent_kiro(source, values)):
+        raise RenderError("the subagent definition changed since this copy was written")
+    lines = source.splitlines(keepends=True)
+    _, start, end = split_frontmatter(source)
+    if start < 0:
+        raise RenderError("a subagent definition needs a --- header block")
+    ranges = {key: (first, after) for key, first, after in front_entries(lines, start, end)}
+    replaced: Dict[int, Tuple[int, str]] = {}
+    additions: List[str] = []
+    for key in sorted(set(old) | set(new)):
+        if key == "prompt" or old.get(key) == new.get(key):
+            continue
+        if key not in KEYS:
+            raise RenderError(f"the Kiro field {key} has no place in the module's file; make this change there, or remove it")
+        source_key = {"tools": "kiro.tools", "model": "kiro.model"}.get(key, key)
+        value = new.get(key)
+        if value is None:
+            if key == "name" or source_key not in ranges:
+                raise RenderError(f"the Kiro field {key} cannot be removed here; make this change in the module's file")
+            line = ""
+        elif key == "tools":
+            if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+                raise RenderError("the Kiro field tools must be a list of names")
+            line = f"{source_key}: {json.dumps(value)}\n"
+        elif isinstance(value, str) and "\n" not in value:
+            line = f"{source_key}: {yaml_quote(value)}\n"
+        else:
+            raise RenderError(f"the Kiro field {key} must be one line of text")
+        if source_key in ranges:
+            first, after = ranges[source_key]
+            replaced[first] = (after, line)
+        else:
+            additions.append(line)
+    header: List[str] = []
+    number = 0
+    while number < end:
+        if number in replaced:
+            after, line = replaced[number]
+            header.append(line)
+            number = after
+        else:
+            header.append(lines[number])
+            number += 1
+    old_body, new_body = str(old.get("prompt", "")), str(new.get("prompt", ""))
+    source_body = "".join(lines[end + 1:])
+    body = source_body if old_body == new_body else carry_back_text(source_body, old_body, new_body, values, end + 1)
+    return "".join(header + additions) + lines[end] + body

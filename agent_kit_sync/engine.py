@@ -12,7 +12,7 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
-from . import checks, gitops, project_scope, project_skills, render, sections, settings, toml, tomledit
+from . import checks, gitops, kiro_agents, project_scope, project_skills, render, sections, settings, toml, tomledit
 from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, inside_without_links, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
 from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module, module_applies
 from .paths import Layout, antigravity_plugin_dir, default_app_home
@@ -936,9 +936,10 @@ class Engine:
         self.alerts.raise_(f"edit-conflict:{item_key}", f"agent-kit-sync saved text of {item_key} that it could not tell from an edit. {summary}", "agent-kit-sync held", waiting=True)
 
     def _rule_folders(self) -> Dict[str, Path]:
-        """The folders of Cursor's and Antigravity's rule files, for the apps this machine has."""
+        """The folders of Cursor's, Antigravity's, and Kiro's rule files, for the apps this machine has."""
         folders = {"cursor": Path.home() / ".cursor" / "rules",   # The folder Cursor reads; it has no setting to move it.
-                   "antigravity": antigravity_plugin_dir(self.machine.app_homes.get("antigravity") or default_app_home("antigravity")) / "rules"}
+                   "antigravity": antigravity_plugin_dir(self.machine.app_homes.get("antigravity") or default_app_home("antigravity")) / "rules",
+                   "kiro": (self.machine.app_homes.get("kiro") or default_app_home("kiro")) / "steering"}
         return {app: folder for app, folder in folders.items() if app in self.machine.apps}
 
     def _rule_files_present(self, present: Dict[str, Set[str]]) -> None:
@@ -947,7 +948,7 @@ class Engine:
         counts as a copy that still has its section."""
         from . import antigravity_rules, cursor_rules
         for app, folder in self._rule_folders().items():
-            for module, item in (cursor_rules if app == "cursor" else antigravity_rules).owners(folder):
+            for module, item in (cursor_rules if app == "cursor" else antigravity_rules).owners(folder):   # Kiro's files carry the same names and markers.
                 present.setdefault(f"{module}/{item}", set()).add(app)
 
     def _new_skill_files(self, modules: Dict[str, Module]) -> List[LocalChange]:
@@ -1299,6 +1300,13 @@ class Engine:
             again = render.render_text(text, values).text.encode("utf-8")
         elif kind == "agent-md":
             again = render.render_agent_md(text, change.app, values).text.encode("utf-8")
+        elif kind == "agent-kiro":
+            again = kiro_agents.render_agent_kiro(text, values).encode("utf-8")
+            try:
+                if json.loads(again.decode("utf-8")) == json.loads(change.new.decode("utf-8")):
+                    again = change.new  # Same values; formatting differences in JSON do not matter.
+            except ValueError:
+                raise render.RenderError("the edited Kiro agent file is not valid JSON") from None
         else:
             again = render.render_agent_codex(text, values).encode("utf-8")
             if toml.loads(again.decode("utf-8")) == toml.loads(change.new.decode("utf-8")):
@@ -1319,13 +1327,15 @@ class Engine:
                     render.render_text(text, values, header=header)
                 elif app == "codex":
                     render.render_agent_codex(text, values)
+                elif app == "kiro":
+                    kiro_agents.render_agent_kiro(text, values)
                 else:
                     render.render_agent_md(text, app, values)
             except render.RenderError as error:
                 raise render.RenderError(f"after this edit, the {self._app_label(app)} copy cannot be written: {error}") from None
 
     def _app_label(self, app: str) -> str:
-        return {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "antigravity": "Antigravity", "kit": "hook"}.get(app, app)
+        return {"claude": "Claude Code", "codex": "Codex", "cursor": "Cursor", "antigravity": "Antigravity", "kiro": "Kiro", "kit": "hook"}.get(app, app)
 
     def _executable_for(self, changes: List[LocalChange], source_rel: str) -> Optional[bool]:
         from .fsutil import is_executable
@@ -1401,6 +1411,8 @@ class Engine:
             carry = lambda text: render.carry_back_agent_md(text, change.app, old_render.decode("utf-8"), edited, values)
         elif kind == "agent-codex":
             carry = lambda text: render.carry_back_agent_codex(text, old_render.decode("utf-8"), edited, values)
+        elif kind == "agent-kiro":
+            carry = lambda text: kiro_agents.carry_back_agent_kiro(text, old_render.decode("utf-8"), edited, values)
         else:
             raise render.RenderError(f"unknown copy kind {kind}")
         return self._carry_onto(module, item, found, source_rel, source, carry)
@@ -2995,7 +3007,7 @@ class Engine:
             outputs[("copy", copy.key)] = (copy.item, copy.code)
         for block in plan.sections:
             outputs[("section", block.app, block.key)] = (block.item, False)
-        for app, blocks in (("cursor", plan.cursor_blocks), ("antigravity", plan.antigravity_blocks)):
+        for app, blocks in (("cursor", plan.cursor_blocks), ("antigravity", plan.antigravity_blocks), ("kiro", plan.kiro_blocks)):
             for _module, item, _text in blocks:
                 outputs[(app, item)] = (item, False)
         for write in plan.settings:
@@ -3197,6 +3209,10 @@ class Engine:
             data = items[(module, item)].data if (module, item) in items else {}
             relative = data.get("variants", {}).get("antigravity", data.get("file", "module.toml"))
             texts.append((module, text, origin(module, item, "antigravity", relative, True)))
+        for module, item, text in plan.kiro_blocks:
+            data = items[(module, item)].data if (module, item) in items else {}
+            relative = data.get("variants", {}).get("kiro", data.get("file", "module.toml"))
+            texts.append((module, text, origin(module, item, "kiro", relative, True)))
         for write in plan.settings:
             module, item = write.item_key.split("/", 1)
             texts.append((module, json.dumps(write.value, ensure_ascii=False), origin(module, item, write.app, "module.toml"), False))
@@ -3295,6 +3311,7 @@ class Engine:
         self.index.save()
         self.write_cursor_rules(plan)
         self.write_antigravity_plugin(plan)
+        self.write_kiro_steering(plan)
         self._write_settings(plan)
         self._sync_vault_and_mcp(plan, effective, trees, incoming=incoming)
         self.index.save()
@@ -4083,6 +4100,35 @@ class Engine:
             self._alert_list("antigravity-rule-edited", outcome.backed_up, "Antigravity's rule files are written by agent-kit-sync and never carried back, so edits in them were replaced. Make the change in CLAUDE.md, AGENTS.md, or the installed file instead. The edited files were saved as: {listed}")
         else:
             self._close_edited_notice("antigravity-rule-edited")
+
+    def write_kiro_steering(self, plan: Plan, everything_removed: bool = False) -> None:
+        """Write Kiro's steering files from the sections meant for Kiro. They are output only, like
+        Cursor's and Antigravity's rule files, and a problem with them never stops the run."""
+        try:
+            self._write_kiro_steering(plan, everything_removed)
+        except Exception as error:  # noqa: BLE001 - Kiro's output must never stop a sync.
+            self.alerts.raise_("kiro-steering", f"agent-kit-sync could not write Kiro's steering files: {error}", "agent-kit-sync status")
+
+    def _write_kiro_steering(self, plan: Plan, everything_removed: bool) -> None:
+        from . import kiro_rules
+        from .cursor_rules import Outcome
+        folder = (self.machine.app_homes.get("kiro") or default_app_home("kiro")) / "steering"
+        backups = self.layout.state / "backups" / "kiro-steering"
+        leaving = "kiro" not in self.machine.apps or everything_removed
+        blocks = [] if leaving else [b for b in plan.kiro_blocks if not self.frozen(f"{b[0]}/{b[1]}")]
+        planned = kiro_rules.plan_rules(blocks, {} if leaving else self._support_files(plan))
+        failed = set() if leaving else set(plan.failed)
+        owned = kiro_rules.owners(folder)
+        keep = set() if leaving else {(module, item) for module, item in owned if module in failed or self.frozen(f"{module}/{item}")}
+        # With nothing to write or remove, the folder, which may be the user's own, is left alone.
+        outcome = kiro_rules.write_rules(folder, planned.rules, keep, backups) if planned.rules or owned else Outcome()
+        self._alert_list("kiro-steering-import", planned.unmatched + planned.unreadable, "Kiro steering files do not follow @path lines, and these lines in synced sections name no file agent-kit-sync installs as text, so Kiro gets the bare line: {listed}. Install the file with a [[files]] item, or write its text into the section.")
+        self._alert_list("kiro-steering-foreign", outcome.foreign, "agent-kit-sync did not write these Kiro steering files, because a file it did not write is at the same name: {listed}. Rename the file, then run agent-kit-sync sync.")
+        self._alert_list("kiro-steering", outcome.errors, "agent-kit-sync could not write or remove some of Kiro's steering files: {listed}")
+        if outcome.backed_up:
+            self._alert_list("kiro-steering-edited", outcome.backed_up, "Kiro's steering files are written by agent-kit-sync and never carried back, so edits in them were replaced or removed. Make the change in CLAUDE.md, AGENTS.md, or the installed file instead. The edited files were saved as: {listed}")
+        else:
+            self._close_edited_notice("kiro-steering-edited")
 
     def _support_files(self, plan: Plan) -> Dict[str, bytes]:
         support = {str(copy.path): copy.data for copy in plan.copies if copy.app == "kit" and copy.kind == "file"}

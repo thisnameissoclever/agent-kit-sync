@@ -17,7 +17,7 @@ from .paths import APPS
 
 PLACEHOLDER = re.compile(r"\{\{kit\.([a-z]+)(?: ([^{}\n]+?))?\}\}")
 PATH_NAMES = ("projects", "worktrees", "module", "home")
-APP_PREFIXES = ("claude.", "codex.", "cursor.", "antigravity.")
+APP_PREFIXES = ("claude.", "codex.", "cursor.", "antigravity.", "kiro.")
 FRONT_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$")
 SHARED_AGENT_KEYS = ("name", "description")
 ONLY_START = re.compile(r"^\s*\{\{kit\.only(?: ([^{}\n]*))?\}\}\s*$")

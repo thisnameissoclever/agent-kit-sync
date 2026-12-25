@@ -101,7 +101,7 @@ def destinations(machine, apps, repositories, name):
         if not _origin(main.root, allowed):
             continue
         for app in apps:
-            folder = ".claude" if app == "claude" else ".agents" if app in ("codex", "cursor", "antigravity") else None
+            folder = ".claude" if app == "claude" else ".agents" if app in ("codex", "cursor", "antigravity", "kiro") else None
             if folder is None:
                 continue
             dest = main.root / folder / "skills" / name

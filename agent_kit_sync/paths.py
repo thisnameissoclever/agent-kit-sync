@@ -8,14 +8,15 @@ import sys
 from pathlib import Path
 
 KIT_DIR_NAME = ".agent-kit-sync"
-APPS = ("claude", "codex", "cursor", "antigravity")
-SUPPORTED_APPS = ("claude", "codex", "cursor", "antigravity")
+APPS = ("claude", "codex", "cursor", "antigravity", "kiro")
+SUPPORTED_APPS = ("claude", "codex", "cursor", "antigravity", "kiro")
 ANTIGRAVITY_PLUGIN_NAME = "agent-kit-sync"
 PROGRAMS = {
     "claude": ("claude",),
     "codex": ("codex",),
     "cursor": ("cursor", "cursor-agent"),
     "antigravity": ("antigravity", "agy"),
+    "kiro": ("kiro-cli", "kiro"),
 }
 
 
@@ -48,7 +49,20 @@ def default_app_home(app: str) -> Path:
         return home / ".cursor"
     if app == "antigravity":
         return home / ".gemini"
+    if app == "kiro":
+        return _kiro_home(home)
     raise ValueError(f"unknown app {app!r}")
+
+
+def _kiro_home(home: Path) -> Path:
+    """`KIRO_HOME` when Kiro would use it, else ~/.kiro. Kiro falls back to ~/.kiro for a relative path,
+    a filesystem root, the home folder, or one of its ancestors (https://kiro.dev/docs/reference/settings/)."""
+    value = os.environ.get("KIRO_HOME")
+    if value:
+        path = Path(value)
+        if path.is_absolute() and path != Path(path.anchor) and path != home and path not in home.parents:
+            return path
+    return home / ".kiro"
 
 
 def detect_apps() -> dict:

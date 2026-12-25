@@ -274,6 +274,13 @@ def cmd_status(args, layout: Layout) -> int:
         if plugin_dir.is_dir() or rules_dir.is_dir():
             count = sum(1 for child in rules_dir.iterdir() if child.is_file()) if rules_dir.is_dir() else 0
             say(f"{plugin_dir}: {count} rule file(s)")
+    if "kiro" in engine.machine.apps:
+        steering = engine.machine.app_homes["kiro"] / "steering"
+        if steering.is_dir():
+            say(f"{steering}: {sum(1 for child in steering.glob('agent-kit-sync--*.md'))} steering file(s)")
+    from .commands import unlisted_apps
+    for line in unlisted_apps(engine.machine):
+        say(line)
     held = Held(layout).all()
     alerts = Alerts(layout).open()
     if held:
@@ -308,6 +315,8 @@ def _unsynced(engine) -> List[str]:
         ag_home = machine.app_homes["antigravity"]
         plugin_dir = antigravity_plugin_dir(ag_home)
         folders += [plugin_dir / "skills", plugin_dir / "agents", ag_home / "config" / "skills", ag_home / "config" / "agents"]
+    if "kiro" in machine.apps:
+        folders += [machine.app_homes["kiro"] / "skills", machine.app_homes["kiro"] / "agents"]
     for folder in folders:
         if not folder.is_dir():
             continue

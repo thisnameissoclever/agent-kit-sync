@@ -27,7 +27,7 @@ engine_module.CHECKOUT_SETTLE_SECONDS = 0
 HOME_VARS = (
     "HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "ANTIGRAVITY_GEMINI_DIR",
     "AGENT_KIT_SYNC_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME",
-    "T3CODE_HOME", "AGENT_KIT_SYNC_KEYCHAIN_BACKEND", "AGENT_KIT_SYNC_KEYCHAIN_FILE", "AGENT_KIT_SYNC_VAULT_PASSPHRASE",
+    "T3CODE_HOME", "KIRO_HOME", "AGENT_KIT_SYNC_KEYCHAIN_BACKEND", "AGENT_KIT_SYNC_KEYCHAIN_FILE", "AGENT_KIT_SYNC_VAULT_PASSPHRASE",
 )
 IDENTITY = {"name": "Test Person", "email": "test@example.com"}
 
@@ -82,7 +82,7 @@ class Machine:
         self.layout = Layout(self.home / ".agent-kit-sync")
         self.layout.root.mkdir()
         for app in apps:
-            folder = {"claude": ".claude", "codex": ".codex", "cursor": ".cursor", "antigravity": ".gemini"}[app]
+            folder = {"claude": ".claude", "codex": ".codex", "cursor": ".cursor", "antigravity": ".gemini", "kiro": ".kiro"}[app]
             (self.home / folder).mkdir()
             if app == "antigravity":
                 (self.home / folder / "antigravity").mkdir()

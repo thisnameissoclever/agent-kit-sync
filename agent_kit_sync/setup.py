@@ -146,7 +146,7 @@ def scan_machine() -> dict:
         agents = (home / "config" / "agents") if app == "antigravity" else (home / "agents")
         if agents.is_dir():
             for child in sorted(agents.iterdir()):
-                if child.suffix in (".md", ".toml") and child.is_file():
+                if child.suffix in ((".json", ".md") if app == "kiro" else (".md", ".toml")) and child.is_file():
                     found["agents"].append({"app": app, "name": child.stem, "path": str(child)})
         if app == "antigravity":
             path = home / "config" / "hooks.json"
@@ -166,6 +166,18 @@ def scan_machine() -> dict:
                                     found["hooks"].append({"app": app, "file": str(path), "event": event, "matcher": item.get("matcher"), "command": handler.get("command"), "args": handler.get("args"), "timeout": handler.get("timeout"), "name": hook_name, "position": idx})
                         else:
                             found["hooks"].append({"app": app, "file": str(path), "event": event, "matcher": None, "command": item.get("command"), "args": item.get("args"), "timeout": item.get("timeout"), "name": hook_name, "position": idx})
+        elif app == "kiro":
+            for path in sorted((home / "hooks").glob("*.json")):
+                listed = read_json(path).get("hooks")
+                for position, item in enumerate(listed if isinstance(listed, list) else []):
+                    action = item.get("action") if isinstance(item, dict) else None
+                    if isinstance(action, dict) and action.get("type") == "command":
+                        found["hooks"].append({"app": app, "file": str(path), "event": item.get("trigger"), "matcher": item.get("matcher"), "command": action.get("command"), "args": None, "timeout": item.get("timeout"), "name": item.get("name"), "position": position})
+            for path in sorted((home / "steering").glob("*.md")):
+                if not path.name.startswith("agent-kit-sync--") and path.is_file():
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    headings = [m.group(2) for m in re.finditer(r"^(#{1,3})\s+(.*?)\s*$", text, re.M)]
+                    found["instructions"].append({"app": app, "path": str(path), "bytes": len(text.encode("utf-8")), "headings": headings})
         else:
             for settings_name in ("settings.json", "hooks.json"):
                 path = home / settings_name
@@ -381,7 +393,18 @@ def remove_registrations(layout: Layout, entries: List[dict]) -> List[str]:
         previous = json.loads(record.read_text(encoding="utf-8")) if record.exists() else []
         previous += [{"file": str(path), "event": e["event"], "command": e["command"]} for e in wanted]
         data = json.loads(raw.decode("utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("hooks"), dict):
+        if isinstance(data, dict) and isinstance(data.get("hooks"), list):
+            # A Kiro hooks file: {"version": "v1", "hooks": [{"trigger": ..., "action": {"command": ...}}]}.
+            kept_list = []
+            for item in data["hooks"]:
+                action = item.get("action") if isinstance(item, dict) else None
+                match = next((e for e in wanted if isinstance(action, dict) and item.get("trigger") == e["event"] and str(action.get("command")) == e["command"]), None)
+                if match:
+                    removed.append(f"{match['event']}: {match['command']}")
+                else:
+                    kept_list.append(item)
+            data["hooks"] = kept_list
+        elif isinstance(data, dict) and isinstance(data.get("hooks"), dict):
             hooks = data["hooks"]
             for entry in wanted:
                 groups = hooks.get(entry["event"], [])
@@ -453,7 +476,14 @@ def restore_registrations(layout: Layout) -> List[str]:
         original = read_json(backup)
         raw = read_or_none(path)
         data = json.loads(raw.decode("utf-8")) if raw else {}
-        if isinstance(original.get("hooks"), dict):
+        if isinstance(original.get("hooks"), list):
+            item = next((h for h in original["hooks"] if isinstance(h, dict) and h.get("trigger") == entry["event"] and str((h.get("action") or {}).get("command")) == entry["command"]), None)
+            listed = data.setdefault("hooks", [])
+            data.setdefault("version", "v1")
+            if item is None or item in listed:
+                continue
+            listed.append(item)
+        elif isinstance(original.get("hooks"), dict):
             group = next((g for g in (original.get("hooks") or {}).get(entry["event"], []) for h in g.get("hooks", []) if str(h.get("command")) == entry["command"]), None)
             if group is None:
                 continue
