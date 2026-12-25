@@ -823,7 +823,7 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, kno
         if record.get("fingerprint") == seen:
             return
         result = read_branch(root, base, specs, known_keys)
-        record.update(skipped=result.skipped, copies=result.copies)
+        record["skipped"] = result.skipped   # `copies` changes only once the branch holds them.
         record.pop("note", None)
         record.pop("blocked", None)
         if result.problem:
@@ -831,7 +831,7 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, kno
             alerts.raise_(alert, f"agent-kit-sync: {repository}: {result.problem}", "agent-kit-sync status")
             return
         if not result.changes and result.manifest is None:
-            record["fingerprint"] = seen
+            record.update(copies=result.copies, fingerprint=seen)
             alerts.close(alert)
             return
         author = identity(root, engine.machine.git_identity)
@@ -842,11 +842,11 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, kno
             return
         commit = make_commit(engine.layout, root, base, result, commit_message(result, specs), author)
         if commit is None:
-            record["fingerprint"] = seen
+            record.update(copies=result.copies, fingerprint=seen)
             return
         outcome, reason = push(root, commit, primary)
         if outcome == "pushed":
-            record["fingerprint"] = fingerprint(root, commit, specs, known_keys)
+            record.update(copies=result.copies, fingerprint=fingerprint(root, commit, specs, known_keys))
             alerts.close(alert)
             engine.report.notes.append(f"Pushed copies of {repository}'s agents and skills to {primary}.")
             for path in result.released:

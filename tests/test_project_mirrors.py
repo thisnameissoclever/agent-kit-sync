@@ -297,6 +297,15 @@ class SyncTests(MirrorCase):
         second.sync()
         self.assertEqual(self.head(), head)
 
+    def test_three_lost_races_stop_without_an_alert(self):
+        machine, _repo = self.setup_mirror()
+        with mock.patch.object(mirrors, "push", return_value=("behind", "")) as pushed:
+            engine, _report = machine.sync()
+        self.assertEqual(pushed.call_count, 3)
+        self.clean(engine)
+        self.assertIn("other pushes kept landing first", self.status(machine))
+        self.assertIn("0 generated file(s)", self.status(machine))
+
     def refusal(self, machine):
         head = self.head()
         engine, _report = machine.sync()
