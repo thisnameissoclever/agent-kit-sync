@@ -238,7 +238,7 @@ def cmd_status(args, layout: Layout) -> int:
     else:
         from .plan import Planner
         from .tree import Tree
-        scoped_keys = {item.key for module in modules for item in module.items if item.scoped} & set(engine.index.scoped_items)
+        scoped_keys = {item.key for module in modules for item in module.items if item.scoped_to_repositories} & set(engine.index.scoped_items)
         status_plan = Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root), engine.index.scope, scoped_keys).build()
         config_error, skipped, scoped_decisions = None, status_plan.skipped, status_plan.scoped
     say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine._current_blocks())}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
@@ -247,6 +247,9 @@ def cmd_status(args, layout: Layout) -> int:
         say(f"Skipped module {name}: {reason}")
     from .placement import report
     for line in report(engine.index, [] if config_error else modules):
+        say(line)
+    from . import hook_scope
+    for line in hook_scope.report(engine.index.hooks):
         say(line)
     from .commands import scoped_report
     scoped_notes, scoped_problems = scoped_report(layout, engine.machine, engine.index, scoped_decisions)

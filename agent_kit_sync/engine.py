@@ -82,6 +82,8 @@ def _tables_of(table: str) -> Tuple[str, ...]:
         return ("skills", "project_skills")
     if table in ("agents", "project_agents"):
         return ("agents", "project_agents")
+    if table in ("hooks", "project_hooks"):
+        return ("hooks", "project_hooks")
     return (table,)
 
 
@@ -2070,11 +2072,11 @@ class Engine:
             manifest_rel = f"{base}/module.toml"
             tree = Tree(module.root)
             previous = self._module_at(module, head) if head else None
-            before = {item.name: item.data for item in previous[0].of("hook")} if previous else {}
+            before = {item.name: (item.table, item.data) for item in previous[0].of("hook")} if previous else {}
             old_manifest = gitops.show(self.checkout, "HEAD", manifest_rel) if head else None
             for item in module.of("hook"):
                 files = {f"{base}/{rel}" for rel in item_source_files(module, item, tree)}
-                entry_changed = before.get(item.name) != item.data and manifest_rel in changed
+                entry_changed = before.get(item.name) != (item.table, item.data) and manifest_rel in changed
                 hit = sorted(files & changed)
                 if not hit and not entry_changed:
                     continue
@@ -2093,8 +2095,13 @@ class Engine:
                     failures.setdefault(path, []).append(finding)
                 if entry_changed:
                     current = manifests[manifest_rel][0] if manifest_rel in manifests else (read_or_none(self.checkout / manifest_rel) or b"")
-                    old_raw = tomledit.entry_text(old_manifest.decode("utf-8"), "hooks", item.name) if old_manifest else None
-                    fixed = tomledit.replace_entry(current.decode("utf-8"), "hooks", item.name, old_raw).encode("utf-8")
+                    # The entry may have moved between [[hooks]] and [[project_hooks]]; the old text goes back under its own header.
+                    old_table = before[item.name][0] if item.name in before else item.table
+                    old_raw = tomledit.entry_text(old_manifest.decode("utf-8"), old_table, item.name) if old_manifest else None
+                    text = current.decode("utf-8")
+                    if old_table != item.table:
+                        text = tomledit.remove_entry(text, item.table, item.name)
+                    fixed = tomledit.replace_entry(text, old_table, item.name, old_raw).encode("utf-8")
                     names = (manifests[manifest_rel][1] if manifest_rel in manifests else []) + [item.key]
                     found = (manifests[manifest_rel][2] if manifest_rel in manifests else []) + [finding]
                     manifests[manifest_rel] = (fixed, names, found)
@@ -3292,7 +3299,8 @@ class Engine:
         previous_hooks = [h for h in self.index.hooks if h["module"] in self.failed_modules]
         hooks = previous_hooks + [
             {"module": h.module, "name": h.name, "path": str(h.path), "events": h.events, "tools": h.tools, "exclude_tools": h.exclude_tools, "protocol": h.protocol,
-             "args": h.args, "runtime": h.runtime, "timeout": h.timeout, "on_failure": h.on_failure, "apps": h.apps, "order": h.order, **({"fork": True} if h.fork else {})}
+             "args": h.args, "runtime": h.runtime, "timeout": h.timeout, "on_failure": h.on_failure, "apps": h.apps, "order": h.order, **({"fork": True} if h.fork else {}),
+             **({"project": True, "repositories": h.repositories, "checkouts": h.checkouts} if h.project else {})}
             for h in plan.hooks]
         self._write_copies(plan, hooks)
         self._write_sections(plan)
@@ -3393,7 +3401,7 @@ class Engine:
         A planner never installs an older global version of one of them globally. A section whose scope this machine has not
         accepted yet, because the move is held or was declined, keeps its global version until the machine accepts.
         """
-        self._scoped_in_config = {item.key for module in modules for item in module.items if item.scoped}
+        self._scoped_in_config = {item.key for module in modules for item in module.items if item.scoped_to_repositories}
         self._project_keys = {item.key for module in modules for item in module.items if item.project}
         self._scoped_keys = self._scoped_in_config & set(self.index.scoped_items)
 
@@ -3411,7 +3419,7 @@ class Engine:
             record = {"folder": earlier.get("folder"), "mount": record.get("mount", earlier.get("mount", False)),
                       "projects": {**{n: e for n, e in earlier["projects"].items() if n not in assessed}, **record.get("projects", {})}}
         self.index.scope = record
-        accepted = {d.key for d in plan.scoped if not d.earlier}
+        accepted = {d.key for d in plan.scoped if not d.earlier} | {f"{h.module}/{h.name}" for h in plan.hooks if h.project}
         accepted_before = set(self.index.scoped_items)
         if accepted - accepted_before:
             self.record.data["scoped"] = sorted(set(self.record.data.get("scoped", [])) | (accepted - accepted_before))   # `undo` takes these back.

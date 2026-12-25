@@ -99,6 +99,9 @@ class HookSpec:
     order: int
     fork: bool = False      # Run in a forked copy of the dispatcher, not a fresh interpreter (python hooks only)
     exclude_tools: List[str] = field(default_factory=list)
+    project: bool = False   # from [[project_hooks]]: runs only for a session in one of `checkouts`
+    repositories: List[str] = field(default_factory=list)
+    checkouts: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -809,6 +812,8 @@ class Planner:
             raise render.RenderError(f"hook {item.name} args: {error}") from None
 
     def _hook(self, plan: Plan, module: Module, item: Item, apps: List[str], tree: Tree, order: int) -> None:
+        if not item.project and item.key in self.scoped_keys:
+            return   # An earlier global version of a hook this machine accepted for named repositories only.
         rel = item.data["file"]
         raw = tree.read(rel)
         if raw is None:
@@ -829,6 +834,7 @@ class Planner:
             args=self._hook_args(module, item), runtime=runtime,
             timeout=int(item.data.get("timeout", 10)), on_failure=item.data.get("on_failure", "open"),
             apps=list(item.data.get("apps", apps)), order=order, fork=item.data.get("fork", False) is True,
+            **self._hook_scope(item),
         ))
         for test in item.data.get("tests", []):
             test_raw = tree.read(test)
@@ -838,6 +844,16 @@ class Planner:
                     path=self.layout.installed_module(module.name) / Path(*PurePosixPath(test).parts),
                     source_rel=test, data=test_raw, executable=False, render_kind="copy", code=True, local=module.local,
                 ))
+
+    def _hook_scope(self, item: Item) -> dict:
+        """For a hook from [[project_hooks]], the checkouts the dispatcher matches a session against."""
+        if not item.project:
+            return {}
+        from . import project_skills
+        repositories = list(item.data["repositories"])
+        checkouts = [{"name": self.origins.get(project_scope.path_key(main.root)) or main.root.name, "root": str(main.root), "common_dir": str(main.common_dir)}
+                     for main in project_skills.main_checkouts(self.machine, repositories, self.origins)]
+        return {"project": True, "repositories": repositories, "checkouts": checkouts}
 
     def _file(self, plan: Plan, module: Module, item: Item, tree: Tree) -> None:
         rel = item.data["path"].rstrip("/")

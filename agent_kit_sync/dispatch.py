@@ -597,6 +597,14 @@ def main(layout_root, launcher, app: str, event: str) -> int:
             if excluded_kind is not None:
                 hooks = [h for h in hooks if not isinstance(h.get("exclude_tools"), list)
                          or excluded_kind not in h["exclude_tools"]]
+    if hooks and any(h.get("project") for h in hooks):
+        # Hooks meant for named repositories run only for a session in one of them. A failure to check costs only those.
+        try:
+            from . import hook_scope
+            hooks = hook_scope.applicable(hooks, layout_root, calling, raw_payload, payload)
+        except Exception as error:
+            hooks = [h for h in hooks if not h.get("project")]
+            print(f"agent-kit-sync: could not check project hooks: {error}", file=sys.stderr)
     hooks.sort(key=lambda h: (h.get("order", 0), h.get("name", "")))
     if calling == "cursor":
         if hooks:

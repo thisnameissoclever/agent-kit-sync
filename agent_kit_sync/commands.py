@@ -535,6 +535,8 @@ def cmd_doctor(args, layout: Layout) -> int:
     scoped_notes, scoped_problems = scoped_report(layout, machine, Index(layout))
     from .placement import report
     notes.extend(report(Index(layout), []))
+    from . import hook_scope
+    notes.extend(hook_scope.report(Index(layout).hooks))
     notes.extend(scoped_notes)
     problems.extend(scoped_problems)
     for line in notes:

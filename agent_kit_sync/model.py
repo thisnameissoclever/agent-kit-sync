@@ -17,7 +17,10 @@ ITEM_KINDS = ("sections", "skills", "agents", "hooks", "settings", "files", "vau
 SCOPED_TABLE = "project_sections"
 PROJECT_SKILLS_TABLE = "project_skills"
 PROJECT_AGENTS_TABLE = "project_agents"
-ITEM_TABLES = ("sections", SCOPED_TABLE, "skills", PROJECT_SKILLS_TABLE, "agents", PROJECT_AGENTS_TABLE, "hooks", "settings", "files", "vault_files", "mcp_servers")
+PROJECT_HOOKS_TABLE = "project_hooks"
+# The tables whose items are meant for named repositories only, and the plural of the kind each one holds.
+PROJECT_TABLES = {PROJECT_SKILLS_TABLE: "skills", PROJECT_AGENTS_TABLE: "agents", PROJECT_HOOKS_TABLE: "hooks"}
+ITEM_TABLES = ("sections", SCOPED_TABLE, "skills", PROJECT_SKILLS_TABLE, "agents", PROJECT_AGENTS_TABLE, "hooks", PROJECT_HOOKS_TABLE, "settings", "files", "vault_files", "mcp_servers")
 DEFAULT_IGNORE = (
     ".DS_Store", "Thumbs.db", "desktop.ini", "__pycache__", "*.pyc", ".pytest_cache",
     "node_modules", ".git", "*~", "*.swp",
@@ -64,11 +67,16 @@ class Item:
     data: dict
     scoped: bool = False                  # a section from [[project_sections]]
     projects: Optional[List[str]] = None  # the scoped section's own list; None takes the module's `projects`
-    project: bool = False                  # a skill or subagent meant for named repositories
+    project: bool = False                  # an item meant for named repositories
 
     @property
     def key(self) -> str:
         return f"{self.module}/{self.name}"
+
+    @property
+    def scoped_to_repositories(self) -> bool:
+        """A section or hook for named repositories, whose older global version must not return once this machine accepts the scope."""
+        return self.scoped or (self.project and self.kind == "hook")
 
     @property
     def table(self) -> str:
@@ -176,7 +184,7 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
     seen = set()
     named: Dict[str, str] = {}   # Lowercase item name: the kind that has it.
     for table in ITEM_TABLES:
-        kind = "sections" if table == SCOPED_TABLE else "skills" if table == PROJECT_SKILLS_TABLE else "agents" if table == PROJECT_AGENTS_TABLE else table
+        kind = "sections" if table == SCOPED_TABLE else PROJECT_TABLES.get(table, table)
         entries = data.get(table, [])
         if not isinstance(entries, list):
             raise ConfigError(f"module {name}: [[{table}]] must be a list of tables")
@@ -184,16 +192,17 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
             if not isinstance(entry, dict):
                 raise ConfigError(f"module {name}: each [[{table}]] entry must be a table")
             scoped = table == SCOPED_TABLE
-            project = table in (PROJECT_SKILLS_TABLE, PROJECT_AGENTS_TABLE)
-            project_name = entry.get("name") if project else None
+            project = table in PROJECT_TABLES
+            folder_named = table in (PROJECT_SKILLS_TABLE, PROJECT_AGENTS_TABLE)   # The name becomes a folder or file name in a checkout.
+            project_name = entry.get("name") if folder_named else None
             item_kind = "vault_file" if kind == "vault_files" else "mcp_server" if kind == "mcp_servers" else kind[:-1]
-            if project and (not isinstance(project_name, str) or not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", project_name) or project_name.lower() in WINDOWS_DEVICE_NAMES):
+            if folder_named and (not isinstance(project_name, str) or not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", project_name) or project_name.lower() in WINDOWS_DEVICE_NAMES):
                 raise ConfigError(f"module {name}: project {item_kind} name {project_name!r} must be a safe hyphenated folder name")
-            item = Item(module=name, kind=item_kind, name=project_name if project else _item_name(kind, entry), data=entry, scoped=scoped, project=project)
+            item = Item(module=name, kind=item_kind, name=project_name if folder_named else _item_name(kind, entry), data=entry, scoped=scoped, project=project)
             if project:
                 repository_list(entry.get("repositories"), f"module {name}: project {item.kind} {item.name}")
             elif "repositories" in entry:
-                raise ConfigError(f"module {name}: {item.kind} {item.name} sets repositories outside [[project_skills]] and [[project_agents]]")
+                raise ConfigError(f"module {name}: {item.kind} {item.name} sets repositories outside [[project_skills]], [[project_agents]], and [[project_hooks]]")
             if table == PROJECT_AGENTS_TABLE and "apps" in entry:
                 narrowed = entry["apps"]
                 if not isinstance(narrowed, list) or not narrowed or any(app not in APPS for app in narrowed):
