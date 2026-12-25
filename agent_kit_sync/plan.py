@@ -133,6 +133,7 @@ class Plan:
     antigravity_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Antigravity
     scoped: List[ScopedDecision] = field(default_factory=list)   # one per scoped section planned, installed or not
     scope: Optional[project_scope.Assessment] = None   # what this plan relied on for the repositories scoped sections name
+    mirrors: list = field(default_factory=list)   # mirrors.Spec of each [[project_mirrors]] item
 
     def instruction_files(self, machine: Machine) -> Dict[str, Path]:
         return {app: machine.app_homes[app] / name for app, name in INSTRUCTION_FILES.items() if app in machine.apps}
@@ -148,6 +149,7 @@ class Plan:
         self.cursor_blocks = [b for b in self.cursor_blocks if b[0] != name]
         self.antigravity_blocks = [b for b in self.antigravity_blocks if b[0] != name]
         self.scoped = [d for d in self.scoped if d.module != name]
+        self.mirrors = [m for m in self.mirrors if m.key.split("/", 1)[0] != name]
         if name not in self.failed:
             self.failed.append(name)
 
@@ -592,13 +594,13 @@ class Planner:
             if reason is not None:
                 plan.skipped[module.name] = reason
                 continue
-            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.vault_files), len(plan.mcp_servers), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped))
+            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.vault_files), len(plan.mcp_servers), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped), len(plan.mirrors))
             try:
                 self._module(plan, module, order)
             except (render.RenderError, gitops.GitError, OSError, ValueError, UnicodeDecodeError) as error:
                 # Drop whatever this module planned, so the engine keeps its previous copies. A file of a
                 # pinned or held version that Git could not read fails the module with Git's own error.
-                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.vault_files[before[4]:], plan.mcp_servers[before[5]:], plan.cursor_blocks[before[6]:], plan.antigravity_blocks[before[7]:], plan.scoped[before[8]:]
+                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.vault_files[before[4]:], plan.mcp_servers[before[5]:], plan.cursor_blocks[before[6]:], plan.antigravity_blocks[before[7]:], plan.scoped[before[8]:], plan.mirrors[before[9]:]
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)
                 plan.skipped[module.name] = f"error: {error}"
@@ -661,6 +663,9 @@ class Planner:
                 self._vault_file(plan, module, item)
             elif item.kind == "mcp_server":
                 self._mcp_server(plan, module, item)
+            elif item.kind == "mirror":
+                from . import mirrors
+                plan.mirrors.append(mirrors.spec_for(module, item))
 
     def _main_of(self, root: Optional[Path]) -> Optional[Path]:
         if root is None:

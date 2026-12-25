@@ -19,8 +19,9 @@ PROJECT_SKILLS_TABLE = "project_skills"
 PROJECT_AGENTS_TABLE = "project_agents"
 PROJECT_HOOKS_TABLE = "project_hooks"
 # The tables whose items are meant for named repositories only, and the plural of the kind each one holds.
-PROJECT_TABLES = {PROJECT_SKILLS_TABLE: "skills", PROJECT_AGENTS_TABLE: "agents", PROJECT_HOOKS_TABLE: "hooks"}
-ITEM_TABLES = ("sections", SCOPED_TABLE, "skills", PROJECT_SKILLS_TABLE, "agents", PROJECT_AGENTS_TABLE, "hooks", PROJECT_HOOKS_TABLE, "settings", "files", "vault_files", "mcp_servers")
+PROJECT_MIRRORS_TABLE = "project_mirrors"
+PROJECT_TABLES = {PROJECT_SKILLS_TABLE: "skills", PROJECT_AGENTS_TABLE: "agents", PROJECT_HOOKS_TABLE: "hooks", PROJECT_MIRRORS_TABLE: "mirrors"}
+ITEM_TABLES = ("sections", SCOPED_TABLE, "skills", PROJECT_SKILLS_TABLE, "agents", PROJECT_AGENTS_TABLE, "hooks", PROJECT_HOOKS_TABLE, "settings", "files", "vault_files", "mcp_servers", PROJECT_MIRRORS_TABLE)
 DEFAULT_IGNORE = (
     ".DS_Store", "Thumbs.db", "desktop.ini", "__pycache__", "*.pyc", ".pytest_cache",
     "node_modules", ".git", "*~", "*.swp",
@@ -202,7 +203,7 @@ def load_module(root: Path, name: str, local: bool, source: Optional[str] = None
             if project:
                 repository_list(entry.get("repositories"), f"module {name}: project {item.kind} {item.name}")
             elif "repositories" in entry:
-                raise ConfigError(f"module {name}: {item.kind} {item.name} sets repositories outside [[project_skills]], [[project_agents]], and [[project_hooks]]")
+                raise ConfigError(f"module {name}: {item.kind} {item.name} sets repositories outside [[project_skills]], [[project_agents]], [[project_hooks]], and [[project_mirrors]]")
             if table == PROJECT_AGENTS_TABLE and "apps" in entry:
                 narrowed = entry["apps"]
                 if not isinstance(narrowed, list) or not narrowed or any(app not in APPS for app in narrowed):
@@ -269,6 +270,12 @@ def _exists(module: Module, tree, rel: str) -> bool:
 def _check_files(module: Module, tree=None) -> None:
     for item in module.items:
         rel = None
+        if item.kind == "mirror":
+            from . import mirrors
+            problem = mirrors.field_problem(item.data)
+            if problem:
+                raise ConfigError(f"module {module.name}: project mirror {item.name}: {problem}")
+            continue
         if item.kind == "hook" and "exclude_tools" in item.data:
             excluded_tools = item.data["exclude_tools"]
             kinds = ("shell", "read", "write", "edit", "search", "web", "task", "mcp")

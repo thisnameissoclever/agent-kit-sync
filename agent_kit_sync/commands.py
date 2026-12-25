@@ -769,6 +769,8 @@ def cmd_repair(args, layout: Layout) -> int:
     atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"))
     write_launcher(layout)
     machine = load_machine(layout)
+    from . import mirrors
+    mirrors.unblock(layout)   # A refused push is tried again at the next sync.
     hooks = Index(layout).hooks
     changed = register(layout, machine, hooks)
     say(f"Registered the dispatcher again with {sys.executable}.")
@@ -974,7 +976,7 @@ def _sync_before_uninstall(layout: Layout) -> int:
     from .cli import cmd_sync
     from .model import ConfigError, load_machine
     from .state import Held
-    code = cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False, must_run=True), layout)
+    code = cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False, must_run=True, mirrors=False), layout)
     if _refused_while_unfinished(layout, "removed"):   # The sync could not carry local edits into the checkout.
         say(WITHOUT_SYNC.strip())
         return 1

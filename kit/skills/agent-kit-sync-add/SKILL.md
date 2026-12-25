@@ -47,6 +47,23 @@ Each `repositories` value is a distinct literal GitHub `owner/repository` pair. 
 
 After syncing, check each intended checkout in the provider's skill list. For Codex, request `skills/list` with each checkout in `cwds` and `forceReload` set to true. Verify the skill's name, enabled state, repository scope, and local path. For a subagent, check the app's agent list after starting it in the checkout. Check that an unrelated checkout has no such entry. If discovery fails, inspect the installed files, machine tags, project folders, Git origins, and sync alerts. Edit the source in the config repository for later changes.
 
+## Hooks and copies for named repositories
+
+A hook that should run only in certain repositories uses `[[project_hooks]]`: the fields of `[[hooks]]` plus `repositories`, added by hand to a registered module's `module.toml`. It needs tests like any hook. After the sync, `{{kit.cli}} status` says where it runs.
+
+When the user wants the subagents and skills stored in a repository to reach the other apps, use `[[project_mirrors]]`. Tell the user first that each sync commits generated copies and pushes them directly to the repository's primary branch.
+
+```toml
+[[project_mirrors]]
+name = "sample-copies"
+repositories = ["example-org/sample-app"]
+kinds = ["agents", "skills"]
+```
+
+Optional fields are `exclude` (`agents/NAME`, `skills/NAME`, or `APP:agents/NAME`), `commit_trailers`, and `skip_marker`. The module's `apps` list picks the target apps. Before the first sync, run `{{kit.cli}} mirrors --dry-run` and show the user what it would commit. It reads the primary branch as last fetched, so run `git -C PATH fetch origin` first. After the sync, check `{{kit.cli}} status` for skipped items and alerts.
+
+`settings` and `mcp_servers` cannot name repositories. Put those in the repository's own files, or set them for the user account.
+
 A setting is added by hand to `module.toml`:
 
 ```toml

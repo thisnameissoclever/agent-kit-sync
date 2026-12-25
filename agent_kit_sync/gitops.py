@@ -89,13 +89,15 @@ def messages(result: subprocess.CompletedProcess) -> str:
     return ((result.stderr or b"") + (result.stdout or b"")).decode("utf-8", "replace")
 
 
-def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None, strip_config: bool = False) -> subprocess.CompletedProcess:
+def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None, strip_config: bool = False, plain: bool = False) -> subprocess.CompletedProcess:
     """Run Git. The result's stdout holds only Git's answer; warnings, progress, and trace lines go to
     its stderr, so they never become part of a name, a listing, or a file's contents."""
     cmd = ["git"]
     if repo is not None:
         cmd += ["-C", str(repo)]
-    cmd += ["-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args]
+    if not plain:   # `plain` leaves Git as configured, for a command whose hooks are the user's own.
+        cmd += ["-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+    cmd += args
     run_env = git_env(env, strip_config=strip_config)
     if args and args[0] in ("fetch", "push", "clone", "ls-remote", "pull") and not any(_env_norm(key) == "GIT_SSH_COMMAND" for key in run_env):
         configured = None

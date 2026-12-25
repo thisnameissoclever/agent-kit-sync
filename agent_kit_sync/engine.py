@@ -129,7 +129,7 @@ def item_source_files(module: Module, item: Item, tree: Tree) -> List[str]:
 
 def item_is_code(module: Module, item: Item, tree: Tree) -> bool:
     from .plan import is_code_setting
-    if item.kind in ("hook", "vault_file", "mcp_server"):
+    if item.kind in ("hook", "vault_file", "mcp_server", "mirror"):   # A mirror commits and pushes to a repository.
         return True
     if item.kind == "setting":
         return is_code_setting(item.data.get("app", ""), item.data.get("key", ""))
@@ -349,6 +349,8 @@ class Engine:
         self._touched: Set[str] = set()          # modules whose installed files change in this sync
         self.held_back: Dict[str, str] = {}       # modules kept as installed because a new version breaks a hook
         self.throttle_fetch = False             # set for runs started after a file write
+        self.run_mirrors = True                 # off for the sync that precedes an uninstall
+        self._mirror_plan = ([], {})            # the last install's mirrors, and why any of them waits
         self.approve_new: Set[str] = set()      # item keys approved during setup
         self.start_head: Optional[str] = None
         self.frozen_fields: Set[str] = set()     # modules kept as installed while a change to where they install, or a removal from an unreadable version, is held
@@ -491,9 +493,10 @@ class Engine:
         self._provision_status_folders()
         if not self.install(modules, incoming=False):
             return self._finish()  # Its report says everything stays as installed, so nothing later installs.
+        config_current = True   # False when the config repo could not be fetched or merged, so a mirror's definition may be old.
         if remote:
             if not self._fetched_for_recovery:
-                self.merge_remote()
+                config_current = self.merge_remote()
             if not self._checkout_unfinished():
                 self._close_superseded_checkout_holds()
             if self._checkout_unfinished():
@@ -508,9 +511,18 @@ class Engine:
         self.install(modules, incoming=True)
         if remote and not self.machine.cloud and not self._checkout_deferred:
             self.push()   # A merge that waited on a file being written would only be refused as behind.
+        if network and config_current and self.run_mirrors and not self.machine.cloud and not self._checkout_deferred:
+            self._run_mirrors()
         if not self._history_failed:
             self.alerts.close("history")
         return self._finish()
+
+    def _run_mirrors(self) -> None:
+        from . import mirrors
+        specs, paused = self._mirror_plan
+        known = {item.key for module in self._current_modules for item in module.items if item.kind == "mirror"}
+        if specs or (self.layout.state / "mirrors.json").exists():
+            mirrors.run(self, specs, paused, known)
 
     def _current_head(self) -> Optional[str]:
         """The checkout's commit; None without a checkout or a first commit. Raises gitops.GitReadError."""
@@ -3018,6 +3030,9 @@ class Engine:
             outputs[("vault_file", spec.item_key)] = (spec.item_key.split("/", 1)[1], True)
         for spec in plan.mcp_servers:
             outputs[("mcp_server", spec.item_key)] = (spec.item_key.split("/", 1)[1], True)
+        for spec in plan.mirrors:
+            for app in spec.apps:
+                outputs[("mirror", spec.key, app)] = (spec.key.split("/", 1)[1], True)
         return outputs
 
     def _field_reason(self, module: Module, gained, lost) -> Optional[str]:
@@ -3302,6 +3317,8 @@ class Engine:
              "args": h.args, "runtime": h.runtime, "timeout": h.timeout, "on_failure": h.on_failure, "apps": h.apps, "order": h.order, **({"fork": True} if h.fork else {}),
              **({"project": True, "repositories": h.repositories, "checkouts": h.checkouts} if h.project else {})}
             for h in plan.hooks]
+        # A mirror planned from an older version here (held or pinned) would undo what other computers push, so it waits.
+        self._mirror_plan = (plan.mirrors, {spec.key: f"waits, because this computer keeps an earlier version of {spec.key}" for spec in plan.mirrors if spec.key in trees})
         self._write_copies(plan, hooks)
         self._write_sections(plan)
         self.index.save()

@@ -110,6 +110,7 @@ def _one_run(args, layout: Layout) -> int:
     before = {alert["id"] for alert in alerts.open()}
     engine = Engine(layout)
     engine.throttle_fetch = bool(getattr(args, "quiet_wait", False))
+    engine.run_mirrors = bool(getattr(args, "mirrors", True))
     report = engine.run(network=network)
     alerts.close("run")
     try:
@@ -251,6 +252,13 @@ def cmd_status(args, layout: Layout) -> int:
     from . import hook_scope
     for line in hook_scope.report(engine.index.hooks):
         say(line)
+    if not config_error:
+        from . import mirrors
+        for line in mirrors.report(layout, status_plan.mirrors):
+            say(line)
+        for spec in status_plan.mirrors:
+            if spec.key not in engine.index.items:
+                say(f"Mirror {spec.key} is not installed on this computer yet, so no sync pushes its copies.")
     from .commands import scoped_report
     scoped_notes, scoped_problems = scoped_report(layout, engine.machine, engine.index, scoped_decisions)
     for line in scoped_notes:
@@ -465,6 +473,28 @@ def cmd_test(args, layout: Layout) -> int:
 # ---------------------------------------------------------------- entry
 
 
+def cmd_mirrors(args, layout: Layout) -> int:
+    from . import mirrors
+    from .engine import Engine
+    from .model import ConfigError
+    from .plan import Planner
+    from .tree import Tree
+    engine = Engine(layout)
+    try:
+        _inventory, modules = engine.load_modules()
+    except ConfigError as error:
+        say(str(error))
+        return 1
+    plan = Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root), engine.index.scope).build()
+    for error in plan.errors:
+        say(error)
+    for spec in plan.mirrors:
+        if spec.key not in engine.index.items:
+            say(f"Mirror {spec.key} is not installed on this computer yet, so a sync pushes nothing for it until it is.")
+    known = {item.key for module in modules for item in module.items if item.kind == "mirror"}
+    return mirrors.dry_run(layout, engine.machine, plan.mirrors, known, say)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-kit-sync", description="Keep coding-agent skills, hooks, instructions, and settings the same on every machine.")
     parser.add_argument("--version", action="version", version=VERSION)
@@ -515,6 +545,8 @@ def build_parser() -> argparse.ArgumentParser:
     vp = vsub.add_parser("diff", help="Show safe key or size differences between local files and encrypted bundles")
     vp.add_argument("target", nargs="?")
     sub.add_parser("status", help="Show the last run, alerts, held changes, and unsynced items")
+    p = sub.add_parser("mirrors", help="Show what the project mirrors would commit")
+    p.add_argument("--dry-run", action="store_true", required=True, help="Print the commits without writing or pushing anything")
     p = sub.add_parser("held", help="List held changes, show what one saves, or resolve one")
     p.add_argument("action", nargs="?", choices=["list", "show", "resolve"], default="list")
     p.add_argument("id", nargs="?")
@@ -607,6 +639,8 @@ def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> i
     tolerate_console_encoding()
     if args.command == "sync":
         return cmd_sync(args, layout)
+    if args.command == "mirrors":
+        return cmd_mirrors(args, layout)
     if args.command == "status":
         return cmd_status(args, layout)
     if args.command == "held":
