@@ -339,11 +339,28 @@ def safe_path(root: Path, path: Path, cache=None) -> bool:
     return contained(root, path) and tracked(root, path, {} if cache is None else cache) is False
 
 
-def refusal_signature(root: Path, path: Path) -> str:
-    """What a tracked destination looked like, so an unchanged one is not put to Git again at the next sync."""
+def refusal_signature(root: Path, path: Path, cause: str) -> str:
+    """What a destination looked like when Git gave a definite answer against it, so it is not asked again until that changes.
+
+    `cause` is "tracked" or "unignored". The first depends on the checkout's Git index, and the second on the files that
+    decide what Git ignores: the repository's `info/exclude` and each `.gitignore` from the checkout down to the file.
+    """
+    root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
     lookup = project_scope.identify_at(root)
-    index = lookup.checkout.git_dir / "index" if lookup.state == project_scope.FOUND else None
-    return json.dumps([fsutil.stat_signature(path), None if index is None else fsutil.stat_signature(index)])
+    decides = []
+    if lookup.state == project_scope.FOUND:
+        if cause == "tracked":
+            decides = [lookup.checkout.git_dir / "index"]
+        else:
+            parts = path.relative_to(root).parts
+            decides = [lookup.checkout.common_dir / "info" / "exclude"] + [root.joinpath(*parts[:depth], ".gitignore") for depth in range(len(parts))]
+    return json.dumps([cause] + [fsutil.stat_signature(item) for item in [path] + decides])
+
+
+def behind_link(folder) -> bool:
+    """Whether `folder` exists and is reached through a link or junction."""
+    folder = Path(os.path.abspath(folder))
+    return folder.is_dir() and not _no_links(Path(folder.anchor), folder)
 
 
 def add_exclude_rule(root: Path, path: Path) -> bool:
@@ -374,13 +391,19 @@ def add_exclude_rule(root: Path, path: Path) -> bool:
         return False
 
 
-def ensure_excluded(root: Path, path: Path, cache=None) -> bool:
-    """Protect a safe destination from Git with an exclude rule, and confirm that Git ignores it."""
+def ensure_excluded(root: Path, path: Path, cache=None):
+    """Protect a safe destination from Git with an exclude rule, and confirm that Git ignores it.
+
+    True when Git ignores it, False when Git says it does not, as when a `.gitignore` of the repository negates the
+    rule, and None when the destination is unsafe or something failed.
+    """
     root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
     if not safe_path(root, path, cache) or not add_exclude_rule(root, path):
-        return False
+        return None
     try:
         _git(root, "check-ignore", "--no-index", "-q", "--", "/".join(path.relative_to(root).parts))
         return True
+    except gitops.GitReadError as error:
+        return False if error.code == 1 else None
     except (OSError, UnicodeError, gitops.GitError):
-        return False
+        return None

@@ -5,8 +5,9 @@ from pathlib import Path
 from unittest import mock
 
 from support import git
-from test_project_items_sync import AGENT, ENOUGH_GIT, SOURCE, ZEROS, HookCase
+from test_project_items_sync import AGENT, ENOUGH_GIT, MANIFEST, SOURCE, ZEROS, HookCase
 from agent_kit_sync import gitops, placement, project_skills
+from agent_kit_sync.engine import Engine
 from agent_kit_sync.project_scope import resolved_path
 
 
@@ -61,6 +62,77 @@ class PlacedDuringASyncTests(ReviewCase):
         self.assertTrue(self.agent(trees[0]).is_file())
         self.assertIn(str(self.agent(trees[0])), self.records(machine))
         self.clean(engine)
+
+
+    def test_a_file_placed_between_two_items_listings_is_kept(self):
+        self.start(MANIFEST + MANIFEST.replace('name = "reviewer"', 'name = "second"'), extra={SOURCE: AGENT})
+        machine = self.machine_with("a", apps=("claude",))
+        repo = resolved_path(self.repo(machine, "sample-app"))
+        git(repo, "remote", "add", "origin", "https://github.com/example-owner/sample-app.git")
+        self.launcher(machine)
+        machine.sync()
+        git(repo, "config", "--unset-all", placement.EVENT_KEY)
+        trees, listings = [], []
+        real = project_skills.linked_worktrees
+
+        def listing(main):
+            listings.append(main)
+            if len(listings) == 2:   # The first item has its list; the second is about to make its own.
+                trees.append(self.worktree(machine, repo))
+                with machine.env():
+                    placement.place(machine.layout, [ZEROS, "abc", "1"], str(trees[0]))
+            return real(main)
+
+        with mock.patch.object(project_skills, "linked_worktrees", listing):
+            engine, report = machine.sync()
+        self.assertEqual(report.removed, [])
+        self.assertTrue(self.agent(trees[0]).is_file())
+        self.clean(engine)
+
+
+class InterruptedWriteTests(ReviewCase):
+    def test_the_alert_recovery_raises_stays_open(self):
+        machine, repo = self.setup_agent()
+        machine.sync()
+        key, entry = next((k, e) for k, e in self.index(machine)["copies"].items() if e.get("project_root"))
+        with machine.env():
+            engine = Engine(machine.layout)
+            engine.index.drop_copy(key)
+            engine.index.save()
+            engine.journal.begin([{"path": entry["path"], "hash": entry["hash"], "copy_key": key, "index": entry, "rendered": True}])
+        engine, _report = machine.sync()
+        self.assertIn("project-skill:" + key, self.alerts(engine))
+
+
+class LinkedProjectsFolderTests(ReviewCase):
+    def test_worktree_copies_stay_when_the_projects_folder_becomes_a_link(self):
+        machine, repo, tree = self.installed()
+        projects = machine.path("Projects")
+        os.rename(projects, self.tmp / "projects-real")
+        link(self.tmp / "projects-real", projects)
+        machine.sync()
+        self.assertTrue(self.agent(tree).is_file())
+        self.assertIn(str(self.agent(tree)), self.records(machine))
+
+
+class UnignoredTests(ReviewCase):
+    def test_a_file_git_will_not_ignore_is_not_asked_about_again(self):
+        machine, repo = self.setup_agent()
+        (repo / ".gitignore").write_text(".claude/*\n!.claude/agents/\n!.claude/agents/*\n", encoding="utf-8")
+        git(repo, "add", ".gitignore")
+        git(repo, "commit", "-q", "-m", "Share agents")
+        trees = [self.worktree(machine, repo, name) for name in ("one", "two")]
+        engine, _report = machine.sync()
+        self.assertFalse(self.agent(trees[0]).exists())
+        self.assertEqual(len(self.project_alerts(engine)), 1)
+        with mock.patch.object(gitops, "run", wraps=gitops.run) as run:
+            engine, _report = machine.sync()
+        self.assertEqual([c.args for c in run.call_args_list if c.args[0] is not None and Path(c.args[0]) in trees], [])
+        self.assertEqual(len(self.project_alerts(engine)), 1)
+        (trees[0] / ".gitignore").write_text(".claude/*\n", encoding="utf-8")
+        machine.sync()
+        self.assertTrue(self.agent(trees[0]).is_file())
+        self.assertFalse(self.agent(trees[1]).exists())
 
 
 class AwayWorktreeTests(ReviewCase):
