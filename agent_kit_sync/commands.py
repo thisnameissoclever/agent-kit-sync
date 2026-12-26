@@ -290,8 +290,8 @@ def cmd_add(args, layout: Layout) -> int:
         backup = layout.state / "backups" / ("adopted-" + time.strftime("%Y%m%d-%H%M%S") + "-" + source.name)
         atomic_write(backup, original.encode("utf-8"))
         atomic_write(source, sections.adopt(original, start, stop, f"{args.module}/{name}").encode("utf-8"))
-        from .state import Index, run_lock
-        with run_lock(layout, wait=60):
+        from .state import LOCK_WAIT_SECONDS, Index, run_lock
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             index = Index(layout)
             adopted = index.items.setdefault(f"{args.module}/{name}", {})
             adopted.setdefault("adopted", []).append(str(real(source)))
@@ -790,7 +790,7 @@ def cmd_repair(args, layout: Layout) -> int:
 
 def cmd_undo(args, layout: Layout) -> int:
     from .model import load_machine
-    from .state import Index, RunRecord, run_lock
+    from .state import LOCK_WAIT_SECONDS, Index, RunRecord, run_lock
     record = RunRecord.latest(layout)
     if record is None:
         say("No run to undo.")
@@ -800,7 +800,7 @@ def cmd_undo(args, layout: Layout) -> int:
         say("Run agent-kit-sync undo --yes to reverse it.")
         return 0
     machine = load_machine(layout)
-    with run_lock(layout, wait=30):
+    with run_lock(layout, wait=LOCK_WAIT_SECONDS):
         own = [c for c in record["commits"] if c]
         if own and (layout.config / ".git").exists():
             if _refused_while_unfinished(layout):
@@ -917,7 +917,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
     from .engine import Engine
     from .model import ConfigError, load_machine
     from .register import unregister
-    from .state import LockBusy, run_lock
+    from .state import LOCK_WAIT_SECONDS, LockBusy, run_lock
     skip = getattr(args, "without_sync", False)
     if not args.yes:
         said = "This removes agent-kit-sync's blocks, settings, hook entries, and installed copies from this machine and restores what they replaced."
@@ -937,7 +937,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
         say(f"agent-kit-sync cannot read this machine's file, which says what it installed where. Nothing was removed. Correct it, then run this command again: {error}")
         return 1
     try:
-        with run_lock(layout, wait=30):
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             engine = Engine(layout)
             engine.restoring = True
             from .plan import Plan
@@ -1306,7 +1306,7 @@ def _owner_repo_from_url(url: str) -> Optional[str]:
 def _vault_add(args, layout: Layout) -> int:
     from . import keychain, project_scope, project_skills, vault
     from .model import ConfigError, load_machine, load_module
-    from .state import Index, LockBusy, run_lock
+    from .state import LOCK_WAIT_SECONDS, Index, LockBusy, run_lock
     source = Path(args.path).expanduser().resolve()
     if not source.is_file():
         say(f"{source} does not exist or is not a file.")
@@ -1401,7 +1401,7 @@ def _vault_add(args, layout: Layout) -> int:
         say(f"The module no longer loads: {error}")
         return 1
     try:
-        with run_lock(layout, wait=60):
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             index = Index(layout)
             bundle_sha = sha256(bundle_bytes)
             index.vault[f"{args.module}/{name}"] = {
@@ -1476,7 +1476,7 @@ def _vault_rekey(args, layout: Layout) -> int:
     from . import keychain, vault
     from .engine import Engine
     from .model import ConfigError
-    from .state import Alerts, Index, LockBusy, run_lock
+    from .state import LOCK_WAIT_SECONDS, Alerts, Index, LockBusy, run_lock
     if _refused_while_unfinished(layout):
         return 1
     try:
@@ -1503,7 +1503,7 @@ def _vault_rekey(args, layout: Layout) -> int:
         say(f"Invalid new passphrase for vault '{args.vault}': {error}. Nothing was changed.")
         return 1
     try:
-        with run_lock(layout, wait=60):
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             if _refused_while_unfinished(layout):
                 return 1
             engine = Engine(layout)

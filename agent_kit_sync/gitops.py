@@ -32,6 +32,10 @@ class GitUnanswered(GitError):
     agent-kit-sync's own text, so it holds nothing Git or a repository printed."""
 
 
+class GitReadUnanswered(GitReadError, GitUnanswered):
+    """A read Git gave no answer to."""
+
+
 def retry_note(error: Exception) -> str:
     """What an alert adds after `error`: a command that ran past its time limit needs no repair, only another try."""
     return ". The next sync tries again." if isinstance(error, GitError) and error.code == -1 else ""
@@ -194,8 +198,8 @@ def _read(repo: Path, *args: str, input_bytes: Optional[bytes] = None) -> subpro
     """Run a Git command that reads from the repository, raising GitReadError when Git does not run."""
     try:
         return run(repo, *args, check=False, input_bytes=input_bytes)
-    except GitError as error:  # It timed out, or Git is not installed.
-        raise GitReadError(list(args), error.code, error.output) from None
+    except GitUnanswered as error:  # It timed out, or Git is not installed.
+        raise GitReadUnanswered(list(args), error.code, error.output) from None
     except OSError as error:  # Git could not start, for example when Windows cannot commit memory for it.
         raise GitReadError(list(args), -3, f"git could not start: {error}") from None
 

@@ -647,6 +647,14 @@ class ApproveTests(OwnEditCase):
             self.assertFalse(a.path(folder, "skills", "tooling", "run.py").exists())
             self.assertEqual(a.read(folder, "skills", "tooling", "usage.md"), "Use it daily.\n")
 
+    def test_a_time_limit_while_recording_an_approved_version_asks_for_no_repair(self):
+        from agent_kit_sync import gitops
+        a, engine = self.held_outgoing()
+        with mock.patch("agent_kit_sync.gitops.commit_with_files", side_effect=gitops.GitUnanswered(["commit-tree"], -1, "timed out after 600 seconds")):
+            code, out = self.approve(a, engine)
+        self.assertEqual(code, 0)
+        self.assertIn("Nothing needs repair: the next sync tries again", out)
+
     def test_a_held_file_whose_saved_copy_is_missing_is_not_approved(self):
         a, engine = self.held_outgoing()
         entry = next(e for e in engine.held.all() if e["kind"] == "outgoing")
@@ -690,6 +698,20 @@ class OwnVersionFailureTests(OwnEditCase):
         self.assertIn("simulated failure", alert["message"])
         git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
         self.assertIn("Local notes.", (self.seed / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8"))
+        self.assert_edit_installed(a)
+
+
+    def test_a_time_limit_while_recording_the_own_version_asks_for_no_repair(self):
+        from agent_kit_sync import gitops
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        a.sync()
+        self.edit_notes(a)
+        with mock.patch("agent_kit_sync.gitops.commit_with_files", side_effect=gitops.GitUnanswered(["commit-tree"], -1, "timed out after 600 seconds")):
+            engine, report = a.sync()
+        self.assertEqual(report.errors, [])
+        alert = next(alert for alert in engine.alerts.open() if alert["key"] == "own-version:work/notes")
+        self.assertIn("Nothing needs repair: the next sync tries again", alert["message"])
         self.assert_edit_installed(a)
 
 

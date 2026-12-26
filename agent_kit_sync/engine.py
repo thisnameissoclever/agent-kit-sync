@@ -525,7 +525,7 @@ class Engine:
     def _history_unread(self, error: gitops.GitError, outcome: str = "this machine keeps everything as installed for now") -> None:
         """Report that Git failed to read the config repo, and what this run leaves undone because of it."""
         self._history_failed = True
-        message = f"agent-kit-sync could not read the config repo, so {outcome}. {error}"
+        message = f"agent-kit-sync could not read the config repo, so {outcome}. {error}{gitops.retry_note(error)}"
         self.alerts.raise_("history", message, "agent-kit-sync status")
         if message not in self.report.errors:
             self.report.errors.append(message)
@@ -1219,6 +1219,8 @@ class Engine:
                 after = (own_failure_text(item.key, pin_key, recorded=False) if pin_key else
                          "Until the config repo's version of the item installs here, a change from another machine to it is judged together "
                          "with this edit, so this machine may ask about the edit as if it came from another machine.")
+                if error.code == -1 and not pin_key:   # Git ran past its time limit; a pinned item still needs the step above.
+                    after = "Nothing needs repair: the next sync tries again to install the config repo's version, which holds the edit. " + after
                 self.alerts.raise_(alert, f"agent-kit-sync could not record the version of {item.key} that this machine installs with its own edit: {error}. "
                                    "The edit is committed and pushed as usual. " + after, "agent-kit-sync status")
                 # Open while this machine installs `base`, the version without the edit.
@@ -2879,7 +2881,7 @@ class Engine:
         """
         self.frozen_fields.add(module_name)
         self.unread.add(module_name)
-        message = f"agent-kit-sync could not read module {module_name} from the config repo's history, so this machine keeps the module as installed. {error}"
+        message = f"agent-kit-sync could not read module {module_name} from the config repo's history, so this machine keeps the module as installed. {error}{gitops.retry_note(error)}"
         self.alerts.raise_(f"module:{module_name}", message, "agent-kit-sync status")
         if message not in self.report.errors:
             self.report.errors.append(message)
@@ -2925,7 +2927,7 @@ class Engine:
                 replacement = self._module_fields_verdict(clone, get_planners, head)
             except Exception as error:  # noqa: BLE001 -- any failure keeps the module as installed, with the reason shown.
                 self.frozen_fields.add(clone.name)
-                self.alerts.raise_(f"module-fields:{clone.name}", f"agent-kit-sync could not check whether the config repo changed where module {clone.name} installs, so this machine keeps the module as installed. {type(error).__name__}: {error}", "agent-kit-sync status")
+                self.alerts.raise_(f"module-fields:{clone.name}", f"agent-kit-sync could not check whether the config repo changed where module {clone.name} installs, so this machine keeps the module as installed. {type(error).__name__}: {error}{gitops.retry_note(error)}", "agent-kit-sync status")
                 continue
             self.alerts.close(f"module-fields:{clone.name}")
             if replacement is not None:
@@ -3296,6 +3298,8 @@ class Engine:
             if name in self.held_back or name in self.frozen_fields:
                 continue  # Its tests alert, or its held change, says why.
             reason = next((e for e in plan.errors if e.startswith(f"module {name}:")), "")
+            if name in plan.unread:
+                reason += gitops.retry_note(plan.unread[name])
             self.alerts.raise_(f"module:{name}", f"agent-kit-sync could not install module {name}, so this machine keeps its previous version. {reason}", "agent-kit-sync status")
         for name in {m.name for m in effective} - set(plan.failed):
             self.alerts.close(f"module:{name}")

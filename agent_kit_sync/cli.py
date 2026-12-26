@@ -607,6 +607,14 @@ def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> i
         return cmd_run_mcp(args, layout)
     # Hook commands are left out: their standard output is the app's hook protocol.
     tolerate_console_encoding()
+    try:
+        return _typed_command(args, layout, launcher)
+    except gitops.GitUnanswered as error:
+        say(f"agent-kit-sync: {error}. Run the command again.")
+        return 2
+
+
+def _typed_command(args, layout: Layout, launcher: Path) -> int:
     if args.command == "sync":
         return cmd_sync(args, layout)
     if args.command == "status":

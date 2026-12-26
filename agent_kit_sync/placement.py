@@ -289,7 +289,9 @@ def place(layout: Layout, args: List[str], folder: str) -> None:
                 _log(layout, f"did not place {dest}: the installed bytes are not on record")
                 continue
             if not project_skills.ensure_excluded(checkout.root, dest, tracked):
-                _log(layout, f"did not place {dest}: it is linked, tracked, or cannot be kept out of Git")
+                reason = project_skills.failure(tracked, checkout.root, dest)
+                why = f"Git could not check it: {reason}" if reason else "it is linked, tracked, or cannot be kept out of Git"
+                _log(layout, f"did not place {dest}: {why}")
                 continue
             prefix = f"project:{len(entry['project_root'])}:{entry['project_root']}|"
             if not info["key"].startswith(prefix):

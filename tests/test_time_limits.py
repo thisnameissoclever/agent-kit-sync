@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -16,8 +17,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support import ROOT, as_home  # noqa: F401 -- ROOT puts the package on the path.
-from agent_kit_sync import cli, gitops, project_skills, register, setup
+from agent_kit_sync import cli, gitops, placement, project_skills, register, setup
 from agent_kit_sync.engine import Engine
+from agent_kit_sync.fsutil import sha256
 from agent_kit_sync.paths import Layout
 from agent_kit_sync.state import Alerts
 
@@ -155,6 +157,48 @@ class TimedOutGitIsExplained(unittest.TestCase):
                 message = engine.alerts.raise_.call_args[0][1]
                 self.assertEqual(message.endswith(". The next sync tries again."), retried, message)
 
+    def test_a_history_alert_says_a_timeout_is_tried_again_and_no_other_failure(self):
+        for code, retried in ((-1, True), (128, False)):
+            error = gitops.GitReadError(["show"], code, "no answer")
+            for name, report in (("config repo", lambda engine: Engine._history_unread(engine, error)),
+                                 ("module", lambda engine: Engine._keep_unread(engine, "work", error))):
+                with self.subTest(name=name, code=code):
+                    engine = SimpleNamespace(alerts=mock.Mock(), report=SimpleNamespace(errors=[]), frozen_fields=set(), unread=set())
+                    report(engine)
+                    message = engine.alerts.raise_.call_args[0][1]
+                    self.assertEqual(message.endswith(". The next sync tries again."), retried, message)
+
+    def test_the_checkout_hook_log_says_that_git_could_not_answer(self):
+        root = self.home / "worktree"
+        root.mkdir()
+        checkout = SimpleNamespace(root=root, common_dir=root / ".git", linked=True)
+        found = SimpleNamespace(state=placement.project_scope.FOUND, checkout=checkout)
+        record = {"files": {".claude/skills/sample/SKILL.md": {"key": "sample", "hash": sha256(b"text")}}}
+        index = SimpleNamespace(project_hooks={"main": record}, copies={"sample": {}}, rendered=lambda key: b"text")
+        with mock.patch.object(placement.project_scope, "identify", return_value=found), \
+                mock.patch.object(placement.project_scope, "identify_at", return_value=found), \
+                mock.patch.object(placement, "Index", return_value=index), \
+                mock.patch.object(project_skills, "contained", return_value=True), \
+                mock.patch.object(gitops.processes, "run", side_effect=stalled("ls-files")):
+            placement.place(self.layout, ["0" * 40], str(root))
+        logged = (self.layout.logs / "place-project-items.log").read_text(encoding="utf-8")
+        self.assertIn(f"Git could not check it: git ls-files", logged)
+        self.assertIn(f"timed out after {gitops.LOCAL_TIMEOUT} seconds", logged)
+        self.assertNotIn("cannot be kept out of Git", logged)
+
+    def test_a_typed_command_stopped_by_a_time_limit_says_to_run_it_again(self):
+        # A read, so this also covers the reads that report their own kind of error.
+        said, traced = io.StringIO(), io.StringIO()
+        with as_home(self.home), mock.patch.object(cli, "cmd_status", side_effect=lambda args, layout: gitops.head(REPO)), \
+                mock.patch.object(gitops.processes, "run", side_effect=stalled("rev-parse")), \
+                contextlib.redirect_stdout(said), contextlib.redirect_stderr(traced):
+            self.assertEqual(cli.main(["status"]), 2)
+        self.assertEqual(said.getvalue(), f"agent-kit-sync: git rev-parse --verify -q HEAD failed (-1): timed out after {gitops.LOCAL_TIMEOUT} seconds in {REPO}. Run the command again.\n")
+        self.assertEqual(traced.getvalue(), "")
+        with as_home(self.home), mock.patch.object(cli, "cmd_status", side_effect=gitops.GitError(["status"], 128, "fatal: broken")):
+            with self.assertRaises(gitops.GitError):
+                cli.main(["status"])
+
     def test_setup_check_reports_a_git_that_does_not_answer(self):
         printed = io.StringIO()
         with as_home(self.home), mock.patch.object(setup.shutil, "which", return_value="git"), \
@@ -163,6 +207,15 @@ class TimedOutGitIsExplained(unittest.TestCase):
         found = json.loads(printed.getvalue())["git"]
         self.assertIsNone(found["version"])
         self.assertIn(f"timed out after {gitops.LOCAL_TIMEOUT} seconds", found["error"])
+
+
+class LockWaits(unittest.TestCase):
+    def test_every_wait_for_the_sync_lock_is_the_shared_one(self):
+        waits = [wait for source in Path(cli.__file__).parent.glob("*.py")
+                 for wait in re.findall(r"run_lock\(layout, wait=([^)]*)\)", source.read_text(encoding="utf-8"))]
+        self.assertGreater(len(waits), 5)
+        # A background sync does not wait: it asks the running one to run again.
+        self.assertEqual(set(waits), {"LOCK_WAIT_SECONDS", "0 if args.background else LOCK_WAIT_SECONDS"})
 
 
 class HookTimeLimits(unittest.TestCase):
