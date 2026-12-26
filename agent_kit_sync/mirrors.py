@@ -36,7 +36,7 @@ from . import gitops, kiro_agents, mirror_push, project_scope, project_skills, r
 from .fsutil import atomic_write, read_or_none, sha256
 from .mirror_push import folder_of
 from .paths import APPS, Layout
-from .state import LockBusy, file_lock
+from .state import LOCK_WAIT_SECONDS, STATE_LOCK_SECONDS, LockBusy, file_lock
 
 MANIFEST = ".agents/agent-kit-sync-copies.json"
 # The manifest's format and the way copies are rendered. Raise it when either changes: a tool that knows only an earlier
@@ -44,8 +44,8 @@ MANIFEST = ".agents/agent-kit-sync-copies.json"
 VERSION = 1
 DEFAULT_SKIP_MARKER = "[skip ci]"
 KINDS = ("agents", "skills")
-FETCH_TIMEOUT = 20      # Seconds. Being offline must not hold up a sync.
-PUSH_TIMEOUT = 600      # A pre-push hook can run a repository's checks.
+FETCH_TIMEOUT = gitops.NETWORK_TIMEOUT
+PUSH_TIMEOUT = 3600     # Seconds. A pre-push hook can run a repository's checks.
 ATTEMPTS = 3
 NOTICE_SECONDS = 24 * 3600
 DAY_SECONDS = 24 * 3600
@@ -963,6 +963,16 @@ def _tail(text: str) -> str:
     return "\n".join(lines[-15:])[-1500:]
 
 
+def _holds(root: Path, primary: str, commit: str) -> bool:
+    """Whether origin's branch holds `commit` under commits pushed after it. False when that cannot be found out."""
+    try:
+        if fetch_primary(root, primary)[0] != "ok":
+            return False
+        return _git(root, "merge-base", "--is-ancestor", commit, PRIVATE + primary, check=False).returncode == 0
+    except gitops.GitError:
+        return False
+
+
 def push(root: Path, commit: str, primary: str, options=()) -> Tuple[str, str]:
     """("pushed" | "behind" | "offline" | "refused", the reason). Never forces and never passes --no-verify. `options`
     come from `mirror_push.map_hooks`, which has already stopped a push where the worktree would not run the checkout's
@@ -977,7 +987,8 @@ def push(root: Path, commit: str, primary: str, options=()) -> Tuple[str, str]:
         if error.code != -1:
             return "refused", redact(str(error))
         status, answer = _ask(root, "--heads", "origin", f"refs/heads/{primary}")
-        if status == "ok" and answer.split()[:1] == [commit]:
+        held = answer.split()[:1] if status == "ok" else []
+        if held == [commit] or (held and _holds(root, primary, commit)):
             return "pushed", ""
         return "offline", f"the push did not finish within {PUSH_TIMEOUT // 60} minutes"
     if done.returncode == 0:
@@ -1009,7 +1020,7 @@ def load_state(layout: Layout) -> Dict[str, dict]:
 
 def change_state(layout: Layout, change: Callable[[Dict[str, dict]], None]) -> None:
     """Read the records, change them, and write them back as one step. Two syncs can be mirroring different repositories."""
-    with file_lock(layout.state / "mirror-state.lock", 30):
+    with file_lock(layout.state / "mirror-state.lock", STATE_LOCK_SECONDS):
         state = load_state(layout)
         change(state)
         if state or _state_path(layout).exists():
@@ -1038,7 +1049,7 @@ def start(layout: Layout, key: str) -> None:
         record["start"] = True
         for word in ("fingerprint", "retry", "blocked"):
             record.pop(word, None)
-    with repository_lock(layout, key, 60):
+    with repository_lock(layout, key, LOCK_WAIT_SECONDS):
         change_state(layout, change)
 
 
@@ -1156,7 +1167,8 @@ def _run_planned(engine) -> None:
                         _one(engine, key, repository, mine, record, origins)
                     except Exception as error:  # noqa: BLE001 -- one repository's failure must never fail the sync.
                         record["waiting"] = redact(str(error))[:600]
-                        alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not update the copies in {repository}: {record['waiting']}", "agent-kit-sync status")
+                        alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not update the copies in {repository}: {record['waiting']}{gitops.retry_note(error)}",
+                                      "agent-kit-sync status")
                 if _named_now(layout) is None:
                     _clean_checkout(layout, key, record)   # Uninstalled during the push.
                     return
@@ -1204,7 +1216,7 @@ def cleanup(layout: Layout) -> None:
     """Remove the private refs and temporary worktrees from every mirrored checkout, before an uninstall."""
     for key, record in load_state(layout).items():
         try:
-            with repository_lock(layout, key, 5):
+            with repository_lock(layout, key, LOCK_WAIT_SECONDS):
                 _clean_checkout(layout, key, record)
         except LockBusy:
             pass

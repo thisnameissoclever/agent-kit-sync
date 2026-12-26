@@ -644,13 +644,35 @@ class RemoteTests(HardCase):
         def late(repo, *args, **kwargs):
             done = real(repo, *args, **kwargs)
             if "push" in args:
-                raise gitops.GitError(args, -1, "timed out after 600 seconds")
+                raise gitops.GitError(args, -1, "timed out after 3600 seconds")
             return done
 
         with mock.patch.object(gitops, "run", late):
             engine, _report = self.sync(machine)
         self.clean(engine)
         self.assertLessEqual(GENERATED, set(self.state(machine)["copies"]))
+
+    def test_a_push_that_timed_out_under_a_later_commit_counts_as_pushed(self):
+        machine, _repo = self.setup_mirror()
+        real, pushed = gitops.run, []
+
+        def late(repo, *args, **kwargs):
+            done = real(repo, *args, **kwargs)
+            if "push" in args and not pushed:   # The helper's own push comes through here too.
+                pushed.append(True)
+                self.publish({"later.txt": "somebody pushed after it\n"})
+                raise gitops.GitError(args, -1, "timed out after 3600 seconds")
+            return done
+
+        with mock.patch.object(gitops, "run", late):
+            engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertNotIn("retry", self.state(machine))
+        self.assertLessEqual(GENERATED, set(self.state(machine)["copies"]))
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(self.head(), head, "pushed again")
 
     def test_no_ref_fetch_head_or_reflog_of_the_checkout_changes(self):
         machine, repo = self.setup_mirror()

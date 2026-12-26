@@ -7,7 +7,7 @@ import signal
 import subprocess
 import sys
 
-END_LIMIT = 10   # Seconds to collect what a killed tree had already written.
+END_LIMIT = 60   # Seconds to collect what a killed tree had already written.
 
 
 def options(kwargs):

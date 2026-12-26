@@ -32,7 +32,7 @@ from .fsutil import sha256
 from .paths import Layout
 from .project_skills import TEMPORARY_PREFIX
 
-CHECKOUT_TIMEOUT = 600   # Seconds to write a repository's files, filters included.
+CHECKOUT_TIMEOUT = 1800  # Seconds to write a repository's files, filters included.
 _REPARSE_POINT = 0x400
 HOOKS_FILES = 200                    # The most a generated hooks folder may hold to be copied.
 HOOKS_BYTES = 5 * 1024 * 1024
