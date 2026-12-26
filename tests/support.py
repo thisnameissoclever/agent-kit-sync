@@ -50,7 +50,8 @@ def remove_tree(path) -> None:
 
 
 def git(repo, *args):
-    return gitops.run(Path(repo) if repo else None, *args, env=gitops.identity_env(IDENTITY)).stdout.decode()
+    # The limit only catches a hung command. A clone of the whole repository on a busy machine can take minutes.
+    return gitops.run(Path(repo) if repo else None, *args, timeout=300, env=gitops.identity_env(IDENTITY)).stdout.decode()
 
 
 @contextmanager
