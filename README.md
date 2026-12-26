@@ -202,10 +202,10 @@ apps = ["claude", "codex"]
 
 The projects folder must contain a direct child named `sample-app`, ignoring case. Its effective Git origin must identify `example-org/sample-app`. That folder is the main checkout. The sync installs the items in it and in every linked worktree of it, wherever the worktree sits. A worktree counts when its folder exists and its Git files and the main checkout's point at each other. A worktree may be reached through a symbolic link or a Windows junction: the sync follows it to the real folder and refuses links only below that. The main checkout itself must be reached without one.
 
-| Item | Claude Code | Codex | Cursor | Antigravity |
-|---|---|---|---|---|
-| Skill `AB-review` | `.claude/skills/AB-review/` | `.agents/skills/AB-review/` | `.agents/skills/AB-review/` | `.agents/skills/AB-review/` |
-| Subagent `pre-merge-reviewer` | `.claude/agents/pre-merge-reviewer.md` | `.codex/agents/pre-merge-reviewer.toml` | `.cursor/agents/pre-merge-reviewer.md`, only when neither Claude Code nor Codex gets the item | `.agents/agents/pre-merge-reviewer.md` |
+| Item | Claude Code | Codex | Cursor | Antigravity | Kiro |
+|---|---|---|---|---|---|
+| Skill `AB-review` | `.claude/skills/AB-review/` | `.agents/skills/AB-review/` | `.agents/skills/AB-review/` | `.agents/skills/AB-review/` | `.agents/skills/AB-review/` |
+| Subagent `pre-merge-reviewer` | `.claude/agents/pre-merge-reviewer.md` | `.codex/agents/pre-merge-reviewer.toml` | `.cursor/agents/pre-merge-reviewer.md`, only when neither Claude Code nor Codex gets the item | `.agents/agents/pre-merge-reviewer.md` | `.kiro/agents/pre-merge-reviewer.json` |
 
 An app gets its file when this machine has the app and the module and item name it. Kiro reads `.agents/skills/` in a project, so a project skill gets no second copy for it. Kiro's copy of a project subagent is the same JSON as its global one, and an edit of it is not carried back, as for the other project copies. Whether Codex and Cursor load project subagents from these folders has not been checked against a running app, and no Kiro session has run one.
 

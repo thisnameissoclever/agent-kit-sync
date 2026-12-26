@@ -2,6 +2,7 @@
 
 import io
 import json
+import os
 import shutil
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -288,6 +289,34 @@ class KiroTests(ItemCase):
         with machine.env(), redirect_stdout(out):
             main(["doctor"])
         self.assertEqual(out.getvalue().count("does not get TodoWrite"), 1)
+
+    def test_apps_decides_whether_kiro_gets_the_project_agent(self):
+        machine, repo = self.setup_agent(apps=("claude", "kiro"), manifest=MANIFEST + 'apps = ["claude"]\n')
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertTrue(self.agent(repo).is_file())
+        self.assertFalse((repo / ".kiro").exists())
+        self.change(MANIFEST + 'apps = ["kiro"]\n')
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertTrue(self.kiro(repo).is_file())
+        self.assertFalse(self.agent(repo).exists())
+
+    def test_a_copy_git_stops_ignoring_is_reported_and_uninstall_names_a_copy_left_in_place(self):
+        machine, repo = self.setup_agent(apps=("kiro",))
+        tree = self.worktree(machine, repo)
+        machine.sync()
+        (tree / ".gitignore").write_text(".kiro/*\n!.kiro/agents/\n!.kiro/agents/*\n", encoding="utf-8")
+        engine, _report = machine.sync()
+        alert, = engine.alerts.open()
+        self.assertIn(str(self.kiro(tree)), alert["message"])
+        self.assertIn("no longer ignores", alert["message"])
+        os.rename(tree, self.tmp / "away")
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            self.assertEqual(main(["uninstall", "--yes", "--without-sync"]), 0)
+        self.assertIn("  " + str(self.kiro(tree)), out.getvalue().splitlines())
+        self.assertNotIn("  " + str(self.kiro(repo)), out.getvalue().splitlines())
 
     def test_a_project_skill_uses_the_agents_folder(self):
         manifest = ('[[project_skills]]\nname = "checks"\ndir = "skills/checks"\n'
