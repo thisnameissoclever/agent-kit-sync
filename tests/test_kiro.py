@@ -298,8 +298,8 @@ TOOL_VALUES = ("Read", "Bash", "Write, Agent", "*", "[Bash]", "")
 VALUES = {
     "tools": TOOL_VALUES, "claude.tools": TOOL_VALUES, "disallowedTools": TOOL_VALUES, "claude.disallowedTools": TOOL_VALUES,
     "permissionMode": ("default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan", ""),
-    "claude.permissionMode": ("default", "bypassPermissions", "plan"),
-    "readonly": ("true", "false", ""), "cursor.readonly": ("true", "false"),
+    "claude.permissionMode": ("default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan", ""),
+    "readonly": ("true", "yes", "on", "false", "no", "off", ""), "cursor.readonly": ("true", "yes", "on", "false", "no", "off", ""),
     "codex.sandbox_mode": ("read-only", "workspace-write", "danger-full-access", "other"),
     "kiro.model": ("sample-model",),
 }
@@ -704,7 +704,7 @@ class KiroSyncTests(TwoMachines):
         self.assertNotIn("edited on this computer", message)
 
     def test_an_edit_from_another_app_is_carried_back_past_a_kiro_refusal(self):
-        m1, _good = self._hooks_installed()
+        m1, _good = self._hooks_installed("disallowedTools: Bahs")
         m1.sync()
         claude = m1.path(".claude", "agents", "helper.md")
         m1.write(claude, claude.read_text(encoding="utf-8") + "Check twice.\n")
