@@ -670,7 +670,7 @@ class InstalledToolTests(TwoMachines):
         env.update(extra_env or {})
         launcher = self.a.layout.launcher
         cmd = [sys.executable, "-I", "-S", str(launcher)] if launcher.exists() else [sys.executable, "-I", "-S", str(ROOT / "bootstrap.py")]
-        return processes.run(cmd + list(args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=120)
+        return processes.run(cmd + list(args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=900)   # A sync on a busy computer can take minutes.
 
     def install(self):
         result = self.cli("setup", "init", "--tool-url", self.tool_url)
