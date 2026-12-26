@@ -162,7 +162,10 @@ class _Server:
             self.process.wait(timeout=CLOSE_SECONDS)
         except processes.subprocess.TimeoutExpired:
             self.process.kill()
-            self.process.wait(timeout=CLOSE_SECONDS)
+            try:
+                self.process.wait(timeout=CLOSE_SECONDS)
+            except processes.subprocess.TimeoutExpired:
+                raise TimeoutError(f"Codex's app server did not exit within {CLOSE_SECONDS} seconds of being stopped") from None
         # Close standard output only after the reader has reached its end. A child process that
         # outlived the server can hold the pipe open, and closing it under a blocked reader blocks.
         self.reader.join(timeout=1)

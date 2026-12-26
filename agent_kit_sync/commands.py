@@ -754,7 +754,9 @@ def _dry_dispatch(layout: Layout, app: str, event: str):
     env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1")
     try:
         result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=HOOK_CHECK_SECONDS, env=env)
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except subprocess.TimeoutExpired:
+        return 1, f"timed out after {HOOK_CHECK_SECONDS} seconds"
+    except OSError as error:
         return 1, str(error)
     # A dispatcher that succeeded is judged by its answer alone; a failed one is reported with all it printed.
     said = result.stdout if result.returncode == 0 else result.stderr + result.stdout

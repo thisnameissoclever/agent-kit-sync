@@ -373,7 +373,8 @@ def desired_entries(layout: Layout, machine: Machine, app: str, hooks: List[dict
             # Codex clamps longer SessionEnd timeouts and reports a warning for each workspace.
             handler["timeout"] = 3
         else:
-            handler["timeout"] = max(60, spec.get("seconds", 0) + 5)
+            # The dispatcher starts each hook in turn, so its entry outlasts all their limits together.
+            handler["timeout"] = max(120, spec.get("seconds", 0) + 60)
         matcher = spec["matcher"] if event in ("pre_tool_use", "post_tool_use") else ("" if app == "claude" else None)
         result[native] = {"matcher": matcher, "handler": handler}
     return result

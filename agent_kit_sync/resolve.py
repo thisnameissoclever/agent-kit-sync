@@ -93,6 +93,8 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
     except ConfigError as error:
         print(f"agent-kit-sync cannot read the config repo, so this held change stays as it is until the config repo is corrected: {error}")
         return 1
+    except gitops.GitUnanswered:
+        raise   # It may be another repository that did not answer; the command entry point says to run it again.
     except gitops.GitReadError as error:
         print(f"Git could not read the config repo, so this held change stays as it is: {error}")
         return 1

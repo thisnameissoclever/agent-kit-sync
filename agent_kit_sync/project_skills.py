@@ -70,7 +70,7 @@ def _origin(root):
         reason = str(error)
         if isinstance(error, gitops.GitError) and not isinstance(error, gitops.GitUnanswered):
             reason = f"git remote get-url failed with exit code {error.code}"   # Git's own output can quote the remote's address.
-        raise ValueError(f"cannot read project origin of {root}. {reason}. The next sync tries again.") from error
+        raise ValueError(f"cannot read project origin of {root}. {reason}. The next sync tries again.") from None
     if len(urls) != 1:
         return None
     match = _ORIGIN.fullmatch(urls[0])

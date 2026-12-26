@@ -44,7 +44,7 @@ WRITE_TOOLS = {
     "antigravity": ["write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"],
 }
 CLAUDE_MIN_ON_FAILURE = (2, 1, 295)
-DEFAULT_HOOK_SECONDS = 60   # The time limit of a synced hook that declares none.
+DEFAULT_HOOK_SECONDS = 300   # The time limit of a synced hook that declares none.
 
 
 def tool_kind(app: str, name: str) -> str:

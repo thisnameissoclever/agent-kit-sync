@@ -135,6 +135,7 @@ class VaultSyncResult:
     conflicts: List[dict] = field(default_factory=list)
     errors: List[str] = field(default_factory=list)
     locked: bool = False
+    unanswered: Set[str] = field(default_factory=set)   # items left alone because Git did not answer
 
 
 def _b64_exact(value, expected_len: Optional[int] = None, *, allow_empty: bool = False) -> bool:
@@ -319,6 +320,8 @@ def _origin_matches(root: Path, allowed: Set[str]) -> bool:
     """Return True when `root`'s single `origin` remote resolves to a repo in `allowed`, ignoring folder name."""
     try:
         urls = project_skills._git(root, "remote", "get-url", "--all", "origin").decode("utf-8").splitlines()
+    except gitops.GitUnanswered:
+        raise   # No answer says nothing about where the checkout came from.
     except (gitops.GitError, UnicodeError, OSError):
         return False
     if len(urls) != 1:
@@ -363,10 +366,17 @@ def find_primary_checkout(machine: Machine, repository: str) -> Optional[Path]:
     resolved_projects = project_scope.resolved_path(projects_dir)
     preferred = [e for e in entries if e.name.casefold() == repo_name]
     fallback = [e for e in entries if e.name.casefold() != repo_name and not e.name.startswith(".")]
+    unanswered = None
     for entry in preferred + fallback:
-        matched = _verified_primary_checkout(resolved_projects, entry, allowed)
+        try:
+            matched = _verified_primary_checkout(resolved_projects, entry, allowed)
+        except gitops.GitUnanswered as error:
+            unanswered = error   # Another folder may still be the checkout.
+            continue
         if matched is not None:
             return matched
+    if unanswered is not None:
+        raise unanswered   # One of the folders that did not answer may be the checkout.
     return None
 
 
@@ -378,6 +388,8 @@ def _is_git_tracked(root: Path, rel_posix: str) -> bool:
         if gitops.head(root) is not None:
             tracked_bytes += project_skills._git(root, "ls-tree", "-r", "--name-only", "-z", "HEAD", "--", *paths)
         tracked = tracked_bytes.split(b"\0")
+    except gitops.GitUnanswered:
+        raise
     except (gitops.GitError, OSError, UnicodeError):
         return True
     target = rel_posix.casefold() if WINDOWS else rel_posix
@@ -398,6 +410,8 @@ def _ensure_git_ignored(root: Path, rel_posix: str) -> bool:
         res = gitops.run(root, "check-ignore", "--no-index", "-q", "--", rel_posix, check=False, strip_config=True)
         if res.returncode == 0:
             return True
+    except gitops.GitUnanswered:
+        raise
     except (gitops.GitError, OSError):
         return False
     found = project_scope.identify_at(root)
@@ -420,6 +434,8 @@ def _ensure_git_ignored(root: Path, rel_posix: str) -> bool:
             atomic_write(exclude, content + rule + b"\n", expect=None if old is None else sha256(old))
         check = gitops.run(root, "check-ignore", "--no-index", "-q", "--", rel_posix, check=False, strip_config=True)
         return check.returncode == 0
+    except gitops.GitUnanswered:
+        raise
     except (OSError, gitops.GitError, ChangedUnderneath):
         return False
 
@@ -571,6 +587,14 @@ def _active_vault_items(layout: Layout, machine: Machine, modules: List[Module],
     return out
 
 
+def _leave_unanswered(alerts, result: VaultSyncResult, item: Item, error: gitops.GitUnanswered) -> None:
+    """Skip an item Git did not answer about: nothing is known about it, so it is neither judged nor cleared."""
+    result.skipped[item.key] = "git-unanswered"
+    result.unanswered.add(item.key)
+    alerts.raise_(f"vault-unsafe:{item.key}", f"Skipped vault item {item.key}: Git could not check its target {item.data['target']}: {error}. "
+                  "The next sync tries again.", "agent-kit-sync status")
+
+
 def carry_back_vault(layout: Layout, machine: Machine, modules: List[Module], index, held, alerts) -> VaultSyncResult:
     """Encrypt locally edited vault target files back into the config repo before `commit_local`."""
     result = VaultSyncResult()
@@ -584,7 +608,11 @@ def carry_back_vault(layout: Layout, machine: Machine, modules: List[Module], in
         repository = item.data.get("repository")
         vault_name = item.data.get("vault", "default")
         bundle_path = module.root / Path(*PurePosixPath(item.data["bundle"]).parts)
-        _root, dest, status = resolve_destination(layout, machine, target, repository)
+        try:
+            _root, dest, status = resolve_destination(layout, machine, target, repository)
+        except gitops.GitUnanswered as error:
+            _leave_unanswered(alerts, result, item, error)
+            continue
         if status != "ok" or dest is None:
             result.skipped[item.key] = status
             continue
@@ -634,7 +662,7 @@ def carry_back_vault(layout: Layout, machine: Machine, modules: List[Module], in
             _passphrase_alert(alerts, f"Vault '{vault_name}' failed authentication. Re-unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
         except VaultError as error:
             result.errors.append(f"{item.key}: {error}")
-    if auth_ok and not result.locked and not result.errors:
+    if auth_ok and not result.locked and not result.errors and not result.unanswered:
         alerts.close("vault-passphrase")
     return result
 
@@ -651,8 +679,13 @@ def apply_vault(
     trees=None,
     carried_this_run: Optional[Set[str]] = None,
     clear_carried: bool = True,
+    unchecked: Optional[Set[str]] = None,
 ) -> VaultSyncResult:
-    """Decrypt updated or missing vault bundles into present primary checkouts and local secrets."""
+    """Decrypt updated or missing vault bundles into present primary checkouts and local secrets.
+
+    `unchecked` names the items whose local edit Git did not let this run carry back, which therefore
+    are left alone: comparing them now would read the edit as a conflict.
+    """
     result = VaultSyncResult()
     items = _active_vault_items(layout, machine, modules, plan_vault_files=plan_vault_files)
     if not items:
@@ -661,115 +694,122 @@ def apply_vault(
     auth_ok = False
     auth_failed = False
     for module, item in items:
-        target = item.data["target"]
-        repository = item.data.get("repository")
-        vault_name = item.data.get("vault", "default")
-        bundle_rel = item.data["bundle"]
-        tree = trees.get(item.key) if trees else None
-        bundle_bytes = tree.read(bundle_rel) if tree is not None else read_or_none(module.root / Path(*PurePosixPath(bundle_rel).parts))
-        if bundle_bytes is None:
-            result.errors.append(f"{item.key}: missing encrypted bundle {bundle_rel}")
-            continue
-        root, dest, status = resolve_destination(layout, machine, target, repository)
-        if status == "repository-not-cloned":
-            result.skipped[item.key] = status
-            alerts.close(f"vault-unsafe:{item.key}")
-            continue
-        if status != "ok" or dest is None:
-            result.skipped[item.key] = status
-            alerts.raise_(f"vault-unsafe:{item.key}", f"Skipped vault item {item.key}: target {target} is blocked ({status}).", "agent-kit-sync status")
-            continue
-        alerts.close(f"vault-unsafe:{item.key}")
-        if vault_name not in passphrases:
-            passphrases[vault_name] = keychain.get_passphrase(layout, vault=vault_name)
-        passphrase = passphrases[vault_name]
-        if not passphrase:
-            result.locked = True
-            _passphrase_alert(alerts, f"Encrypted vault items cannot sync until vault '{vault_name}' is unlocked on this machine. Unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
+        if unchecked and item.key in unchecked:
+            result.skipped[item.key] = "git-unanswered"
+            result.unanswered.add(item.key)   # The carry-back's alert says why.
             continue
         try:
-            remote_plain = decrypt_bytes(bundle_bytes, passphrase)
-            auth_ok = True
-        except VaultAuthError as error:
-            auth_failed = True
-            result.errors.append(f"{item.key}: {error}")
-            _passphrase_alert(alerts, f"Vault '{vault_name}' failed authentication. Re-unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
-            continue
-        except VaultError as error:
-            result.errors.append(f"{item.key}: {error}")
-            continue
-        remote_sha = sha256(remote_plain)
-        bundle_sha = sha256(bundle_bytes)
-        local_bytes = read_or_none(dest)
-        rec = index.vault.get(item.key)
-
-        if local_bytes is None:
-            if root is None:
-                (layout.local / "secrets").mkdir(parents=True, exist_ok=True)
-                private_dir(layout.local / "secrets")
-            elif not _ensure_git_ignored(root, target):
-                result.errors.append(f"{item.key}: could not add {target} to .git/info/exclude in {root}")
+            target = item.data["target"]
+            repository = item.data.get("repository")
+            vault_name = item.data.get("vault", "default")
+            bundle_rel = item.data["bundle"]
+            tree = trees.get(item.key) if trees else None
+            bundle_bytes = tree.read(bundle_rel) if tree is not None else read_or_none(module.root / Path(*PurePosixPath(bundle_rel).parts))
+            if bundle_bytes is None:
+                result.errors.append(f"{item.key}: missing encrypted bundle {bundle_rel}")
+                continue
+            root, dest, status = resolve_destination(layout, machine, target, repository)
+            if status == "repository-not-cloned":
+                result.skipped[item.key] = status
+                alerts.close(f"vault-unsafe:{item.key}")
+                continue
+            if status != "ok" or dest is None:
+                result.skipped[item.key] = status
+                alerts.raise_(f"vault-unsafe:{item.key}", f"Skipped vault item {item.key}: target {target} is blocked ({status}).", "agent-kit-sync status")
+                continue
+            alerts.close(f"vault-unsafe:{item.key}")
+            if vault_name not in passphrases:
+                passphrases[vault_name] = keychain.get_passphrase(layout, vault=vault_name)
+            passphrase = passphrases[vault_name]
+            if not passphrase:
+                result.locked = True
+                _passphrase_alert(alerts, f"Encrypted vault items cannot sync until vault '{vault_name}' is unlocked on this machine. Unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
                 continue
             try:
-                atomic_write(dest, remote_plain, mode=0o600)
-            except (OSError, ChangedUnderneath) as error:
+                remote_plain = decrypt_bytes(bundle_bytes, passphrase)
+                auth_ok = True
+            except VaultAuthError as error:
+                auth_failed = True
+                result.errors.append(f"{item.key}: {error}")
+                _passphrase_alert(alerts, f"Vault '{vault_name}' failed authentication. Re-unlock it via `agent-kit-sync vault enroll` from an unlocked machine or `agent-kit-sync vault unlock --gui`.")
+                continue
+            except VaultError as error:
                 result.errors.append(f"{item.key}: {error}")
                 continue
-            index.vault[item.key] = {
-                "plain_sha256": remote_sha,
-                "bundle_sha256": bundle_sha,
-                "target": target,
-                "repository": repository or "",
-            }
-            result.decrypted.append(item.key)
-            _clear_vault_conflict(held, alerts, item.key)
-            continue
+            remote_sha = sha256(remote_plain)
+            bundle_sha = sha256(bundle_bytes)
+            local_bytes = read_or_none(dest)
+            rec = index.vault.get(item.key)
 
-        local_sha = sha256(local_bytes)
-        if local_sha == remote_sha:
-            if root is not None:
-                _ensure_git_ignored(root, target)
-            entry_rec = {
-                "plain_sha256": remote_sha,
-                "bundle_sha256": bundle_sha,
-                "target": target,
-                "repository": repository or "",
-            }
-            if (tree is not None or not clear_carried) and rec and rec.get("carried_bundle_sha256"):
-                entry_rec["carried_bundle_sha256"] = rec["carried_bundle_sha256"]
-            index.vault[item.key] = entry_rec
-            _clear_vault_conflict(held, alerts, item.key)
-            continue
-
-        if rec is not None and local_sha == rec.get("plain_sha256"):
-            local_carried = bool(carried_this_run and item.key in carried_this_run) or (
-                rec.get("carried_bundle_sha256") is not None and rec.get("carried_bundle_sha256") == rec.get("bundle_sha256")
-            )
-            if local_carried and bundle_sha != rec.get("bundle_sha256"):
-                entry = _hold_vault_conflict(held, alerts, item.key, target, repository, local_bytes, remote_plain)
-                result.conflicts.append(entry)
+            if local_bytes is None:
+                if root is None:
+                    (layout.local / "secrets").mkdir(parents=True, exist_ok=True)
+                    private_dir(layout.local / "secrets")
+                elif not _ensure_git_ignored(root, target):
+                    result.errors.append(f"{item.key}: could not add {target} to .git/info/exclude in {root}")
+                    continue
+                try:
+                    atomic_write(dest, remote_plain, mode=0o600)
+                except (OSError, ChangedUnderneath) as error:
+                    result.errors.append(f"{item.key}: {error}")
+                    continue
+                index.vault[item.key] = {
+                    "plain_sha256": remote_sha,
+                    "bundle_sha256": bundle_sha,
+                    "target": target,
+                    "repository": repository or "",
+                }
+                result.decrypted.append(item.key)
+                _clear_vault_conflict(held, alerts, item.key)
                 continue
-            if root is not None and not _ensure_git_ignored(root, target):
-                result.errors.append(f"{item.key}: could not add {target} to .git/info/exclude in {root}")
-                continue
-            try:
-                atomic_write(dest, remote_plain, mode=0o600, expect=local_sha)
-            except (OSError, ChangedUnderneath) as error:
-                result.errors.append(f"{item.key}: {error}")
-                continue
-            index.vault[item.key] = {
-                "plain_sha256": remote_sha,
-                "bundle_sha256": bundle_sha,
-                "target": target,
-                "repository": repository or "",
-            }
-            result.decrypted.append(item.key)
-            _clear_vault_conflict(held, alerts, item.key)
-            continue
 
-        entry = _hold_vault_conflict(held, alerts, item.key, target, repository, local_bytes, remote_plain)
-        result.conflicts.append(entry)
+            local_sha = sha256(local_bytes)
+            if local_sha == remote_sha:
+                if root is not None:
+                    _ensure_git_ignored(root, target)
+                entry_rec = {
+                    "plain_sha256": remote_sha,
+                    "bundle_sha256": bundle_sha,
+                    "target": target,
+                    "repository": repository or "",
+                }
+                if (tree is not None or not clear_carried) and rec and rec.get("carried_bundle_sha256"):
+                    entry_rec["carried_bundle_sha256"] = rec["carried_bundle_sha256"]
+                index.vault[item.key] = entry_rec
+                _clear_vault_conflict(held, alerts, item.key)
+                continue
 
-    if auth_ok and not auth_failed and not result.locked:
+            if rec is not None and local_sha == rec.get("plain_sha256"):
+                local_carried = bool(carried_this_run and item.key in carried_this_run) or (
+                    rec.get("carried_bundle_sha256") is not None and rec.get("carried_bundle_sha256") == rec.get("bundle_sha256")
+                )
+                if local_carried and bundle_sha != rec.get("bundle_sha256"):
+                    entry = _hold_vault_conflict(held, alerts, item.key, target, repository, local_bytes, remote_plain)
+                    result.conflicts.append(entry)
+                    continue
+                if root is not None and not _ensure_git_ignored(root, target):
+                    result.errors.append(f"{item.key}: could not add {target} to .git/info/exclude in {root}")
+                    continue
+                try:
+                    atomic_write(dest, remote_plain, mode=0o600, expect=local_sha)
+                except (OSError, ChangedUnderneath) as error:
+                    result.errors.append(f"{item.key}: {error}")
+                    continue
+                index.vault[item.key] = {
+                    "plain_sha256": remote_sha,
+                    "bundle_sha256": bundle_sha,
+                    "target": target,
+                    "repository": repository or "",
+                }
+                result.decrypted.append(item.key)
+                _clear_vault_conflict(held, alerts, item.key)
+                continue
+
+            entry = _hold_vault_conflict(held, alerts, item.key, target, repository, local_bytes, remote_plain)
+            result.conflicts.append(entry)
+        except gitops.GitUnanswered as error:
+            _leave_unanswered(alerts, result, item, error)
+
+    if auth_ok and not auth_failed and not result.locked and not result.unanswered:
         alerts.close("vault-passphrase")
     return result

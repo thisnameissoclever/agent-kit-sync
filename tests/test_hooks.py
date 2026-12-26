@@ -183,8 +183,8 @@ class DispatcherTimeoutTests(unittest.TestCase):
             with mock.patch.object(register, "os_name", return_value=system), mock.patch.object(register, "git_bash", return_value=None):
                 for app, event, expected in (
                     ("codex", "SessionEnd", 3),
-                    ("codex", "Stop", 95),
-                    ("claude", "SessionEnd", 95),
+                    ("codex", "Stop", 150),
+                    ("claude", "SessionEnd", 150),
                 ):
                     with self.subTest(system=system, app=app, event=event):
                         entries = register.desired_entries(layout, machine, app, hooks, False)

@@ -363,6 +363,7 @@ class Engine:
         self.replace_existing: Set[str] = set() # "app|module/item" allowed to overwrite unmanaged files
         self.carried: Dict[str, Optional[str]] = {}  # copy or block keys carried back, with their hash when found
         self.carried_text: Dict[str, str] = {}       # the same keys, with the hash of the text that was carried back
+        self._carry_unanswered: Set[str] = set()     # items whose edit waits because Git did not answer about it
         self._carried_fixed_source: Dict[str, Tuple[str, str, bytes]] = {}  # fixed-place copy_key: (item_key, source_rel, carried bytes)
         self._current_modules: List[Module] = []
         self.restoring = False                  # uninstall: put back files the tool replaced
@@ -378,6 +379,7 @@ class Engine:
         self._checked: Set[str] = set()                 # Copies Git confirmed it ignores, to record what decides that.
         self._scoped_in_config: Set[str] = set()   # keys of every section the config repo scopes
         self._vault_carried: Set[str] = set()      # vault item keys encrypted locally before merge in this run
+        self._vault_unchecked: Set[str] = set()    # vault item keys Git did not let this run carry back
 
     # ------------------------------------------------------------ loading
 
@@ -479,7 +481,10 @@ class Engine:
             for item_key in self.report.deletions:
                 self.index.items.pop(item_key, None)
             self.index.save()  # The own versions recorded for the edits, which a later failure must not lose.
-        self._vault_carried = set()
+        for alert in self.alerts.open():
+            if alert["key"].startswith("carry:") and alert["key"][len("carry:"):] not in self._carry_unanswered:
+                self.alerts.close(alert["key"])
+        self._vault_carried, self._vault_unchecked = set(), set()
         self._carry_back_vault(modules)
         try:
             self.commit_local("Sync edits from " + self.machine.name)
@@ -773,6 +778,8 @@ class Engine:
         return any(self.machine.overrides.get(key, {}).get("kind") == "disable" for key in (item_key.split("/", 1)[0], item_key))
 
     def frozen(self, item_key: str) -> bool:
+        if item_key in self._carry_unanswered:
+            return True   # Its edited copies stay as they are until a sync can carry the edit back.
         info = self.index.items.get(item_key, {})
         frozen = info.get("frozen")
         if frozen and self.held.find(frozen) is None:
@@ -1101,6 +1108,15 @@ class Engine:
                 continue
             try:
                 self._carry_item(module, item, item_changes)
+            except gitops.GitUnanswered as error:
+                # Nothing is known about the edit, so there is nothing to hold or ask about. Before the read
+                # nothing was written, and this run treats the item as frozen.
+                self._carry_unanswered.add(item_key)
+                for change in item_changes:
+                    self.carried.pop(change.copy_key, None)
+                    self.carried_text.pop(change.copy_key, None)
+                paths = " and ".join(sorted({str(change.path) for change in item_changes if change.path}))
+                self.alerts.raise_(f"carry:{item_key}", _not_checked(paths or item_key, error), "agent-kit-sync status")
             except (render.RenderError, sections.MarkerError, settings.SettingsError, UnicodeDecodeError, gitops.GitReadError) as error:
                 # A GitReadError: the version installed here could not be read, so the edit cannot be told
                 # apart from a change to it that is not installed here.
@@ -1109,7 +1125,7 @@ class Engine:
     def _carry_back_vault(self, modules: List[Module]) -> None:
         from . import vault
         res = vault.carry_back_vault(self.layout, self.machine, modules, self.index, self.held, self.alerts)
-        self._vault_carried = set(res.encrypted)
+        self._vault_carried, self._vault_unchecked = set(res.encrypted), res.unanswered
         if res.encrypted:
             for key in res.encrypted:
                 if key not in self.report.edits:
@@ -3328,6 +3344,8 @@ class Engine:
                     continue
                 if self._disabled_incoming(item.key):
                     continue  # A disabled source version has not been approved or installed.
+                if item.key in self._carry_unanswered:
+                    continue  # Nothing of it installed, so a change merged just now is not yet its installed version.
                 tree = tree_for(module, item)
                 info = self.index.items.setdefault(item.key, {})
                 if item.key in trees and not module.local:
@@ -3362,7 +3380,7 @@ class Engine:
         for item_key in list(self.index.items):
             if item_key.split("/", 1)[0] in self.failed_modules:
                 continue
-            if item_key not in present and not self.index.items[item_key].get("frozen") and not (self.restoring and self.index.items[item_key].get("adopted")):
+            if item_key not in present and item_key not in self._carry_unanswered and not self.index.items[item_key].get("frozen") and not (self.restoring and self.index.items[item_key].get("adopted")):
                 del self.index.items[item_key]
         for item_key in list(self.index.vault):
             if item_key.split("/", 1)[0] in self.failed_modules:
@@ -3388,6 +3406,7 @@ class Engine:
             trees=trees,
             carried_this_run=self._vault_carried,
             clear_carried=False,
+            unchecked=self._vault_unchecked,
         )
         for entry in vault_res.conflicts:
             entry_id = entry.get("id")

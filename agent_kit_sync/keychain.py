@@ -205,11 +205,17 @@ def _decode_secret_b64(raw: str) -> str:
     return raw
 
 
+def _run(failing: str, cmd: list, **options) -> subprocess.CompletedProcess:
+    """Run one keychain command. A stalled one raises KeychainError, which starts with `failing`."""
+    try:
+        return processes.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS, **options)
+    except subprocess.TimeoutExpired:
+        raise KeychainError(f"{failing}: timed out after {KEYCHAIN_SECONDS} seconds") from None
+
+
 def _macos_read(target: str) -> Optional[str]:
-    result = processes.run(
-        ["security", "find-generic-password", "-s", target, "-a", ACCOUNT_NAME, "-w"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
-    )
+    result = _run(f"macOS Keychain could not read {target}",
+                  ["security", "find-generic-password", "-s", target, "-a", ACCOUNT_NAME, "-w"])
     if result.returncode == 0:
         text = result.stdout.decode("utf-8", "replace").rstrip("\r\n")
         return _decode_secret_b64(text) if text else None
@@ -225,20 +231,14 @@ def _macos_write(target: str, passphrase: str) -> None:
     encoded = _encode_secret_b64(passphrase)
     # Pipe through `security -i` so the secret never appears on argv.
     cmd = f"add-generic-password -U -s {target} -a {ACCOUNT_NAME} -w {encoded}\n"
-    result = processes.run(
-        ["security", "-i"],
-        input=cmd.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
-    )
+    result = _run(f"macOS Keychain could not store {target}", ["security", "-i"], input=cmd.encode("utf-8"))
     if result.returncode != 0:
         err = result.stderr.decode("utf-8", "replace").strip()
         raise KeychainError(f"macOS Keychain could not store {target}: {err or f'exit {result.returncode}'}")
 
 
 def _macos_delete(target: str) -> bool:
-    result = processes.run(
-        ["security", "delete-generic-password", "-s", target, "-a", ACCOUNT_NAME],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
-    )
+    result = _run(f"macOS Keychain could not delete {target}", ["security", "delete-generic-password", "-s", target, "-a", ACCOUNT_NAME])
     if result.returncode == 0:
         return True
     err = result.stderr.decode("utf-8", "replace").strip()
@@ -252,10 +252,7 @@ def _macos_delete(target: str) -> bool:
 
 def _linux_read(layout: Layout, target: str, vault: str) -> Optional[str]:
     if shutil.which("secret-tool"):
-        result = processes.run(
-            ["secret-tool", "lookup", "service", target, "account", ACCOUNT_NAME],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
-        )
+        result = _run(f"secret-tool could not read {target}", ["secret-tool", "lookup", "service", target, "account", ACCOUNT_NAME])
         if result.returncode == 0:
             val = result.stdout.decode("utf-8", "replace").rstrip("\r\n")
             return val or None
@@ -264,10 +261,9 @@ def _linux_read(layout: Layout, target: str, vault: str) -> Optional[str]:
 
 def _linux_write(layout: Layout, target: str, vault: str, passphrase: str) -> str:
     if shutil.which("secret-tool"):
-        result = processes.run(
-            ["secret-tool", "store", f"--label=agent-kit-sync vault ({vault})", "service", target, "account", ACCOUNT_NAME],
-            input=passphrase.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
-        )
+        result = _run(f"secret-tool could not store {target}",
+                      ["secret-tool", "store", f"--label=agent-kit-sync vault ({vault})", "service", target, "account", ACCOUNT_NAME],
+                      input=passphrase.encode("utf-8"))
         if result.returncode == 0:
             return "linux-secret-service"
     _file_write(_file_store_path(layout), vault, passphrase)
@@ -277,10 +273,7 @@ def _linux_write(layout: Layout, target: str, vault: str, passphrase: str) -> st
 def _linux_delete(layout: Layout, target: str, vault: str) -> bool:
     deleted = False
     if shutil.which("secret-tool"):
-        result = processes.run(
-            ["secret-tool", "clear", "service", target, "account", ACCOUNT_NAME],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
-        )
+        result = _run(f"secret-tool could not delete {target}", ["secret-tool", "clear", "service", target, "account", ACCOUNT_NAME])
         if result.returncode == 0:
             deleted = True
     if _file_delete(_file_store_path(layout), vault):

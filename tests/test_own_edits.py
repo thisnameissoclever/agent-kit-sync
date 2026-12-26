@@ -8,7 +8,8 @@ like any other incoming change, and the edit stays installed while it waits.
 
 import io
 import json
-from contextlib import redirect_stdout
+import subprocess
+from contextlib import contextmanager, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -681,6 +682,75 @@ class ApproveTests(OwnEditCase):
         engine, _report = a.sync()
         self.assertEqual(self.held(engine), [])
         self.assertIn("allowed-tools", self.remote_skill())
+
+
+@contextmanager
+def show_that_stalls_while_carrying_back():
+    """Git never answers `show` while edits are carried back, and answers everything else."""
+    from agent_kit_sync import processes
+    from agent_kit_sync.engine import Engine
+    real_run, real_carry = processes.run, Engine.carry_back
+
+    def run(cmd, *args, **kwargs):
+        if cmd[0] == "git" and "show" in cmd:
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        return real_run(cmd, *args, **kwargs)
+
+    def carry_back(engine, *args):
+        with mock.patch.object(processes, "run", run):
+            return real_carry(engine, *args)
+
+    with mock.patch.object(Engine, "carry_back", carry_back):
+        yield
+
+
+class UnansweredCarryBackTests(OwnEditCase):
+    """A Git read that gets no answer says nothing about an edit, so the edit waits, without a question."""
+
+    def sync_with_no_answer(self):
+        self.start(APPS, NOTES)
+        a = self.machine("a", policy=CODE_ASKS)
+        engine, _report = a.sync()
+        self.installed = engine.index.items["work/notes"]["commit"]
+        self.edit_notes(a)
+        return a
+
+    def carry_alerts(self, engine):
+        return [alert["message"] for alert in engine.alerts.open() if alert["key"] == "carry:work/notes"]
+
+    def test_the_edit_stays_as_it_is_and_the_next_sync_carries_it_back(self):
+        a = self.sync_with_no_answer()
+        copy = a.path(".claude", "skills", "notes", "SKILL.md")
+        edited = copy.read_bytes()
+        with show_that_stalls_while_carrying_back():
+            engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertEqual(copy.read_bytes(), edited)
+        message, = self.carry_alerts(engine)
+        self.assertIn(f"left {copy} alone because Git could not check it: git show", message)
+        self.assertIn("timed out after", message)
+        self.assertTrue(message.endswith("The next sync tries again."), message)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [])
+        self.assertEqual(self.carry_alerts(engine), [])
+        self.assert_edit_installed(a)
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        self.assertIn("Local notes.", (self.seed / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8"))
+
+    def test_a_change_merged_in_that_run_is_not_written_over_afterwards(self):
+        a = self.sync_with_no_answer()
+        copy = a.path(".claude", "skills", "notes", "SKILL.md")
+        edited = copy.read_bytes()
+        self.other({"modules/work/skills/notes/SKILL.md": "---\nname: notes\ndescription: Notes\n---\nTheir notes.\n"})
+        with show_that_stalls_while_carrying_back():
+            engine, _report = a.sync()
+        self.assertEqual(copy.read_bytes(), edited)
+        # The merged version is not on record as installed, because none of it installed.
+        self.assertEqual(engine.index.items["work/notes"]["commit"], self.installed)
+        engine, _report = a.sync()
+        self.assertEqual(self.held(engine), [("edit", "work/notes")])
+        git(self.seed, "pull", "-q", "--ff-only", "origin", "main")
+        self.assertIn("Their notes.", (self.seed / "modules/work/skills/notes/SKILL.md").read_text(encoding="utf-8"))
 
 
 class OwnVersionFailureTests(OwnEditCase):

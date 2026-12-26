@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support import ROOT, as_home  # noqa: F401 -- ROOT puts the package on the path.
-from agent_kit_sync import cli, gitops, placement, project_skills, register, setup
+from agent_kit_sync import cli, codex_trust, commands, gitops, keychain, placement, project_skills, register, setup, vault
 from agent_kit_sync.engine import Engine
 from agent_kit_sync.fsutil import sha256
 from agent_kit_sync.paths import Layout
@@ -87,6 +87,9 @@ class GitTimeLimits(unittest.TestCase):
         self.assertTrue(message.startswith(f"cannot read project origin of {REPO}. "), message)
         self.assertIn(f"timed out after {gitops.LOCAL_TIMEOUT} seconds in {REPO}", message)
         self.assertTrue(message.endswith("The next sync tries again."), message)
+        # Git's own output can quote the remote's address, so no traceback leads back to it.
+        self.assertIsNone(caught.exception.__cause__)
+        self.assertTrue(caught.exception.__suppress_context__)
 
 
 class GitFailureReasons(unittest.TestCase):
@@ -209,6 +212,99 @@ class TimedOutGitIsExplained(unittest.TestCase):
         self.assertIn(f"timed out after {gitops.LOCAL_TIMEOUT} seconds", found["error"])
 
 
+class VaultChecksThatGetNoAnswer(unittest.TestCase):
+    """A check Git did not answer is not an answer: not tracked, not missing, not unignorable."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.layout = Layout(self.home / ".agent-kit-sync")
+        self.item = SimpleNamespace(key="creds/sample", data={"target": ".env", "repository": "example-org/sample-app", "bundle": "sample.age"})
+        self.module = SimpleNamespace(root=self.home)
+        (self.home / "sample.age").write_bytes(b"bundle")
+        self.error = gitops.GitUnanswered(["ls-files"], -1, "timed out after 600 seconds in somewhere")
+
+    def test_each_check_passes_on_that_git_did_not_answer(self):
+        for word, ask in (("get-url", lambda: vault._origin_matches(REPO, set())),
+                          ("ls-files", lambda: vault._is_git_tracked(REPO, ".env")),
+                          ("check-ignore", lambda: vault._ensure_git_ignored(REPO, ".env"))):
+            with self.subTest(word=word), mock.patch.object(gitops.processes, "run", side_effect=stalled(word)):
+                with self.assertRaises(gitops.GitUnanswered):
+                    ask()
+
+    def test_a_folder_that_does_not_answer_does_not_hide_another_that_matches(self):
+        projects = self.home / "projects"
+        for name in ("sample-app", "other"):
+            (projects / name).mkdir(parents=True)
+        machine = SimpleNamespace(projects=str(projects))
+        for other, found in ((projects / "other", projects / "other"), (None, None)):
+            with self.subTest(found=found), mock.patch.object(vault, "_verified_primary_checkout", side_effect=[self.error, other]):
+                if found is None:
+                    with self.assertRaises(gitops.GitUnanswered):   # It may be the checkout, so it is not "not cloned".
+                        vault.find_primary_checkout(machine, "example-org/sample-app")
+                else:
+                    self.assertEqual(vault.find_primary_checkout(machine, "example-org/sample-app"), found)
+
+    def test_a_sync_leaves_the_item_alone_says_why_and_closes_nothing(self):
+        items = mock.patch.object(vault, "_active_vault_items", return_value=[(self.module, self.item)])
+        unanswered = mock.patch.object(vault, "resolve_destination", side_effect=self.error)
+        for name, sync in (("carry back", lambda alerts: vault.carry_back_vault(self.layout, None, [], None, None, alerts)),
+                           ("apply", lambda alerts: vault.apply_vault(self.layout, None, [], None, None, None, alerts))):
+            with self.subTest(name=name), items, unanswered:
+                alerts = mock.Mock()
+                result = sync(alerts)
+                self.assertEqual(result.unanswered, {"creds/sample"})
+                key, message = alerts.raise_.call_args[0][:2]
+                self.assertEqual(key, "vault-unsafe:creds/sample")
+                self.assertIn(f"Git could not check its target .env: {self.error}. The next sync tries again.", message)
+                alerts.close.assert_not_called()
+
+    def test_an_edit_that_could_not_be_carried_back_is_not_read_as_a_conflict(self):
+        alerts, held = mock.Mock(), mock.Mock()
+        with mock.patch.object(vault, "_active_vault_items", return_value=[(self.module, self.item)]), \
+                mock.patch.object(vault, "resolve_destination") as resolve:
+            result = vault.apply_vault(self.layout, None, [], None, None, held, alerts, unchecked={"creds/sample"})
+        resolve.assert_not_called()
+        self.assertEqual(result.unanswered, {"creds/sample"})
+        self.assertEqual(held.mock_calls + alerts.mock_calls, [])
+
+    def test_a_typed_vault_add_says_the_timeout_and_to_run_it_again(self):
+        source = self.home / "secret.env"
+        source.write_text("A=1\n", encoding="utf-8")
+        said = io.StringIO()
+        with as_home(self.home), mock.patch.object(commands, "_refused_while_unfinished", return_value=False), \
+                mock.patch("agent_kit_sync.model.load_machine"), mock.patch.object(keychain, "get_passphrase", return_value="not-a-real-one"), \
+                mock.patch.object(vault, "find_primary_checkout", return_value=self.home), \
+                mock.patch.object(gitops.processes, "run", side_effect=stalled("ls-files")), contextlib.redirect_stdout(said):
+            code = cli.main(["vault", "add", str(source), "--module", "creds", "--repository", "example-org/sample-app", "--target", ".env"])
+        self.assertEqual(code, 2)
+        self.assertIn(f"timed out after {gitops.LOCAL_TIMEOUT} seconds", said.getvalue())
+        self.assertTrue(said.getvalue().endswith(". Run the command again.\n"), said.getvalue())
+
+
+class OtherCommandsThatStall(unittest.TestCase):
+    """A stalled keychain command, dispatcher check, or app server is reported in the tool's own words."""
+
+    def test_a_keychain_command(self):
+        with mock.patch.object(keychain.processes, "run", side_effect=stalled("security")):
+            with self.assertRaises(keychain.KeychainError) as caught:
+                keychain._macos_read("sample-target")
+        self.assertEqual(str(caught.exception), f"macOS Keychain could not read sample-target: timed out after {keychain.KEYCHAIN_SECONDS} seconds")
+
+    def test_the_dispatcher_check_of_doctor(self):
+        layout = SimpleNamespace(launcher=Path("launcher.py"))
+        with mock.patch.object(commands.processes, "run", side_effect=subprocess.TimeoutExpired(["python"], commands.HOOK_CHECK_SECONDS)):
+            self.assertEqual(commands._dry_dispatch(layout, "claude", "stop"), (1, f"timed out after {commands.HOOK_CHECK_SECONDS} seconds"))
+
+    def test_an_app_server_that_does_not_stop(self):
+        process = mock.Mock()
+        process.wait.side_effect = subprocess.TimeoutExpired(["codex"], codex_trust.CLOSE_SECONDS)
+        with self.assertRaisesRegex(TimeoutError, f"did not exit within {codex_trust.CLOSE_SECONDS} seconds of being stopped"):
+            codex_trust._Server.close(SimpleNamespace(process=process, reader=mock.Mock()))
+        process.kill.assert_called_once_with()
+
+
 class LockWaits(unittest.TestCase):
     def test_every_wait_for_the_sync_lock_is_the_shared_one(self):
         waits = [wait for source in Path(cli.__file__).parent.glob("*.py")
@@ -219,10 +315,16 @@ class LockWaits(unittest.TestCase):
 
 
 class HookTimeLimits(unittest.TestCase):
-    def test_a_hook_that_declares_no_timeout_gets_a_minute(self):
-        hooks = [{"events": ["stop"]}, {"events": ["stop"]}]
+    def stop_entry_seconds(self, hooks):
         entries = register.desired_entries(SimpleNamespace(launcher=Path("launcher.py")), SimpleNamespace(python=sys.executable), "codex", hooks, False)
-        self.assertEqual(entries["Stop"]["handler"]["timeout"], 125)
+        return entries["Stop"]["handler"]["timeout"]
+
+    def test_a_hook_that_declares_no_timeout_gets_five_minutes(self):
+        self.assertEqual(self.stop_entry_seconds([{"events": ["stop"]}, {"events": ["stop"]}]), 660)
+
+    def test_an_entry_outlasts_its_hooks_and_allows_at_least_two_minutes(self):
+        self.assertEqual(self.stop_entry_seconds([{"events": ["stop"], "timeout": 10}]), 120)
+        self.assertEqual(self.stop_entry_seconds([{"events": ["stop"], "timeout": 100}]), 160)
 
 
 if __name__ == "__main__":

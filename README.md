@@ -324,7 +324,7 @@ file = "hooks/no_rm.py"
 events = ["pre_tool_use"]
 tools = ["shell"]
 protocol = "native"
-timeout = 10
+timeout = 600
 on_failure = "open"
 tests = ["tests/test_no_rm.py"]
 ```
@@ -338,6 +338,7 @@ tests = ["tests/test_no_rm.py"]
 | `args` | Arguments for the hook, such as `["--app", "{{kit.app}}"]`. Placeholders become this machine's values, and `{{kit.app}}` becomes the app that runs the hook. A placeholder with no value on a machine keeps the module off that machine, with an alert |
 | `runtime` | `python` (default), `node`, or `bash` |
 | `tests` | Test files, run as separate programs; required for every synced hook |
+| `timeout` | Seconds before the hook is stopped, 300 when left out. The limit only catches a stalled hook, so set it several times the longest plausible run on a busy computer. Each app's entry for an event allows its hooks' limits added together plus 60 seconds, and at least 120 |
 | `on_failure` | `open`: a crash or timeout is reported and the action continues. `closed`: the action is blocked |
 | `fork` | `true` runs a `python` hook in a forked copy of the dispatcher instead of a fresh interpreter, which saves the interpreter start (often the whole cost of a hook, and the usual cause of a timeout on a busy machine). The hook still gets its own process, environment, folder, input, output, exit code, and timeout (a hung hook is killed), so `os._exit()` and `sys.exit()` behave as before. The hook must use only the standard library, because the dispatcher runs with `-I -S`: no site-packages and no `PYTHONPATH`. It also must not start threads that outlive its work, and on macOS must not use network proxy lookup (`urllib`, `http.client` through a proxy), which can crash after a fork. Without `os.fork` (Windows) or with `AGENT_KIT_SYNC_NO_FORK=1`, the dispatcher starts a subprocess as before. Default `false` |
 

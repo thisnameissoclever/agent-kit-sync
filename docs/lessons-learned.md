@@ -4,7 +4,7 @@
 
 1. **What happened:** On a busy computer, local Git calls ran past 30 seconds and fetches past 60 many times. A project skill alert then said to fix a destination that had nothing wrong with it, and a timeout in the `core.sshCommand` lookup stopped a sync with a raw Python error.
 2. **Root cause:** Limits were set near how long a call takes on an idle computer. A Git call that did not answer was reported the same way as an answer against the file, and one launch sat outside the error handling.
-3. **Prevention:** Set a limit several times the longest plausible duration on a busy computer. Run Git through `gitops.run`, so a timeout is a `GitError` that names the seconds and the folder. When Git cannot answer, say that and that the next sync tries again, never to repair something.
+3. **Prevention:** Set a limit several times the longest plausible duration on a busy computer: a synced hook that declares none gets 300 seconds, each app entry allows its hooks' limits plus 60 seconds and at least 120, and a typed command waits an hour for another run. Run Git through `gitops.run`, so a timeout is a `GitError` that names the seconds and the folder. When Git cannot answer, say that and that the next sync tries again, never to repair something.
 4. **How to verify:** From the `tests` folder, run `python -m unittest test_time_limits test_project_skill_sync`.
 
 ## 2026-12-16: Verify the installed bytes and the visible startup instructions
