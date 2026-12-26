@@ -1083,7 +1083,7 @@ class PrePushTests(HardCase):
                     self.assertEqual((where / ".local-hooks" / "pre-push.exe").is_file(), windows)
 
     def test_a_hook_reset_for_linked_worktrees_is_left_to_git(self):
-        if mirrors.mirror_push.gitops.out(self.tmp, "version").split()[2].split(".")[:2] < ["2", "54"]:
+        if tuple(map(int, mirrors.mirror_push.gitops.out(self.tmp, "version").split()[2].split(".")[:2])) < (2, 54):
             self.skipTest("Git 2.54 or later reads hook.<name>.command")
         machine, repo = self.setup_mirror()
         git(repo, "config", "hook.check.command", "false")

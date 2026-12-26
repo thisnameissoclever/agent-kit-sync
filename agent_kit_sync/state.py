@@ -346,8 +346,8 @@ else:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
-HOOKS_BLOCKED_NOTE = ("agent-kit-sync was uninstalled from this machine, so what app and checkout hooks start does nothing. "
-                      "Run agent-kit-sync sync to end this.")
+HOOKS_BLOCKED_NOTE = ("An uninstall of agent-kit-sync was started on this machine, so hook-started work stays off until a command that installs "
+                      "runs, such as agent-kit-sync sync.")
 
 
 def uninstall_mark(layout: Layout) -> bytes:

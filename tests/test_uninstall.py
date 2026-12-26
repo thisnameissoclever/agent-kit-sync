@@ -267,10 +267,10 @@ class BlockedAfterUninstallTests(UninstallCase):
         self.assertEqual(code, 0, out)
         for command in ("status", "doctor"):
             _code, out = self.cli(a, command)
-            self.assertEqual(out.count("what app and checkout hooks start does nothing"), 1, out)
+            self.assertEqual(out.count("An uninstall of agent-kit-sync was started on this machine"), 1, out)
         self.cli(a, "sync")
         _code, out = self.cli(a, "status")
-        self.assertNotIn("hooks start does nothing", out)
+        self.assertNotIn("hook-started work stays off", out)
 
     def test_an_uninstall_that_fails_part_way_leaves_hooks_blocked(self):
         a = self.installed()

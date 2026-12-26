@@ -6,8 +6,8 @@ commit from before the hook existed, so every push comes from a temporary linked
 kit's state folder, and Git finds the hook there. Making it runs no checkout hook, and this tool places no project items
 in it (`project_skills.TEMPORARY_PREFIX`).
 
-The push is told the folder the checkout's Git uses (`map_hooks`), since a setting from an `includeIf` or from the
-checkout's own `config.worktree` does not reach the worktree. A folder inside the checkout's files means the same place
+A setting from an `includeIf` or from the checkout's own `config.worktree` may not reach the worktree, so when the
+worktree's own Git would look elsewhere, the push is told the folder to use (`map_hooks`). A folder inside the checkout's files means the same place
 inside the worktree, so the hook runs as the new commit has it. A folder there that the commit holds no file of was
 generated in the checkout, as by Husky, and is copied over.
 
