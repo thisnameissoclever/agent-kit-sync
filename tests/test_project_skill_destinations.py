@@ -39,12 +39,76 @@ class Destinations(unittest.TestCase):
         git(self.root, 'config', '--add', 'remote.origin.url', 'https://github.com/Owner/Example')
         self.assertEqual(self.discover(), [])
 
-    def test_linked_worktrees_are_rejected(self):
-        tree = self.machine.worktrees / 'feature'
-        tree.parent.mkdir()
-        git(self.root, 'worktree', 'add', '-q', '-b', 'feature', str(tree))
-        self.assertEqual({root for _, root, _ in self.discover()}, {self.root})
-        self.assertFalse(skills.safe_path(tree, tree / ".agents" / "skills" / "sample"))
+    def worktree(self, name='feature', folder=None):
+        tree = (folder or self.machine.worktrees) / name
+        tree.parent.mkdir(exist_ok=True)
+        git(self.root, 'worktree', 'add', '-q', '-b', name, str(tree))
+        return skills.project_scope.resolved_path(tree)
+
+    def test_linked_worktrees_are_included_without_extra_processes(self):
+        trees = {self.worktree('one'), self.worktree('two')}
+        with mock.patch.object(skills.gitops, 'run', wraps=skills.gitops.run) as run:
+            found = self.discover()
+        self.assertEqual({root for _, root, _ in found}, trees | {skills.project_scope.resolved_path(self.root)})
+        self.assertEqual(run.call_count, 1)   # The main checkout's origin; worktrees are read from files.
+        for tree in trees:
+            self.assertTrue(skills.safe_path(tree, tree / '.agents' / 'skills' / 'sample'))
+            self.assertEqual(skills.main_root(tree), skills.project_scope.resolved_path(self.root))
+
+    def test_worktree_that_is_gone_or_points_elsewhere_is_left_out(self):
+        gone, moved = self.worktree('gone'), self.worktree('moved')
+        other = self.base / 'other'
+        git(None, 'init', '-q', '-b', 'main', str(other))
+        git(other, 'commit', '-q', '--allow-empty', '-m', 'initial')
+        (moved / '.git').unlink()
+        (moved / '.git').write_text('gitdir: ' + (other / '.git').as_posix() + '\n', encoding='utf-8')
+        gone.rename(self.base / 'elsewhere')
+        self.assertEqual({root for _, root, _ in self.discover()}, {skills.project_scope.resolved_path(self.root)})
+        self.assertFalse(skills.safe_path(moved, moved / '.agents' / 'skills' / 'sample'))
+
+    def test_worktree_behind_a_link_is_found_at_its_real_folder(self):
+        real = self.base / 'real-trees'
+        real.mkdir()
+        self.worktree('linked', real)
+        link = self.base / 'trees-link'
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(real), str(link))
+        else:
+            link.symlink_to(real, target_is_directory=True)
+        record = self.root / '.git' / 'worktrees' / 'linked' / 'gitdir'
+        record.write_text((link / 'linked' / '.git').as_posix() + '\n', encoding='utf-8')
+        folder = skills.project_scope.resolved_path(real / 'linked')
+        self.assertIn(folder, {root for _, root, _ in self.discover()})
+        self.assertTrue(skills.safe_path(folder, folder / '.agents' / 'skills' / 'sample'))
+
+    def test_tracked_destination_is_refused_in_each_checkout(self):
+        path = self.root / '.claude' / 'agents' / 'sample.md'
+        path.parent.mkdir(parents=True)
+        path.write_text('committed', encoding='utf-8')
+        git(self.root, 'add', '-f', '.claude/agents/sample.md')
+        git(self.root, 'commit', '-q', '-m', 'agent')
+        tree = self.worktree()
+        self.assertFalse(skills.safe_path(self.root, path))
+        self.assertFalse(skills.safe_path(tree, tree / '.claude' / 'agents' / 'sample.md'))
+        self.assertTrue(skills.safe_path(tree, tree / '.claude' / 'agents' / 'other.md'))
+
+    def test_agent_destinations_and_the_cursor_rule(self):
+        def found(apps):
+            return {app: dest.relative_to(root).as_posix() for app, root, dest
+                    in skills.agent_destinations(self.machine, apps, ['owner/example'], 'sample')}
+        self.assertEqual(found(['claude', 'codex', 'antigravity', 'cursor']), {
+            'claude': '.claude/agents/sample.md', 'codex': '.codex/agents/sample.toml', 'antigravity': '.agents/agents/sample.md'})
+        self.assertEqual(found(['antigravity', 'cursor']), {
+            'antigravity': '.agents/agents/sample.md', 'cursor': '.cursor/agents/sample.md'})
+        self.assertEqual(found(['codex', 'cursor']), {'codex': '.codex/agents/sample.toml'})
+
+    def test_only_agent_and_skill_destinations_are_contained(self):
+        root = skills.project_scope.resolved_path(self.root)
+        for rel in ('.claude/agents/sample.md', '.codex/agents/sample.toml', '.cursor/agents/sample.md', '.claude/skills/sample/SKILL.md'):
+            self.assertTrue(skills.contained(root, root / rel), rel)
+        for rel in ('.codex/agents/sample.md', '.claude/agents/sample.txt', '.claude/agents/deep/sample.md', '.claude/settings.json', '.codex/skills/sample/SKILL.md'):
+            self.assertFalse(skills.contained(root, root / rel), rel)
 
     def test_safe_and_exclude_preserves_content(self):
         self.assertTrue(skills.safe_path(self.root, self.dest / 'SKILL.md'))

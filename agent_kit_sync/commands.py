@@ -533,6 +533,8 @@ def cmd_doctor(args, layout: Layout) -> int:
                     problems.append(f"The Antigravity dispatcher returned non-JSON output on a sample {event} event: {out[:200]}")
     from .state import Index
     scoped_notes, scoped_problems = scoped_report(layout, machine, Index(layout))
+    from .placement import report
+    notes.extend(report(Index(layout), []))
     notes.extend(scoped_notes)
     problems.extend(scoped_problems)
     for line in notes:
@@ -813,7 +815,7 @@ def cmd_undo(args, layout: Layout) -> int:
             path = Path(entry["path"])
             if entry.get("kind") == "project-skill":
                 # A checkout may have changed ownership or contents since the recorded run.
-                say(f"agent-kit-sync left project skill file {path} alone during undo. Review it by hand. The next sync applies the current configuration safely.")
+                say(f"agent-kit-sync left project file {path} alone during undo. Review it by hand. The next sync applies the current configuration safely.")
                 touched.discard(str(path))
                 continue
             if entry.get("kind") in ("instructions", "settings"):
@@ -943,7 +945,8 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.write_cursor_rules(plan, everything_removed=True)
             engine._write_settings(plan)
             engine.index.save()
-            from . import mcp_sync
+            from . import mcp_sync, placement
+            placement.remove_git_hooks(engine)
             mcp_sync.sync_mcp_servers(layout, machine, [], engine.index, engine.alerts, removing=True)
             engine.index.save()
             unregister(layout, machine)
@@ -954,6 +957,12 @@ def cmd_uninstall(args, layout: Layout) -> int:
         say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
         return 1
     say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
+    from .placement import left_behind
+    left = left_behind(layout, engine.index)
+    if left:
+        say("Project files left in place:")
+        for path in left:
+            say("  " + path)
     if skip:
         say("The last sync was skipped, so edits not yet synced were not carried back to the config repo. Copies, instruction blocks, "
             "and settings edited since agent-kit-sync last wrote them are left as they are, except an installed copy of a section for named "

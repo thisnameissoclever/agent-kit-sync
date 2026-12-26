@@ -362,6 +362,8 @@ def detach(argv, layout_root: str) -> None:
 
 def copies_changed(index: dict) -> bool:
     for entry in index.get("copies", {}).values():
+        if entry.get("away"):
+            continue   # A copy in a worktree that is listed but not there now; a sync could do nothing about it.
         try:
             st = os.stat(entry["path"])
         except OSError:
