@@ -809,26 +809,105 @@ class RemoteTests(HardCase):
         self.clean(engine)
         self.assertEqual(self.head(), head, "pushed again")
 
-    def test_no_ref_fetch_head_or_reflog_of_the_checkout_changes(self):
+    def tracking(self, repo):
+        return git(repo, "for-each-ref", "--format=%(objectname) %(symref)", "refs/remotes/origin/main").strip()
+
+    def stale_mirror(self):
+        """A computer whose checkout has not fetched the last commit on the primary branch."""
         machine, repo = self.setup_mirror()
         self.publish({"later.txt": "not fetched by the checkout\n"})
+        return machine, repo
 
-        def snapshot():
-            refs = [line for line in git(repo, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
-                    if not line.startswith(("refs/agent-kit-sync/", "refs/remotes/origin/main ", "refs/remotes/origin/HEAD "))]
-            logs = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / ".git" / "logs").rglob("*")
-                    if p.is_file() and not p.as_posix().endswith("refs/remotes/origin/main")}
-            head = repo / ".git" / "FETCH_HEAD"
-            return refs, logs, head.read_bytes() if head.is_file() else None
+    def test_a_hook_that_compares_with_the_tracking_branch_sees_only_the_copies(self):
+        machine, repo = self.stale_mirror()
+        self.hook(repo / ".git", "pre-push",
+                  "#!/bin/sh\n"
+                  "base=$(git merge-base HEAD refs/remotes/origin/main) || exit 1\n"
+                  "for path in $(git diff --name-only $base HEAD); do\n"
+                  "  case $path in .codex/*|.agents/*|.kiro/*) ;; *) echo \"not a copy: $path\" >&2; exit 1;; esac\n"
+                  "done\n")
+        before = self.head()
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(git(self.bare, "rev-list", "--count", f"{before}..main").strip(), "1")
 
-        before = snapshot()
-        with mock.patch.object(mirrors, "push", return_value=("behind", "")):
+    def test_a_diverged_absent_symbolic_or_unfetched_tracking_ref_is_left_alone(self):
+        def diverged(repo):
+            git(repo, "commit", "-q", "--allow-empty", "-m", "local only")
+            git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+
+        def absent(repo):
+            git(repo, "update-ref", "-d", "refs/remotes/origin/main")
+
+        def symbolic(repo):
+            git(repo, "update-ref", "refs/remotes/origin/other", "refs/remotes/origin/main")
+            git(repo, "symbolic-ref", "refs/remotes/origin/main", "refs/remotes/origin/other")
+
+        def unfetched(repo):
+            git(repo, "config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
+
+        machine, repo = self.stale_mirror()
+        behind = git(repo, "rev-parse", "HEAD").strip()
+        usual = git(repo, "config", "remote.origin.fetch").strip()
+        for number, arrange in enumerate((diverged, absent, symbolic, unfetched)):
+            with self.subTest(arrange.__name__):
+                git(repo, "config", "remote.origin.fetch", usual)
+                if arrange is unfetched:   # Undo the symbolic ref of the case before.
+                    git(repo, "symbolic-ref", "-d", "refs/remotes/origin/main")
+                git(repo, "update-ref", "refs/remotes/origin/main", behind)
+                arrange(repo)
+                left = self.tracking(repo)
+                self.publish({".claude/agents/reviewer.md": agent(extra=f"model: opus\nmaxTurns: {number + 2}\n")})
+                with mock.patch.object(mirrors, "push", return_value=("refused", "stopped here")) as push:
+                    self.sync(machine)
+                push.assert_called_once()
+                self.assertEqual(self.tracking(repo), left)
+
+    def test_nothing_to_commit_and_a_dry_run_leave_a_stale_tracking_ref(self):
+        machine, repo = self.setup_mirror()
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.publish({"later.txt": "not fetched by the checkout\n"})
+        left = self.tracking(repo)
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(self.tracking(repo), left, "nothing to commit")
+        self.publish({".claude/agents/reviewer.md": agent(extra="model: sonnet\n")})
+        code, out = self.command(machine, "mirrors", "--dry-run")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.tracking(repo), left, "a dry run")
+
+    def checkout_snapshot(self, repo):
+        """The refs, reflogs and FETCH_HEAD of `repo`, without this tool's refs and origin's tracking branch."""
+        refs = [line for line in git(repo, "for-each-ref", "--format=%(refname) %(objectname)").splitlines()
+                if not line.startswith(("refs/agent-kit-sync/", "refs/remotes/origin/main ", "refs/remotes/origin/HEAD "))]
+        logs = {p.relative_to(repo).as_posix(): p.read_bytes() for p in (repo / ".git" / "logs").rglob("*")
+                if p.is_file() and not p.as_posix().endswith("refs/remotes/origin/main")}
+        head = repo / ".git" / "FETCH_HEAD"
+        return refs, logs, head.read_bytes() if head.is_file() else None
+
+    def sync_without_publishing(self, patch):
+        """Sync a stale checkout under `patch`, check that its snapshot stayed, and answer with where origin/main is."""
+        machine, repo = self.stale_mirror()
+        before = self.checkout_snapshot(repo)
+        with patch:
             self.sync(machine)
-        self.assertEqual(snapshot(), before)
-        self.assertEqual(git(repo, "rev-parse", "refs/remotes/origin/main").strip(), git(repo, "rev-parse", "HEAD").strip(),
-                         "a fetch moved the tracking branch")
+        self.assertEqual(self.checkout_snapshot(repo), before)
+        return repo, git(repo, "rev-parse", "refs/remotes/origin/main").strip()
+
+    def test_a_fetch_moves_no_ref_fetch_head_or_reflog_of_the_checkout(self):
+        repo, tracked = self.sync_without_publishing(mock.patch.object(mirrors, "_still_planned", return_value=False))
+        self.assertEqual(tracked, git(repo, "rev-parse", "HEAD").strip(), "a fetch moved the tracking branch")
+
+    def test_before_a_push_only_the_tracking_branch_moves_to_what_was_fetched(self):
+        _repo, tracked = self.sync_without_publishing(mock.patch.object(mirrors, "push", return_value=("behind", "")))
+        self.assertEqual(tracked, self.head())
+
+    def test_a_push_adds_only_this_tools_own_ref_and_disable_removes_it(self):
+        machine, repo = self.stale_mirror()
+        before = self.checkout_snapshot(repo)
         self.sync(machine)
-        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.checkout_snapshot(repo), before)
         refs = git(repo, "for-each-ref", "--format=%(refname)", "refs/agent-kit-sync/")
         self.assertEqual(refs.split(), ["refs/agent-kit-sync/mirror/main"])
         data = machine.machine_data()

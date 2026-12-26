@@ -54,7 +54,7 @@ HISTORY = 50            # Corrected branch states remembered per repository.
 FIRST_DELAY = 60        # Seconds before a second try after a network or server error; it doubles up to MAX_DELAY.
 MAX_DELAY = 6 * 3600
 SIZE_LIMIT = 1024 * 1024
-PRIVATE = "refs/agent-kit-sync/mirror/"     # Where the primary branch is fetched to, so no ref of the repository's moves.
+PRIVATE = "refs/agent-kit-sync/mirror/"     # Where the primary branch is fetched to, so fetching moves no ref of the repository's.
 
 # The folders a subagent or skill is copied from, in order of preference.
 AGENT_SOURCES = (".claude/agents", ".agents/agents")
@@ -973,6 +973,27 @@ def _holds(root: Path, primary: str, commit: str) -> bool:
         return False
 
 
+def _advance_tracking(root: Path, primary: str, base: str) -> None:
+    """Move origin's tracking branch forward to `base`, just fetched from origin, before a push. A pre-push hook may
+    compare the pushed commit with that branch, and behind it would count other people's commits as part of this push.
+    Fast-forward only, and only where the checkout's own fetch would move that ref."""
+    ref = f"refs/remotes/origin/{primary}"
+    try:
+        specs = _git(root, "config", "--get-all", "remote.origin.fetch", check=False).stdout.decode("utf-8", "replace").split()
+        if not {spec.lstrip("+") for spec in specs} & {"refs/heads/*:refs/remotes/origin/*", f"refs/heads/{primary}:{ref}"}:
+            return
+        if _git(root, "symbolic-ref", "-q", ref, check=False).returncode == 0:
+            return
+        old = _base(root, ref)
+        if old is None or _git(root, "merge-base", "--is-ancestor", old, base, check=False).returncode != 0:
+            return
+        # With `old` given, a fetch that moved the ref meanwhile wins. A lock or such a race fails the update, which
+        # is ignored on purpose: the push then goes ahead with the ref as it is.
+        _git(root, "update-ref", "-m", "agent-kit-sync: fetched before a push", ref, base, old, check=False)
+    except gitops.GitError:
+        pass   # Git gave no answer: the same, the push goes ahead.
+
+
 def push(root: Path, commit: str, primary: str, options=()) -> Tuple[str, str]:
     """("pushed" | "behind" | "offline" | "refused", the reason). Never forces and never passes --no-verify. `options`
     come from `mirror_push.map_hooks`, which has already stopped a push where the worktree would not run the checkout's
@@ -1348,6 +1369,7 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
                 alerts.raise_(alert, f"agent-kit-sync did not push copies to {repository}: {why}", "agent-kit-sync repair")
                 return
             hooked = mirror_push.active_hook(where, options)
+            _advance_tracking(root, primary, base)
             outcome, reason = push(where, commit, primary, options)
         if outcome == "pushed":
             _pushed(engine, key, repository, specs, root, base, commit, seen, primary, result, record)
