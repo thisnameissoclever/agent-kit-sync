@@ -24,7 +24,7 @@ from typing import List, Optional, Tuple
 from . import gitops, project_scope, project_skills
 from .fsutil import ChangedUnderneath, atomic_write, read_or_none, sha256
 from .paths import Layout, os_name
-from .state import Index
+from .state import Index, hook_work_blocked
 
 COMMAND_NAME = "place-project-items"
 COMMAND_KEY = "hook.agent-kit-sync.command"
@@ -233,7 +233,7 @@ def report(index, modules) -> List[str]:
             mains.add(main)
             if root != main:
                 trees.add(root)
-    named = {item.key: item for module in modules for item in module.items if item.project}
+    named = {item.key: item for module in modules for item in module.items if item.project and item.kind in ("skill", "agent")}
     lines = []
     for key in sorted(set(named) | set(installed)):
         item = named.get(key)
@@ -262,12 +262,14 @@ def _log(layout: Layout, message: str) -> None:
 def place(layout: Layout, args: List[str], folder: str) -> None:
     """Copy the installed project items of `folder`'s repository into it, when Git has just created it."""
     # Git passes the previous commit, which is all zeros for a new worktree or clone.
-    if not args or not args[0] or args[0].strip("0"):
+    if not args or not args[0] or args[0].strip("0") or hook_work_blocked(layout):
         return
     lookup = project_scope.identify(folder)
     if lookup.state != project_scope.FOUND or not lookup.checkout.linked:
         return
     checkout = lookup.checkout
+    if checkout.root.name.startswith(project_skills.TEMPORARY_PREFIX):
+        return
     index = Index(layout)
     main, record = None, None
     for root, found in index.project_hooks.items():

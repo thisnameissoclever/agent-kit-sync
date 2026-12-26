@@ -89,6 +89,8 @@ def _tables_of(table: str) -> Tuple[str, ...]:
         return ("skills", "project_skills")
     if table in ("agents", "project_agents"):
         return ("agents", "project_agents")
+    if table in ("hooks", "project_hooks"):
+        return ("hooks", "project_hooks")
     return (table,)
 
 
@@ -134,7 +136,7 @@ def item_source_files(module: Module, item: Item, tree: Tree) -> List[str]:
 
 def item_is_code(module: Module, item: Item, tree: Tree) -> bool:
     from .plan import is_code_setting
-    if item.kind in ("hook", "vault_file", "mcp_server"):
+    if item.kind in ("hook", "vault_file", "mcp_server", "mirror"):   # A mirror commits and pushes to a repository.
         return True
     if item.kind == "setting":
         return is_code_setting(item.data.get("app", ""), item.data.get("key", ""))
@@ -354,6 +356,11 @@ class Engine:
         self._touched: Set[str] = set()          # modules whose installed files change in this sync
         self.held_back: Dict[str, str] = {}       # modules kept as installed because a new version breaks a hook
         self.throttle_fetch = False             # set for runs started after a file write
+        self.run_mirrors = True                 # off for the sync that precedes an uninstall
+        self._mirror_plan = ([], {})            # the last install's mirrors, and why any of them waits
+        self._mirror_inputs = None              # what that is decided from, once the run has pushed the config repo
+        self.mirrors_due = False                # set by a run that has mirrors to push
+        self.defer_mirrors = False              # the command line pushes them after letting go of the sync lock
         self.approve_new: Set[str] = set()      # item keys approved during setup
         self.start_head: Optional[str] = None
         self.frozen_fields: Set[str] = set()     # modules kept as installed while a change to where they install, or a removal from an unreadable version, is held
@@ -504,9 +511,10 @@ class Engine:
         self._provision_status_folders()
         if not self.install(modules, incoming=False):
             return self._finish()  # Its report says everything stays as installed, so nothing later installs.
+        config_current = True   # False when the config repo could not be fetched or merged, so a mirror's definition may be old.
         if remote:
             if not self._fetched_for_recovery:
-                self.merge_remote()
+                config_current = self.merge_remote()
             if not self._checkout_unfinished():
                 self._close_superseded_checkout_holds()
             if self._checkout_unfinished():
@@ -521,9 +529,65 @@ class Engine:
         self.install(modules, incoming=True)
         if remote and not self.machine.cloud and not self._checkout_deferred:
             self.push()   # A merge that waited on a file being written would only be refused as behind.
+        self._record_mirrors(config_current)   # After the push: a definition this run published is not one only this computer has.
+        self.mirrors_due = bool(network and config_current and self.run_mirrors and not self.machine.cloud and not self._checkout_deferred
+                                and (self._mirror_plan[0] or (self.layout.state / "mirrors.json").exists()))
         if not self._history_failed:
             self.alerts.close("history")
-        return self._finish()
+        report = self._finish()
+        if not self.defer_mirrors:
+            self.run_pending_mirrors()
+        return report
+
+    def _record_mirrors(self, config_current: bool) -> None:
+        """Decide which mirrors wait, and write the plan the pushes go by, while the sync lock is still held."""
+        from . import mirrors
+        if self._mirror_inputs is not None:
+            plan, modules, effective, trees = self._mirror_inputs
+            paused = (self._mirror_pauses(plan, modules, effective, trees) if config_current
+                      else {spec.key: "waits, because the config repo could not be read" for spec in plan.mirrors})
+            self._mirror_plan = (plan.mirrors, paused)
+            mirrors.write_plan(self.layout, *self._mirror_plan)
+
+    def run_pending_mirrors(self) -> None:
+        """Push the copies of this run's mirrors. Each repository has its own lock, so this needs no sync lock."""
+        if self.mirrors_due:
+            from . import mirrors
+            self.mirrors_due = False
+            mirrors.run(self)
+
+    def _mirror_pauses(self, plan: Plan, modules: List[Module], effective: List[Module], trees) -> Dict[str, str]:
+        """Which mirrors wait, and why: this computer runs a definition that differs from the config repo's, for whatever
+        reason (held, pinned, declined, or not yet pushed), so its commits would fight the other computers' ones."""
+        from . import mirrors
+
+        def definition(module, name: str):
+            item = next((item for item in module.items if item.kind == "mirror" and item.name == name), None) if module else None
+            return None if item is None else (mirrors.spec_for(module, item), module.requires, item.data)
+
+        current = {module.name: module for module in modules}
+        mine = {module.name: module for module in effective}
+        paused: Dict[str, str] = {}
+        for spec in plan.mirrors:
+            name, _, item = spec.key.partition("/")
+            module = current.get(name)
+            wanted = definition(mine.get(name), item)
+            same = spec.key not in trees and wanted == definition(module, item)
+            unread = None
+            if same and not module.local and (self.checkout / ".git").exists():
+                try:
+                    tracked = gitops.upstream(self.checkout)
+                    commit = gitops.rev(self.checkout, tracked) if tracked else None
+                    if commit:
+                        found = self._module_at(module, commit)
+                        same = bool(found) and definition(found[0], item) == wanted
+                except gitops.GitError as error:
+                    same, unread = False, error
+            if unread is not None:
+                paused[spec.key] = f"waits, because Git could not read the config repo's version of {spec.key}: {unread}{gitops.retry_note(unread)}"
+            elif not same:
+                paused[spec.key] = f"waits, because this computer keeps an earlier version of {spec.key}, or has one the config repo does not"
+        return paused
 
     def _current_head(self) -> Optional[str]:
         """The checkout's commit; None without a checkout or a first commit. Raises gitops.GitReadError."""
@@ -2123,11 +2187,11 @@ class Engine:
             manifest_rel = f"{base}/module.toml"
             tree = Tree(module.root)
             previous = self._module_at(module, head) if head else None
-            before = {item.name: item.data for item in previous[0].of("hook")} if previous else {}
+            before = {item.name: (item.table, item.data) for item in previous[0].of("hook")} if previous else {}
             old_manifest = gitops.show(self.checkout, "HEAD", manifest_rel) if head else None
             for item in module.of("hook"):
                 files = {f"{base}/{rel}" for rel in item_source_files(module, item, tree)}
-                entry_changed = before.get(item.name) != item.data and manifest_rel in changed
+                entry_changed = before.get(item.name) != (item.table, item.data) and manifest_rel in changed
                 hit = sorted(files & changed)
                 if not hit and not entry_changed:
                     continue
@@ -2146,8 +2210,13 @@ class Engine:
                     failures.setdefault(path, []).append(finding)
                 if entry_changed:
                     current = manifests[manifest_rel][0] if manifest_rel in manifests else (read_or_none(self.checkout / manifest_rel) or b"")
-                    old_raw = tomledit.entry_text(old_manifest.decode("utf-8"), "hooks", item.name) if old_manifest else None
-                    fixed = tomledit.replace_entry(current.decode("utf-8"), "hooks", item.name, old_raw).encode("utf-8")
+                    # The entry may have moved between [[hooks]] and [[project_hooks]]; the old text goes back under its own header.
+                    old_table = before[item.name][0] if item.name in before else item.table
+                    old_raw = tomledit.entry_text(old_manifest.decode("utf-8"), old_table, item.name) if old_manifest else None
+                    text = current.decode("utf-8")
+                    if old_table != item.table:
+                        text = tomledit.remove_entry(text, item.table, item.name)
+                    fixed = tomledit.replace_entry(text, old_table, item.name, old_raw).encode("utf-8")
                     names = (manifests[manifest_rel][1] if manifest_rel in manifests else []) + [item.key]
                     found = (manifests[manifest_rel][2] if manifest_rel in manifests else []) + [finding]
                     manifests[manifest_rel] = (fixed, names, found)
@@ -3064,6 +3133,9 @@ class Engine:
             outputs[("vault_file", spec.item_key)] = (spec.item_key.split("/", 1)[1], True)
         for spec in plan.mcp_servers:
             outputs[("mcp_server", spec.item_key)] = (spec.item_key.split("/", 1)[1], True)
+        for spec in plan.mirrors:
+            for app in spec.apps:
+                outputs[("mirror", spec.key, app)] = (spec.key.split("/", 1)[1], True)
         return outputs
 
     def _field_reason(self, module: Module, gained, lost) -> Optional[str]:
@@ -3351,8 +3423,11 @@ class Engine:
         previous_hooks = [h for h in self.index.hooks if h["module"] in self.failed_modules]
         hooks = previous_hooks + [
             {"module": h.module, "name": h.name, "path": str(h.path), "events": h.events, "tools": h.tools, "exclude_tools": h.exclude_tools, "protocol": h.protocol,
-             "args": h.args, "runtime": h.runtime, "timeout": h.timeout, "on_failure": h.on_failure, "apps": h.apps, "order": h.order, **({"fork": True} if h.fork else {})}
+             "args": h.args, "runtime": h.runtime, "timeout": h.timeout, "on_failure": h.on_failure, "apps": h.apps, "order": h.order, **({"fork": True} if h.fork else {}),
+             **({"project": True, "repositories": h.repositories, "checkouts": h.checkouts} if h.project else {})}
             for h in plan.hooks]
+        # A mirror planned from an older version here (held or pinned) would undo what other computers push, so it waits.
+        self._mirror_inputs = (plan, modules, effective, trees)
         self._write_copies(plan, hooks)
         self._report_kiro_refusals(plan)
         self._write_sections(plan)
@@ -3457,7 +3532,7 @@ class Engine:
         A planner never installs an older global version of one of them globally. A section whose scope this machine has not
         accepted yet, because the move is held or was declined, keeps its global version until the machine accepts.
         """
-        self._scoped_in_config = {item.key for module in modules for item in module.items if item.scoped}
+        self._scoped_in_config = {item.key for module in modules for item in module.items if item.scoped_to_repositories}
         self._project_keys = {item.key for module in modules for item in module.items if item.project}
         self._scoped_keys = self._scoped_in_config & set(self.index.scoped_items)
 
@@ -3475,7 +3550,7 @@ class Engine:
             record = {"folder": earlier.get("folder"), "mount": record.get("mount", earlier.get("mount", False)),
                       "projects": {**{n: e for n, e in earlier["projects"].items() if n not in assessed}, **record.get("projects", {})}}
         self.index.scope = record
-        accepted = {d.key for d in plan.scoped if not d.earlier}
+        accepted = {d.key for d in plan.scoped if not d.earlier} | {f"{h.module}/{h.name}" for h in plan.hooks if h.project}
         accepted_before = set(self.index.scoped_items)
         if accepted - accepted_before:
             self.record.data["scoped"] = sorted(set(self.record.data.get("scoped", [])) | (accepted - accepted_before))   # `undo` takes these back.

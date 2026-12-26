@@ -347,6 +347,8 @@ def apply(args, layout: Layout) -> int:
     for folder in ("projects", "worktrees"):
         if machine.get(folder):
             Path(machine[folder]).mkdir(parents=True, exist_ok=True)
+    from .state import allow_hook_work
+    allow_hook_work(layout)
     atomic_write(layout.machine_file, toml.dumps(machine).encode("utf-8"))
     engine = Engine(layout)
     engine.approve_new = set(answers.get("approve", []))
@@ -562,6 +564,8 @@ def register_step(args, layout: Layout) -> int:
     from .state import Index
     machine = load_machine(layout)
     hooks = Index(layout).hooks
+    from .state import allow_hook_work
+    allow_hook_work(layout)
     kiro_problems: List[str] = []
     changed = register(layout, machine, hooks, kiro_problems)
     out({"registered": changed, "kiro_hooks_errors": kiro_problems, "codex_approval": _settle_codex(layout, machine, hooks, changed)})

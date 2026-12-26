@@ -443,6 +443,9 @@ def cmd_doctor(args, layout: Layout) -> int:
     problems = []
     notes = []
     machine = load_machine(layout)
+    from .state import HOOKS_BLOCKED_NOTE, hook_work_blocked
+    if hook_work_blocked(layout):
+        notes.append(HOOKS_BLOCKED_NOTE)
     if shutil.which("git") is None:
         problems.append("Git is not on the command path.")
     for folder in machine.defaulted:
@@ -547,6 +550,8 @@ def cmd_doctor(args, layout: Layout) -> int:
     scoped_notes, scoped_problems = scoped_report(layout, machine, Index(layout))
     from .placement import report
     notes.extend(report(Index(layout), []))
+    from . import hook_scope
+    notes.extend(hook_scope.report(Index(layout).hooks, layout.root))
     notes.extend(scoped_notes)
     problems.extend(scoped_problems)
     for line in notes:
@@ -867,6 +872,10 @@ def cmd_repair(args, layout: Layout) -> int:
     atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"))
     write_launcher(layout)
     machine = load_machine(layout)
+    from .state import allow_hook_work
+    allow_hook_work(layout)
+    from . import mirrors
+    mirrors.unblock(layout)   # A refused push is tried again at the next sync.
     hooks = Index(layout).hooks
     kiro_problems: List[str] = []
     changed = register(layout, machine, hooks, kiro_problems)
@@ -1042,6 +1051,8 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.restoring = True
             from .plan import Plan
             plan = Plan()
+            from .state import mark_uninstalled, take_rerun
+            mark_uninstalled(layout)   # Before the first removal: one that fails part way must not be undone by a hook.
             engine.index.hooks = []
             engine._write_copies(plan)
             engine._write_sections(plan)
@@ -1050,6 +1061,9 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.index.save()
             from . import mcp_sync, placement
             placement.remove_git_hooks(engine)
+            from . import mirrors
+            mirrors.forget_plan(layout)   # A push still running sees this and cleans up after itself.
+            mirrors.cleanup(layout)
             mcp_sync.sync_mcp_servers(layout, machine, [], engine.index, engine.alerts, removing=True)
             engine.index.save()
             kiro_problems: List[str] = []
@@ -1059,6 +1073,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.write_kiro_steering(plan, everything_removed=True)
             from .setup import restore_registrations
             restore_registrations(layout, restore_problems)
+            take_rerun(layout)   # Last: no request made before now may start another install.
     except LockBusy:
         say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
         return 1
@@ -1092,7 +1107,7 @@ def _sync_before_uninstall(layout: Layout) -> int:
     from .state import Alerts, Held
     from .vault import UNANSWERED
     started = time.time()
-    code = cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False, must_run=True), layout)
+    code = cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False, must_run=True, mirrors=False), layout)
     if _refused_while_unfinished(layout, "removed"):   # The sync could not carry local edits into the checkout.
         say(WITHOUT_SYNC.strip())
         return 1

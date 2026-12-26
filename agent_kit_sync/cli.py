@@ -32,7 +32,10 @@ def cmd_sync(args, layout: Layout) -> int:
     from .engine import Engine, QUIET_SECONDS
     from .model import ConfigError
     from .notify import notify
-    from .state import LOCK_WAIT_SECONDS, LockBusy, request_rerun, run_lock, take_rerun
+    from .state import LOCK_WAIT_SECONDS, LockBusy, allow_hook_work, hook_work_blocked, request_rerun, run_lock, take_rerun, uninstall_mark
+    mark = uninstall_mark(layout)
+    if args.background and hook_work_blocked(layout):
+        return 0   # A worker asked for by a hook never installs again after an uninstall.
     if args.background and not retain_worker_lease(layout.root):
         request_rerun(layout)
         return 0
@@ -40,16 +43,30 @@ def cmd_sync(args, layout: Layout) -> int:
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline and _recent_edit(layout, QUIET_SECONDS):
             time.sleep(2)
+    code = 0
     try:
-        with run_lock(layout, wait=0 if args.background else LOCK_WAIT_SECONDS):
-            for attempt in range(3):
-                take_rerun(layout)
-                code = _one_run(args, layout)
-                if not take_rerun(layout):
+        for round_ in range(2):
+            engines: list = []
+            with run_lock(layout, wait=0 if args.background else LOCK_WAIT_SECONDS):
+                if uninstall_mark(layout) != mark:
+                    if not args.background:
+                        say("An uninstall of agent-kit-sync was started while this sync waited, so it did nothing.")
                     return code
-                if attempt == 2:
-                    request_rerun(layout)  # Preserve work deferred beyond the bounded loop.
-            return code
+                if not args.background:
+                    allow_hook_work(layout)
+                for attempt in range(3):
+                    take_rerun(layout)
+                    code = _one_run(args, layout, engines)
+                    if not take_rerun(layout):
+                        break
+                    if attempt == 2:
+                        request_rerun(layout)  # Preserve work deferred beyond the bounded loop.
+            if engines:
+                _push_mirrors(args, engines[-1])
+            # A background run asked for while a push held this worker is done now rather than at the next edit.
+            if not (args.background and round_ == 0 and (layout.state / "rerun").exists()):
+                break
+        return code
     except LockBusy:
         request_rerun(layout)
         if not args.background:
@@ -91,7 +108,28 @@ def _recent_edit(layout: Layout, seconds: float) -> bool:
     return False
 
 
-def _one_run(args, layout: Layout) -> int:
+def _push_mirrors(args, engine) -> None:
+    """The mirror pushes of the last run, made after the sync lock is released."""
+    if not engine.mirrors_due:
+        return
+    from .dispatch import waits_for_user
+    from .notify import notify
+    before = {alert["id"] for alert in engine.alerts.open()}
+    notes = len(engine.report.notes)
+    engine.run_pending_mirrors()
+    fresh = [alert for alert in engine.alerts.open() if alert["id"] not in before and not waits_for_user(alert)]
+    if fresh:
+        notify("agent-kit-sync", fresh[0]["message"] if len(fresh) == 1 else f"{len(fresh)} problems need your attention. Run agent-kit-sync status.")
+    if not args.background:
+        for note in engine.report.notes[notes:]:
+            say(note)
+        for alert in fresh:
+            say(f"Alert: {alert['message']}")
+
+
+def _one_run(args, layout: Layout, engines: Optional[list] = None) -> int:
+    """One sync. With `engines`, the caller holds the sync lock: the engine is added to it and the caller pushes its mirrors after
+    letting go of the lock. Without it, the run pushes its own mirrors."""
     from .dispatch import waits_for_user
     from .engine import Engine
     from .model import load_machine
@@ -116,6 +154,10 @@ def _one_run(args, layout: Layout) -> int:
     before = {alert["id"] for alert in alerts.open()}
     engine = Engine(layout)
     engine.throttle_fetch = bool(getattr(args, "quiet_wait", False))
+    engine.run_mirrors = bool(getattr(args, "mirrors", True))
+    engine.defer_mirrors = engines is not None
+    if engines is not None:
+        engines.append(engine)
     report = engine.run(network=network)
     alerts.close("run")
     try:
@@ -230,6 +272,9 @@ def cmd_status(args, layout: Layout) -> int:
     from .model import ConfigError, policy_lines
     engine = Engine(layout)
     say(f"agent-kit-sync {VERSION} on {engine.machine.name}; apps: {', '.join(engine.machine.apps) or 'none'}")
+    from .state import HOOKS_BLOCKED_NOTE, hook_work_blocked
+    if hook_work_blocked(layout):
+        say(HOOKS_BLOCKED_NOTE)
     head, unread = None, None
     try:
         head = gitops.head(layout.config) if (layout.config / ".git").exists() else None
@@ -249,7 +294,7 @@ def cmd_status(args, layout: Layout) -> int:
     else:
         from .plan import Planner
         from .tree import Tree
-        scoped_keys = {item.key for module in modules for item in module.items if item.scoped} & set(engine.index.scoped_items)
+        scoped_keys = {item.key for module in modules for item in module.items if item.scoped_to_repositories} & set(engine.index.scoped_items)
         status_plan = Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root), engine.index.scope, scoped_keys).build()
         config_error, skipped, scoped_decisions = None, status_plan.skipped, status_plan.scoped
     say(f"Installed copies: {len(engine.index.copies)}; sections: {len(engine._current_blocks())}; settings: {len(engine.index.settings)}; hooks: {len(engine.index.hooks)}")
@@ -259,6 +304,16 @@ def cmd_status(args, layout: Layout) -> int:
     from .placement import report
     for line in report(engine.index, [] if config_error else modules):
         say(line)
+    from . import hook_scope
+    for line in hook_scope.report(engine.index.hooks, layout.root, [] if config_error else modules, engine.machine.overrides):
+        say(line)
+    if not config_error:
+        from . import mirrors
+        for line in mirrors.report(layout, status_plan.mirrors):
+            say(line)
+        for spec in status_plan.mirrors:
+            if spec.key not in engine.index.items:
+                say(f"Mirror {spec.key} is not installed on this computer yet, so no sync pushes its copies.")
     from .commands import scoped_report
     scoped_notes, scoped_problems = scoped_report(layout, engine.machine, engine.index, scoped_decisions)
     for line in scoped_notes:
@@ -489,6 +544,40 @@ def cmd_test(args, layout: Layout) -> int:
 # ---------------------------------------------------------------- entry
 
 
+def cmd_mirrors(args, layout: Layout) -> int:
+    from types import SimpleNamespace
+    from . import mirrors
+    from .engine import Engine
+    from .model import ConfigError
+    from .plan import Planner
+    from .state import LockBusy
+    from .tree import Tree
+    engine = Engine(layout)
+    try:
+        _inventory, modules = engine.load_modules()
+    except ConfigError as error:
+        say(str(error))
+        return 1
+    plan = Planner(layout, engine.machine, modules, lambda m, i: Tree(m.root), engine.index.scope).build()
+    for error in plan.errors:
+        say(error)
+    if args.start:
+        key = args.start.casefold()
+        if key not in mirrors.by_repository(plan.mirrors):
+            say(f"No mirror on this computer names {args.start}.")
+            return 1
+        try:
+            mirrors.start(layout, key)
+        except LockBusy:
+            say(f"A sync is working on {args.start} right now. Run this command again when it finishes.")
+            return 1
+        return cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False), layout)
+    for spec in plan.mirrors:
+        if spec.key not in engine.index.items:
+            say(f"Mirror {spec.key} is not installed on this computer yet, so a sync pushes nothing for it until it is.")
+    return mirrors.dry_run(layout, engine.machine, plan.mirrors, say)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="agent-kit-sync", description="Keep coding-agent skills, hooks, instructions, and settings the same on every machine.")
     parser.add_argument("--version", action="version", version=VERSION)
@@ -539,6 +628,10 @@ def build_parser() -> argparse.ArgumentParser:
     vp = vsub.add_parser("diff", help="Show safe key or size differences between local files and encrypted bundles")
     vp.add_argument("target", nargs="?")
     sub.add_parser("status", help="Show the last run, alerts, held changes, and unsynced items")
+    p = sub.add_parser("mirrors", help="Show what the project mirrors would commit")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--dry-run", action="store_true", help="Print the commits without writing or pushing anything")
+    what.add_argument("--start", metavar="OWNER/REPO", help="Allow the first commit to a repository, then sync")
     p = sub.add_parser("held", help="List held changes, show what one saves, or resolve one")
     p.add_argument("action", nargs="?", choices=["list", "show", "resolve"], default="list")
     p.add_argument("id", nargs="?")
@@ -639,6 +732,8 @@ def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> i
 def _typed_command(args, layout: Layout, launcher: Path) -> int:
     if args.command == "sync":
         return cmd_sync(args, layout)
+    if args.command == "mirrors":
+        return cmd_mirrors(args, layout)
     if args.command == "status":
         return cmd_status(args, layout)
     if args.command == "held":

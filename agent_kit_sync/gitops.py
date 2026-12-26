@@ -114,22 +114,27 @@ def _launch(repo: Optional[Path], args: Sequence[str], cmd: List[str], timeout: 
         raise GitUnanswered(args, -2, "git is not installed") from None
 
 
-def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None, strip_config: bool = False) -> subprocess.CompletedProcess:
+def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None, strip_config: bool = False, plain: bool = False, kill_tree: bool = False) -> subprocess.CompletedProcess:
     """Run Git. The result's stdout holds only Git's answer; warnings, progress, and trace lines go to
     its stderr, so they never become part of a name, a listing, or a file's contents."""
     cmd = ["git"]
     if repo is not None:
         cmd += ["-C", str(repo)]
-    cmd += ["-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false", *args]
+    if not plain:   # `plain` leaves Git as configured, for a command whose hooks are the user's own.
+        cmd += ["-c", "core.autocrlf=false", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"]
+    cmd += args
     run_env = git_env(env, strip_config=strip_config)
-    if args and args[0] in ("fetch", "push", "clone", "ls-remote", "pull") and not any(_env_norm(key) == "GIT_SSH_COMMAND" for key in run_env):
+    command = next((arg for number, arg in enumerate(args) if arg != "-c" and (number == 0 or args[number - 1] != "-c")), "")
+    network = command in ("fetch", "push", "clone", "ls-remote", "pull")
+    if network and not any(_env_norm(key) == "GIT_SSH_COMMAND" for key in run_env):
         configured = None
         if repo is not None:
             lookup = ["config", "--get", "core.sshCommand"]
             found = _launch(repo, lookup, ["git", "-C", str(repo), *lookup], LOCAL_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=run_env)
             configured = found.stdout.decode().strip() or None
         run_env["GIT_SSH_COMMAND"] = (configured or "ssh") + " -o BatchMode=yes"
-    result = _launch(repo, args, cmd, timeout, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, stdin=None if input_bytes is not None else subprocess.DEVNULL)
+    result = _launch(repo, args, cmd, timeout, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, stdin=None if input_bytes is not None else subprocess.DEVNULL,
+                     **({"kill_tree": True} if network or plain or kill_tree else {}))
     if check and result.returncode != 0:
         raise GitError(args, result.returncode, messages(result))
     return result

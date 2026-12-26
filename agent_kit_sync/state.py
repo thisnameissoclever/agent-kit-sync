@@ -290,6 +290,7 @@ def _remove_tree(folder: Path) -> None:
 
 
 LOCK_WAIT_SECONDS = 3600   # How long a command a person typed waits for another run to finish.
+STATE_LOCK_SECONDS = 600   # How long to wait to change one small record file that another process is writing.
 
 
 class LockBusy(Exception):
@@ -299,8 +300,14 @@ class LockBusy(Exception):
 @contextmanager
 def run_lock(layout: Layout, wait: float = 0.0) -> Iterator[None]:
     """Hold the machine's sync lock. The operating system releases it when the process ends."""
-    layout.state.mkdir(parents=True, exist_ok=True)
-    path = layout.state / "lock"
+    with file_lock(layout.state / "lock", wait):
+        yield
+
+
+@contextmanager
+def file_lock(path: Path, wait: float = 0.0) -> Iterator[None]:
+    """Hold the lock file at `path`, waiting up to `wait` seconds. Raises LockBusy."""
+    path.parent.mkdir(parents=True, exist_ok=True)
     handle = open(path, "a+b")
     deadline = time.monotonic() + wait
     try:
@@ -343,6 +350,34 @@ else:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+HOOKS_BLOCKED_NOTE = ("An uninstall of agent-kit-sync was started on this machine, so hook-started work stays off until a command that installs "
+                      "runs, such as agent-kit-sync sync.")
+
+
+def uninstall_mark(layout: Layout) -> bytes:
+    """Changes with every uninstall. A sync that began before one must not install anything again."""
+    try:
+        return (layout.state / "uninstalled").read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+def mark_uninstalled(layout: Layout) -> None:
+    """Block what hooks start, then change the mark. The mark is never removed, so an older sync cannot miss it."""
+    layout.state.mkdir(parents=True, exist_ok=True)
+    (layout.state / "hooks-blocked").write_bytes(b"1")
+    (layout.state / "uninstalled").write_bytes(new_id().encode("ascii"))
+
+
+def hook_work_blocked(layout: Layout) -> bool:
+    return (layout.state / "hooks-blocked").exists()
+
+
+def allow_hook_work(layout: Layout) -> None:
+    """A command that installs was run, so hooks may sync again."""
+    (layout.state / "hooks-blocked").unlink(missing_ok=True)
+
+
 def request_rerun(layout: Layout) -> None:
     layout.state.mkdir(parents=True, exist_ok=True)
     (layout.state / "rerun").write_bytes(b"1")
@@ -372,6 +407,7 @@ class Alerts:
     def __init__(self, layout: Layout):
         self.path = layout.state / "alerts.json"
         self.seen_dir = layout.state / "seen"
+        self.lock = layout.state / "alerts.lock"   # A push outside the sync lock raises alerts while a sync does too.
 
     def all(self) -> List[dict]:
         return list(_load(self.path, []))
@@ -381,33 +417,35 @@ class Alerts:
 
     def raise_(self, key: str, message: str, command: str = "", detail: str = "", waiting: bool = False) -> dict:
         """Raise an alert, or refresh the existing open alert with the same key."""
-        alerts = self.all()
-        for alert in alerts:
-            if alert.get("key") == key and not alert.get("closed"):
-                alert.setdefault("since", alert.get("time", time.time()))
-                alert.update(message=message, command=command, detail=detail, time=time.time())
-                alert.pop("waiting", None)
-                if waiting:
-                    alert["waiting"] = True
-                _save(self.path, alerts)
-                return alert
-        now = time.time()
-        alert = {"id": new_id(), "key": key, "message": message, "command": command, "detail": detail, "time": now, "since": now}
-        if waiting:
-            alert["waiting"] = True
-        alerts.append(alert)
-        _save(self.path, alerts)
-        return alert
+        with file_lock(self.lock, STATE_LOCK_SECONDS):
+            alerts = self.all()
+            for alert in alerts:
+                if alert.get("key") == key and not alert.get("closed"):
+                    alert.setdefault("since", alert.get("time", time.time()))
+                    alert.update(message=message, command=command, detail=detail, time=time.time())
+                    alert.pop("waiting", None)
+                    if waiting:
+                        alert["waiting"] = True
+                    _save(self.path, alerts)
+                    return alert
+            now = time.time()
+            alert = {"id": new_id(), "key": key, "message": message, "command": command, "detail": detail, "time": now, "since": now}
+            if waiting:
+                alert["waiting"] = True
+            alerts.append(alert)
+            _save(self.path, alerts)
+            return alert
 
     def close(self, key: str) -> None:
-        alerts = self.all()
-        changed = False
-        for alert in alerts:
-            if alert.get("key") == key and not alert.get("closed"):
-                alert["closed"] = time.time()
-                changed = True
-        if changed:
-            _save(self.path, alerts)
+        with file_lock(self.lock, STATE_LOCK_SECONDS):
+            alerts = self.all()
+            changed = False
+            for alert in alerts:
+                if alert.get("key") == key and not alert.get("closed"):
+                    alert["closed"] = time.time()
+                    changed = True
+            if changed:
+                _save(self.path, alerts)
 
 
 # ---------------------------------------------------------------- held changes

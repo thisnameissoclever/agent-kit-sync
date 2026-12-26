@@ -128,6 +128,10 @@ def main_checkouts(machine, repositories, origins=None):
         yield main
 
 
+# The folder name of a worktree agent-kit-sync makes for one push of generated copies. Such a worktree receives nothing.
+TEMPORARY_PREFIX = "agent-kit-sync-push-"
+
+
 def linked_worktrees(main):
     """The working folders of the main checkout's linked worktrees, read from Git's files.
 
@@ -148,7 +152,7 @@ def linked_worktrees(main):
         except project_scope._Unreadable:
             continue
         gitfile = Path(os.path.abspath(value if os.path.isabs(value) else os.path.join(record, value)))
-        if gitfile.name != ".git":
+        if gitfile.name != ".git" or gitfile.parent.name.startswith(TEMPORARY_PREFIX):
             continue
         try:
             folder = project_scope.resolved_path(gitfile.parent)

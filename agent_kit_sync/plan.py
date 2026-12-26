@@ -101,6 +101,9 @@ class HookSpec:
     order: int
     fork: bool = False      # Run in a forked copy of the dispatcher, not a fresh interpreter (python hooks only)
     exclude_tools: List[str] = field(default_factory=list)
+    project: bool = False   # from [[project_hooks]]: runs only for a session in one of `checkouts`
+    repositories: List[str] = field(default_factory=list)
+    checkouts: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -134,6 +137,7 @@ class Plan:
     kiro_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Kiro
     scoped: List[ScopedDecision] = field(default_factory=list)   # one per scoped section planned, installed or not
     scope: Optional[project_scope.Assessment] = None   # what this plan relied on for the repositories scoped sections name
+    mirrors: list = field(default_factory=list)   # mirrors.Spec of each [[project_mirrors]] item
 
     def instruction_files(self, machine: Machine) -> Dict[str, Path]:
         return {app: machine.app_homes[app] / name for app, name in INSTRUCTION_FILES.items() if app in machine.apps}
@@ -150,6 +154,7 @@ class Plan:
         self.antigravity_blocks = [b for b in self.antigravity_blocks if b[0] != name]
         self.kiro_blocks = [b for b in self.kiro_blocks if b[0] != name]
         self.scoped = [d for d in self.scoped if d.module != name]
+        self.mirrors = [m for m in self.mirrors if m.key.split("/", 1)[0] != name]
         self.refused = {key: why for key, why in self.refused.items() if key.split("/", 1)[0] != name}
         if name not in self.failed:
             self.failed.append(name)
@@ -561,13 +566,13 @@ class Planner:
             if reason is not None:
                 plan.skipped[module.name] = reason
                 continue
-            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.vault_files), len(plan.mcp_servers), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped), len(plan.kiro_blocks))
+            before = (len(plan.copies), len(plan.sections), len(plan.settings), len(plan.hooks), len(plan.vault_files), len(plan.mcp_servers), len(plan.cursor_blocks), len(plan.antigravity_blocks), len(plan.scoped), len(plan.kiro_blocks), len(plan.mirrors))
             try:
                 self._module(plan, module, order)
             except (render.RenderError, gitops.GitError, OSError, ValueError, UnicodeDecodeError) as error:
                 # Drop whatever this module planned, so the engine keeps its previous copies. A file of a
                 # pinned or held version that Git could not read fails the module with Git's own error.
-                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.vault_files[before[4]:], plan.mcp_servers[before[5]:], plan.cursor_blocks[before[6]:], plan.antigravity_blocks[before[7]:], plan.scoped[before[8]:], plan.kiro_blocks[before[9]:]
+                del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.vault_files[before[4]:], plan.mcp_servers[before[5]:], plan.cursor_blocks[before[6]:], plan.antigravity_blocks[before[7]:], plan.scoped[before[8]:], plan.kiro_blocks[before[9]:], plan.mirrors[before[10]:]
                 plan.refused = {key: why for key, why in plan.refused.items() if key.split("/", 1)[0] != module.name}
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)
@@ -631,6 +636,9 @@ class Planner:
                 self._vault_file(plan, module, item)
             elif item.kind == "mcp_server":
                 self._mcp_server(plan, module, item)
+            elif item.kind == "mirror":
+                from . import mirrors
+                plan.mirrors.append(mirrors.spec_for(module, item))
 
     def _main_of(self, root: Optional[Path]) -> Optional[Path]:
         if root is None:
@@ -824,6 +832,8 @@ class Planner:
             raise render.RenderError(f"hook {item.name} args: {error}") from None
 
     def _hook(self, plan: Plan, module: Module, item: Item, apps: List[str], tree: Tree, order: int) -> None:
+        if not item.project and item.key in self.scoped_keys:
+            return   # An earlier global version of a hook this machine accepted for named repositories only.
         rel = item.data["file"]
         raw = tree.read(rel)
         if raw is None:
@@ -844,6 +854,7 @@ class Planner:
             args=self._hook_args(module, item), runtime=runtime,
             timeout=int(item.data.get("timeout", DEFAULT_HOOK_SECONDS)), on_failure=item.data.get("on_failure", "open"),
             apps=list(item.data.get("apps", apps)), order=order, fork=item.data.get("fork", False) is True,
+            **self._hook_scope(item),
         ))
         for test in item.data.get("tests", []):
             test_raw = tree.read(test)
@@ -853,6 +864,16 @@ class Planner:
                     path=self.layout.installed_module(module.name) / Path(*PurePosixPath(test).parts),
                     source_rel=test, data=test_raw, executable=False, render_kind="copy", code=True, local=module.local,
                 ))
+
+    def _hook_scope(self, item: Item) -> dict:
+        """For a hook from [[project_hooks]], the checkouts the dispatcher matches a session against."""
+        if not item.project:
+            return {}
+        from . import project_skills
+        repositories = list(item.data["repositories"])
+        checkouts = [{"name": self.origins.get(project_scope.path_key(main.root)) or main.root.name, "root": str(main.root), "common_dir": str(main.common_dir)}
+                     for main in project_skills.main_checkouts(self.machine, repositories, self.origins)]
+        return {"project": True, "repositories": repositories, "checkouts": checkouts}
 
     def _file(self, plan: Plan, module: Module, item: Item, tree: Tree) -> None:
         rel = item.data["path"].rstrip("/")
