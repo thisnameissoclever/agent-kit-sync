@@ -634,7 +634,7 @@ def _agents(specs, files, blob, hand, others, desired, keep, want, skip) -> None
         for app in sorted(wanted, key=lambda a: (bool(TARGETS[a].also_reads), a)):
             target, spec = TARGETS[app], wanted[app]
             path = f"{target.agents}/{name}{target.suffix}"
-            if path in hand:
+            if path in hand or (app == "kiro" and f"{target.agents}/{name}.md" in hand):   # Kiro reads a Markdown agent too.
                 continue
             read = [f"{TARGETS[a].agents}/{name}{TARGETS[a].suffix}" for a in target.also_reads]
             if any(other in hand or other in desired or other in others for other in read):

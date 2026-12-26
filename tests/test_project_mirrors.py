@@ -182,6 +182,27 @@ class KiroTargetTests(MirrorCase):
         self.assertFalse([path for path in self.files() if "/agents/reviewer." in path and not path.startswith(".claude/")])
         self.assertIn("agents/reviewer: no copy for kiro: its header sets hooks", self.dry_run(machine))
 
+    def test_a_markdown_agent_written_by_hand_for_kiro_keeps_the_copy_away(self):
+        self.publish({".kiro/agents/reviewer.md": "by hand\n", ".claude/agents/fixer.md": EDITOR})
+        machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertNotIn(self.COPY, self.files())
+        self.assertNotIn(self.COPY, self.manifest())
+        self.assertIn(".kiro/agents/fixer.json", self.files())
+        self.assertEqual(self.show(".kiro/agents/reviewer.md"), "by hand\n")
+
+    def test_a_copy_is_removed_when_a_hand_written_markdown_agent_appears(self):
+        machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
+        machine.sync()
+        self.assertIn(self.COPY, self.files())
+        self.publish({".kiro/agents/reviewer.md": "by hand\n"})
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertNotIn(self.COPY, self.files())
+        self.assertNotIn(self.COPY, self.manifest())
+        self.assertIn(".kiro/agents/reviewer.md", self.files())
+
     def test_removing_kiro_from_the_apps_removes_its_copies(self):
         machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
         machine.sync()

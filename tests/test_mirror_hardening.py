@@ -1096,6 +1096,20 @@ class PrePushTests(HardCase):
         self.clean(engine)
         self.assertLessEqual(GENERATED, self.files())
 
+    def test_a_hook_disabled_only_for_linked_worktrees_stops_the_push(self):
+        if tuple(map(int, mirrors.mirror_push.gitops.out(self.tmp, "version").split()[2].split(".")[:2])) < (2, 54):
+            self.skipTest("Git 2.54 or later reads hook.<name>.command")
+        machine, repo = self.setup_mirror()
+        git(repo, "config", "hook.check.command", "true")
+        git(repo, "config", "hook.check.event", "pre-push")
+        extra = self.tmp / "extra.gitconfig"
+        extra.write_bytes(b'[hook "check"]\n\tenabled = false\n')
+        git(repo, "config", "includeIf.gitdir:**/worktrees/**.path", extra.as_posix())
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head, "pushed without the hook")
+        self.assertIn("applies only to the checkout", self.messages(engine))
+
     def test_a_husky_script_the_new_commit_lacks_stops_the_push(self):
         machine, repo = self.setup_mirror()
         self.publish({".husky/pre-push": self.RECORD})

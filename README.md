@@ -298,7 +298,7 @@ The module's `apps` list picks the target apps. It does not depend on which apps
 | Cursor | `.cursor/agents/NAME.md`, only when `.claude/agents` and `.codex/agents` have none | `.agents/skills/NAME/` |
 | Kiro | `.kiro/agents/NAME.json` | `.agents/skills/NAME/` |
 
-Sources are `.claude/agents/NAME.md` and `.agents/agents/NAME.md` for subagents, and `.claude/skills/NAME/` and `.agents/skills/NAME/` for skills. `.claude` wins when both exist. An app that already has a file written by hand keeps it. A subagent written only as `.codex/agents/NAME.toml` is not copied; `status` says so.
+Sources are `.claude/agents/NAME.md` and `.agents/agents/NAME.md` for subagents, and `.claude/skills/NAME/` and `.agents/skills/NAME/` for skills. `.claude` wins when both exist. An app that already has a file written by hand keeps it; for Kiro, a hand-written `.kiro/agents/NAME.md` counts too. A subagent written only as `.codex/agents/NAME.toml` is not copied; `status` says so.
 
 A copy holds the name, the description, and the body. It never holds `model`, because one app's model name means nothing to another. A subagent whose `tools` hold no `Edit` or `Write` gets `sandbox_mode = "read-only"` for Codex and `readonly: true` for Cursor, and otherwise `workspace-write`; a subagent with no `tools` list can edit. `permissionMode: plan` and `readonly: true` also make a copy read-only. Antigravity gets `subagent: true`, `mainAgent: false`, and the Antigravity names of `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `WebFetch`, and `WebSearch`; other tools are left out. Kiro gets a JSON agent file holding the Kiro tools that the source's tool names stand for, written by the same converter that writes your own subagents for Kiro; a tool with no Kiro counterpart is left out, and a source that the converter refuses gets no Kiro copy.
 
@@ -306,7 +306,7 @@ A copy never allows more than its source. When an app cannot express a limit, th
 
 - The header fields that may be left out are `model`, `color`, `effort`, `memory`, `skills`, `background`, `subagent`, and `mainAgent`. Any other field that is not described here, such as `hooks` or `mcpServers`, means no copy at all.
 - Codex and Cursor can only choose between a sandbox that reads and one that writes, and both run commands. They get no copy of a subagent whose `tools` lack `Bash`, that limits a tool to certain uses, that disallows anything besides editing tools, or that disallows some editing tools and keeps others.
-- A Claude Code copy is not made from a `.agents` source that names a tool with no Claude Code name.
+- No Claude Code or Kiro copy is made from a source that names a tool with no Claude Code name, as a `.agents` source can, or whose `tools` list is empty.
 - A list or header written in a form the tool does not read means no copy.
 
 Skills are read the same way, from the `SKILL.md` header. `name`, `description`, `license`, `metadata`, `version`, `compatibility`, `when_to_use`, `argument-hint`, `arguments`, `allowed-tools`, `model`, `effort`, `shell`, and `user-invocable` limit nothing. A Claude Code copy also keeps `disable-model-invocation`, `disallowed-tools`, `hooks`, `context`, `agent`, and `paths`. A skill that sets one of those gets no copy in `.agents/skills`, which Codex, Antigravity, Cursor, and Kiro all read, and a skill with any other field gets no copy at all. An `agents/openai.yaml` that sets `allow_implicit_invocation` to false counts as a limit too.
@@ -678,7 +678,6 @@ A `[policy]` table in `kit.toml` removes the per-machine protections of the rows
 - Skills from other repositories, such as public skill collections, cannot be added as sources yet.
 - Project mirrors need Git 2.29 or later.
 - A new worktree gets its project items at creation only with Git 2.54 or later. A clone made after the last sync gets them at the next sync.
-- A linked worktree reached through a symbolic link or a Windows junction gets no project items.
 - A project mirror has not been checked against running apps: whether each app loads the copies, including the Antigravity tool names, is untested.
 - `uninstall` cannot remove files from a main checkout or linked worktree that is away at the time.
 - While a main checkout is reached through a symbolic link or junction, as when the projects folder has become one, its project files and those in its linked worktrees stay as they are and stay active. They are not updated or removed, and the alert counts the checkouts.
