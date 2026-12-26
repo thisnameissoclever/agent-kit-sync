@@ -1109,8 +1109,9 @@ class Engine:
             try:
                 self._carry_item(module, item, item_changes)
             except gitops.GitUnanswered as error:
-                # Nothing is known about the edit, so there is nothing to hold or ask about. Before the read
-                # nothing was written, and this run treats the item as frozen.
+                # Nothing is known about the edit, so there is nothing to hold or ask about, and this run treats
+                # the item as frozen. The config repo is not written yet. This machine's override file for the item
+                # may be already, and the sync that retries writes the same text to it.
                 self._carry_unanswered.add(item_key)
                 for change in item_changes:
                     self.carried.pop(change.copy_key, None)

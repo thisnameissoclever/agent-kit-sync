@@ -235,16 +235,35 @@ class VaultChecksThatGetNoAnswer(unittest.TestCase):
 
     def test_a_folder_that_does_not_answer_does_not_hide_another_that_matches(self):
         projects = self.home / "projects"
-        for name in ("sample-app", "other"):
+        for name in ("other", "third"):
             (projects / name).mkdir(parents=True)
         machine = SimpleNamespace(projects=str(projects))
-        for other, found in ((projects / "other", projects / "other"), (None, None)):
-            with self.subTest(found=found), mock.patch.object(vault, "_verified_primary_checkout", side_effect=[self.error, other]):
-                if found is None:
-                    with self.assertRaises(gitops.GitUnanswered):   # It may be the checkout, so it is not "not cloned".
-                        vault.find_primary_checkout(machine, "example-org/sample-app")
-                else:
-                    self.assertEqual(vault.find_primary_checkout(machine, "example-org/sample-app"), found)
+
+        def only_third_matches(resolved_projects, entry, allowed):
+            if entry.name == "other":
+                raise self.error
+            return entry if entry.name == "third" else None
+
+        with mock.patch.object(vault, "_verified_primary_checkout", side_effect=only_third_matches):
+            self.assertEqual(vault.find_primary_checkout(machine, "example-org/sample-app"), projects / "third")
+        with mock.patch.object(vault, "_verified_primary_checkout", side_effect=lambda _projects, entry, _allowed: only_third_matches(None, entry, None) and None):
+            with self.assertRaises(gitops.GitUnanswered):   # It may be the checkout, so it is not "not cloned".
+                vault.find_primary_checkout(machine, "example-org/sample-app")
+
+    def test_a_clone_does_not_stand_in_for_the_folder_named_for_the_repository(self):
+        projects = self.home / "projects"
+        for name in ("sample-app", "older-clone"):
+            (projects / name).mkdir(parents=True)
+
+        def named_folder_stalls(resolved_projects, entry, allowed):
+            if entry.name == "sample-app":
+                raise self.error
+            return entry
+
+        with mock.patch.object(vault, "_verified_primary_checkout", side_effect=named_folder_stalls) as asked:
+            with self.assertRaises(gitops.GitUnanswered):
+                vault.find_primary_checkout(SimpleNamespace(projects=str(projects)), "example-org/sample-app")
+        self.assertEqual(asked.call_count, 1)
 
     def test_a_sync_leaves_the_item_alone_says_why_and_closes_nothing(self):
         items = mock.patch.object(vault, "_active_vault_items", return_value=[(self.module, self.item)])
@@ -257,8 +276,34 @@ class VaultChecksThatGetNoAnswer(unittest.TestCase):
                 self.assertEqual(result.unanswered, {"creds/sample"})
                 key, message = alerts.raise_.call_args[0][:2]
                 self.assertEqual(key, "vault-unsafe:creds/sample")
-                self.assertIn(f"Git could not check its target .env: {self.error}. The next sync tries again.", message)
+                self.assertEqual(message, f"Skipped vault item creds/sample: Git did not answer about it: {self.error}. The next sync tries again.")
                 alerts.close.assert_not_called()
+
+    def test_a_bundle_git_cannot_read_from_history_is_not_blamed_on_the_target(self):
+        alerts = mock.Mock()
+        history = mock.Mock()
+        history.read.side_effect = gitops.GitReadUnanswered(["show"], -1, "timed out after 600 seconds in somewhere")
+        with mock.patch.object(vault, "_active_vault_items", return_value=[(self.module, self.item)]):
+            vault.apply_vault(self.layout, None, [], None, None, None, alerts, trees={"creds/sample": history})
+        message = alerts.raise_.call_args[0][1]
+        self.assertIn("Git did not answer about it: git show failed", message)
+        self.assertNotIn(".env", message)
+
+    def test_an_alert_stays_open_until_git_has_answered_everything_about_the_item(self):
+        target = self.home / "checkout" / ".env"
+        target.parent.mkdir()
+        for stalls in (True, False):
+            with self.subTest(stalls=stalls):
+                alerts = mock.Mock()
+                index = SimpleNamespace(vault={})
+                ignored = mock.patch.object(vault, "_ensure_git_ignored", side_effect=self.error if stalls else None, return_value=True)
+                with mock.patch.object(vault, "_active_vault_items", return_value=[(self.module, self.item)]), \
+                        mock.patch.object(vault, "resolve_destination", return_value=(target.parent, target, "ok")), \
+                        mock.patch.object(keychain, "get_passphrase", return_value="not-a-real-one"), \
+                        mock.patch.object(vault, "decrypt_bytes", return_value=b"A=1\n"), ignored:
+                    vault.apply_vault(self.layout, None, [], None, index, mock.Mock(**{"by_key.return_value": None}), alerts)
+                closed = [call[0][0] for call in alerts.close.call_args_list]
+                self.assertEqual("vault-unsafe:creds/sample" in closed, not stalls, closed)
 
     def test_an_edit_that_could_not_be_carried_back_is_not_read_as_a_conflict(self):
         alerts, held = mock.Mock(), mock.Mock()
@@ -303,6 +348,25 @@ class OtherCommandsThatStall(unittest.TestCase):
         with self.assertRaisesRegex(TimeoutError, f"did not exit within {codex_trust.CLOSE_SECONDS} seconds of being stopped"):
             codex_trust._Server.close(SimpleNamespace(process=process, reader=mock.Mock()))
         process.kill.assert_called_once_with()
+
+
+class UninstallWithAnEditWaiting(unittest.TestCase):
+    def test_uninstall_refuses_while_an_edit_waits_for_git(self):
+        with tempfile.TemporaryDirectory() as folder:
+            layout = Layout(Path(folder) / ".agent-kit-sync")
+            Alerts(layout).raise_("carry:work/notes", "agent-kit-sync left the copy alone because Git could not check it.", "agent-kit-sync status")
+            for waiting, code in ((True, 1), (False, 0)):
+                said = io.StringIO()
+                if not waiting:
+                    Alerts(layout).close("carry:work/notes")
+                with self.subTest(waiting=waiting), mock.patch.object(cli, "cmd_sync", return_value=0), \
+                        mock.patch.object(commands, "_refused_while_unfinished", return_value=False), \
+                        mock.patch.object(commands, "_not_pushed", return_value=None), mock.patch("agent_kit_sync.model.load_machine"), \
+                        contextlib.redirect_stdout(said):
+                    self.assertEqual(commands._sync_before_uninstall(layout), code)
+                if waiting:
+                    self.assertIn("left the copy alone", said.getvalue())
+                    self.assertIn("not in the config repo yet. Nothing was removed. Run agent-kit-sync uninstall --yes again.", said.getvalue())
 
 
 class LockWaits(unittest.TestCase):

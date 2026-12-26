@@ -371,6 +371,8 @@ def find_primary_checkout(machine: Machine, repository: str) -> Optional[Path]:
         try:
             matched = _verified_primary_checkout(resolved_projects, entry, allowed)
         except gitops.GitUnanswered as error:
+            if entry in preferred:
+                raise   # It is likely the checkout, so another clone, with its own older files, must not stand in for it.
             unanswered = error   # Another folder may still be the checkout.
             continue
         if matched is not None:
@@ -591,8 +593,8 @@ def _leave_unanswered(alerts, result: VaultSyncResult, item: Item, error: gitops
     """Skip an item Git did not answer about: nothing is known about it, so it is neither judged nor cleared."""
     result.skipped[item.key] = "git-unanswered"
     result.unanswered.add(item.key)
-    alerts.raise_(f"vault-unsafe:{item.key}", f"Skipped vault item {item.key}: Git could not check its target {item.data['target']}: {error}. "
-                  "The next sync tries again.", "agent-kit-sync status")
+    alerts.raise_(f"vault-unsafe:{item.key}", f"Skipped vault item {item.key}: Git did not answer about it: {error}. The next sync tries again.",
+                  "agent-kit-sync status")
 
 
 def carry_back_vault(layout: Layout, machine: Machine, modules: List[Module], index, held, alerts) -> VaultSyncResult:
@@ -698,6 +700,7 @@ def apply_vault(
             result.skipped[item.key] = "git-unanswered"
             result.unanswered.add(item.key)   # The carry-back's alert says why.
             continue
+        usable = False   # its target can be written, so an earlier alert about it may no longer apply
         try:
             target = item.data["target"]
             repository = item.data.get("repository")
@@ -717,7 +720,7 @@ def apply_vault(
                 result.skipped[item.key] = status
                 alerts.raise_(f"vault-unsafe:{item.key}", f"Skipped vault item {item.key}: target {target} is blocked ({status}).", "agent-kit-sync status")
                 continue
-            alerts.close(f"vault-unsafe:{item.key}")
+            usable = True
             if vault_name not in passphrases:
                 passphrases[vault_name] = keychain.get_passphrase(layout, vault=vault_name)
             passphrase = passphrases[vault_name]
@@ -808,7 +811,11 @@ def apply_vault(
             entry = _hold_vault_conflict(held, alerts, item.key, target, repository, local_bytes, remote_plain)
             result.conflicts.append(entry)
         except gitops.GitUnanswered as error:
+            usable = False   # The alert stays open, so a check that stalls at every sync does not notify at every sync.
             _leave_unanswered(alerts, result, item, error)
+        finally:
+            if usable:
+                alerts.close(f"vault-unsafe:{item.key}")
 
     if auth_ok and not auth_failed and not result.locked and not result.unanswered:
         alerts.close("vault-passphrase")
