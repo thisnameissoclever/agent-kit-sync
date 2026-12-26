@@ -16,8 +16,9 @@ import json
 import re
 from typing import Dict, List, Optional, Tuple
 
-from .render import (ONLY_END, ONLY_START, RenderError, Values, carry_back_text, front_entries,
-                     render_text, split_frontmatter, substitute, yaml_quote, yaml_scalar, FRONT_KEY)
+from .render import (AGENT_INERT_KEYS, APP_KEY_PREFIX, ONLY_END, ONLY_START, RenderError, Values, carry_back_text,
+                     front_entries, header_blocks, render_text, split_frontmatter, substitute, yaml_quote, yaml_scalar,
+                     FRONT_KEY)
 
 # Claude Code's tool names and the Kiro category each one falls in. A denial removes the whole category.
 SELECTORS = {
@@ -50,50 +51,95 @@ CATEGORIES = ("read", "write", "shell", "web", "subagent")
 KEYS = ("name", "description", "prompt", "tools", "model")
 OWN_FIELDS = ("kiro.tools", "kiro.model")
 TOOL_FIELDS = ("claude.tools", "tools", "claude.disallowedTools", "disallowedTools")
+TOOL_LISTS = ("tools", "claude.tools", "kiro.tools")
 # Claude Code's and Cursor's settings that make a subagent read-only.
 MODE_FIELDS = ("permissionMode", "claude.permissionMode")
 READONLY_FIELDS = ("readonly", "cursor.readonly")
+SANDBOX_FIELD = "codex.sandbox_mode"   # read-only limits the copy; the other two values are Codex's own.
+# The header fields this copy is built from.
+MAPPED = TOOL_FIELDS + MODE_FIELDS + READONLY_FIELDS + OWN_FIELDS + (SANDBOX_FIELD,)
+# Another app's own fields, which are left out only when the header states a tool list, so that leaving them
+# out cannot mean every tool. codex.sandbox_mode with a value other than read-only belongs with them.
+OTHER_APP_FIELDS = ("antigravity.tools", "antigravity.subagent", "antigravity.mainAgent")
+# Claude Code's prompt cache lifetime, the one child of `experimental` that changes nothing a subagent may do.
+EXPERIMENTAL_FIELDS = ("experimental", "claude.experimental")
+# More fields that change nothing about the tools a subagent has, under exactly these names.
+KIRO_INERT_FIELDS = ("autoCompactWindow", "claude.autoCompactWindow", "codex.model_reasoning_effort")
 # Every value those fields may hold, in lower case, with "" for an empty one. Anything else refuses the copy.
-MODE_VALUES = ("", "default", "manual", "acceptedits", "auto", "dontask", "bypasspermissions", "plan")
+MODE_VALUES = ("", "default", "manual", "acceptedits", "auto", "bypasspermissions", "plan")
 READONLY_VALUES = ("", "true", "yes", "on", "false", "no", "off")
+SANDBOX_VALUES = ("read-only", "workspace-write", "danger-full-access")
 # One tool name, such as Bash, Bash(git:*), mcp__server__*, @server/tool, or *.
 TOOL_NAME = re.compile(r"(\*|@\*|@?\w[\w.*?/-]*)(\([^()]*(\([^()]*\)[^()]*)*\))?")
-# A restricting field written in a way the header reader would not see, such as with a space before the colon.
-HIDDEN_KEY = re.compile(r"""["']?(\w+\.)?(tools|disallowedTools|permissionMode|readonly)(["']\s*|\s+):""")
+
+class KiroRefused(RenderError):
+    """Kiro's copy could do more than the source allows, so it is not written. Other apps' copies are unaffected."""
 
 
 def _header_line(line: str, values: Optional[Values]) -> str:
     return line if values is None else substitute(line, values, header=True)
 
 
-def _entries(source: str, lines: List[str], start: int, end: int) -> List[Tuple[str, int, int]]:
-    """The header fields this copy is built from, as (key, first line, line after the last)."""
-    if any(ONLY_START.match(line) or ONLY_END.match(line) for line in lines[start:end + 1]):
-        raise RenderError("a {{kit.only}} block is in the header block; write a field for one app with its name in front, such as kiro.tools")
-    for line in lines[start + 1:end]:
-        if HIDDEN_KEY.match(line):
-            raise RenderError(f"write the field name in {line.strip()!r} plainly, with no quotes and no space before the colon")
-    wanted = []
+def _inert(key: str) -> bool:
+    if key in AGENT_INERT_KEYS + KIRO_INERT_FIELDS:
+        return True
+    bare = APP_KEY_PREFIX.sub("", key)
+    return bare != key and not key.startswith("kiro.") and bare in AGENT_INERT_KEYS[2:]   # model, effort, color
+
+
+def _cache_lifetime_only(block: List[str]) -> bool:
+    children = [line for line in block[1:] if line.strip() and not line.lstrip().startswith("#")]
+    value = _uncommented(block[0].partition(":")[2].strip())
+    return not value and len(children) == 1 and bool(re.match(r"[ \t]+cacheTtl:([ \t]|$)", children[0]))
+
+
+def _check_keys(blocks: List[Tuple[str, List[str]]]) -> None:
+    """Refuse unless every header field is one whose effect on what the subagent may do is known."""
     seen = set()
-    for key, first, after in front_entries(lines, start, end):
-        if key in TOOL_FIELDS + MODE_FIELDS + READONLY_FIELDS + OWN_FIELDS:
-            if key in seen:   # Which value the app would use is not defined, so neither may widen the copy.
-                raise RenderError(f"field {key} is written more than once")
-            seen.add(key)
-        if key.startswith("kiro.") and key not in OWN_FIELDS:
-            raise RenderError(f"agent-kit-sync writes only kiro.tools and kiro.model to a Kiro agent, not {key}")
-        if key in ("name", "description") or key in TOOL_FIELDS + MODE_FIELDS + READONLY_FIELDS + OWN_FIELDS:
-            wanted.append((key, first, after))
-    return wanted
+    for key, block in blocks:
+        if key in seen:   # Which value an app would use is not defined.
+            raise KiroRefused(f"field {key} is written more than once")
+        seen.add(key)
+        if key in MAPPED or key in OTHER_APP_FIELDS or _inert(key) or (key in EXPERIMENTAL_FIELDS and _cache_lifetime_only(block)):
+            continue
+        if key in ("hooks", "claude.hooks"):
+            raise KiroRefused(f"field {key} is set, and Kiro's copy would not carry its hooks")
+        if key.startswith("kiro."):
+            raise KiroRefused(f"agent-kit-sync writes only kiro.tools and kiro.model to a Kiro agent, not {key}")
+        raise KiroRefused(f"field {key} is not one agent-kit-sync can apply to a Kiro agent, so leaving it out could let the copy do more")
+    if "tools" in seen and "claude.tools" in seen:
+        raise KiroRefused("both tools and claude.tools are set; keep one")
+
+
+def _entries(source: str) -> List[Tuple[str, int, int]]:
+    """The header fields this copy is built from, as (key, first line, line after the last).
+
+    The header must read the same exactly and leniently, and hold only fields _check_keys knows.
+    """
+    lines = source.splitlines(keepends=True)
+    if lines and lines[0].rstrip("\r\n") == "---":
+        closing = next((n for n in range(1, len(lines)) if lines[n].rstrip("\r\n") == "---"), len(lines))
+        if any(ONLY_START.match(line) or ONLY_END.match(line) for line in lines[1:closing]):
+            raise KiroRefused("a {{kit.only}} block is in the header block; write a field for one app with its name in front, such as kiro.tools")
+    blocks = header_blocks(source.replace("\r\n", "\n"))
+    entries: List[Tuple[str, int, int]] = []
+    if blocks is not None:
+        _, start, end = split_frontmatter(source)
+        entries = front_entries(lines, start, end) if start >= 0 else []
+    if blocks is None or [key for key, _lines in blocks] != [key for key, _first, _after in entries]:
+        raise KiroRefused("the header block cannot be read exactly; start the file with ---, write each field as `key: value` at the left margin, and close it with ---")
+    _check_keys(blocks)
+    return [entry for entry in entries if entry[0] in ("name", "description") or entry[0] in MAPPED]
 
 
 def kiro_markdown(source: str, values: Values) -> str:
     """The source with this machine's values filled in, still Markdown, for local override text to go around."""
+    entries = _entries(source)
     lines = source.splitlines(keepends=True)
     _, start, end = split_frontmatter(source)
     if start < 0:
         return render_text(source, values).text
-    for _key, first, after in _entries(source, lines, start, end):
+    for _key, first, after in entries:
         lines[first:after] = [_header_line(line, values) for line in lines[first:after]]
     return "".join(lines[:end + 1]) + render_text("".join(source.splitlines(keepends=True)[end + 1:]), values, end + 1).text
 
@@ -103,21 +149,28 @@ def _fields(source: str, values: Optional[Values]) -> Tuple[Dict[str, object], s
 
     With no `values`, the source is already rendered, so nothing in it is read as a placeholder.
     """
+    entries = _entries(source)
     lines = source.splitlines(keepends=True)
     _, start, end = split_frontmatter(source)
     fields: Dict[str, object] = {}
     if start < 0:
         return fields, source if values is None else render_text(source, values).text, 0
-    for key, first, after in _entries(source, lines, start, end):
+    for key, first, after in entries:
         first_value = _header_line(FRONT_KEY.match(lines[first]).group(2), values).strip()
         more = [_header_line(line, values).rstrip("\r\n") for line in lines[first + 1:after]]
         more = [line for line in more if line.strip() and not line.lstrip().startswith("#")]
         if key.endswith("ools"):
             fields[key] = _names(first_value, more, key)
-        elif key in MODE_FIELDS + READONLY_FIELDS:
+        elif key in MODE_FIELDS + READONLY_FIELDS + (SANDBOX_FIELD,):
             fields[key] = _setting(first_value, more, key)
         else:
             fields[key] = _scalar(first_value, more)
+    if not any(key in fields for key in TOOL_LISTS):
+        kept_out = [key for key, _first, _after in front_entries(lines, start, end) if key in OTHER_APP_FIELDS]
+        if fields.get(SANDBOX_FIELD, "read-only") != "read-only":
+            kept_out.append(SANDBOX_FIELD)
+        if kept_out:
+            raise KiroRefused(f"{', '.join(kept_out)} is another app's limit and no tools field is set, so the Kiro agent would get every tool; add a tools field")
     body = "".join(lines[end + 1:])
     return fields, body if values is None else render_text(body, values, end + 1).text, end + 1
 
@@ -129,9 +182,11 @@ def _setting(first: str, more: List[str], key: str) -> str:
     if not first and more:
         first, more = more[0], more[1:]
     value = str(_scalar(first, ["  " + line for line in more])).strip()
-    known = MODE_VALUES if key in MODE_FIELDS else READONLY_VALUES
+    known = MODE_VALUES if key in MODE_FIELDS else SANDBOX_VALUES if key == SANDBOX_FIELD else READONLY_VALUES
+    if key in MODE_FIELDS and value.lower() == "dontask":
+        raise KiroRefused(f"field {key} is dontAsk, where Claude Code denies what would prompt and Kiro would ask a person instead")
     if value.lower() not in known:
-        raise RenderError(f"field {key} holds {value!r}, which is not a value agent-kit-sync knows")
+        raise KiroRefused(f"field {key} holds {value!r}, which is not a value agent-kit-sync knows")
     return value.lower()
 
 
@@ -177,18 +232,18 @@ def _names(first: str, more: List[str], key: str) -> List[str]:
     if first.startswith("["):
         text = " ".join([first] + [_uncommented(line.strip()) for line in more])
         if not text.endswith("]"):
-            raise RenderError(f"field {key} opens a [list] without closing it")
+            raise KiroRefused(f"field {key} opens a [list] without closing it")
         items = re.split(comma, text[1:-1])
     elif more:
         if first or not all(line.lstrip().startswith("- ") for line in more):
-            raise RenderError(f"field {key} must be a comma-separated list, a [list], or one - item per line")
+            raise KiroRefused(f"field {key} must be a comma-separated list, a [list], or one - item per line")
         items = [_uncommented(line.lstrip()[2:].strip()) for line in more]
     else:
         items = [] if first == "null" else re.split(comma, _unquoted(first))
     names = [_unquoted(item.strip()).strip() for item in items if item.strip()]
     for name in names:
         if not TOOL_NAME.fullmatch(name):
-            raise RenderError(f"field {key} holds {name!r}, which is not a tool name")
+            raise KiroRefused(f"field {key} holds {name!r}, which is not a tool name")
     return names
 
 
@@ -211,9 +266,9 @@ def _denied(name: str) -> Optional[str]:
     # A scoped rule such as Bash(git:*) cannot be expressed, so it takes the whole category.
     base = name.partition("(")[0]
     if ("*" in base or "?" in base) and not (base in ("*", "mcp__*") or re.fullmatch(r"mcp__[^*?]+__\*", base)):
-        raise RenderError(f"disallowedTools holds {name!r}; Kiro cannot express that wildcard, only mcp__* or mcp__SERVER__*")
+        raise KiroRefused(f"disallowedTools holds {name!r}; Kiro cannot express that wildcard, only mcp__* or mcp__SERVER__*")
     if base != "*" and base not in SELECTORS and base not in UNMAPPED and not (base.startswith("mcp__") and len(base) > len("mcp__")):
-        raise RenderError(f"disallowedTools holds {name!r}, which is not a tool name agent-kit-sync knows")
+        raise KiroRefused(f"disallowedTools holds {name!r}, which is not a tool name agent-kit-sync knows")
     return _selector(base)
 
 
@@ -263,17 +318,17 @@ def _allowed(selector: str, denied: List[str]) -> List[str]:
 
 
 def _read_only(fields: Dict[str, object]) -> bool:
-    return (any(fields.get(key) == "plan" for key in MODE_FIELDS)
+    return (any(fields.get(key) == "plan" for key in MODE_FIELDS) or fields.get(SANDBOX_FIELD) == "read-only"
             or any(fields.get(key) in ("true", "yes", "on") for key in READONLY_FIELDS))
 
 
 def _tools(fields: Dict[str, object]) -> List[str]:
     """The agent's tools list, without anything the source denies, also when kiro.tools sets it. A read-only
-    agent is denied writing and shell commands. A list
+    agent is denied writing, shell commands, and subagents, which could write for it. A list
     works on both engines, as excludedTools would not."""
     denied = [d for d in (_denied(name) for name in _disallowed(fields)) if d]
     if _read_only(fields):
-        denied += ["write", "shell"]
+        denied += ["write", "shell", "subagent"]
     if "kiro.tools" in fields:
         selectors = list(fields["kiro.tools"])
     else:
@@ -288,7 +343,7 @@ def _tools(fields: Dict[str, object]) -> List[str]:
 
 
 def unmapped_tools(source: str, values: Optional[Values]) -> List[str]:
-    """The tool names the source lists that the Kiro agent does not get."""
+    """The listed tool names that no Kiro selector grants. What a denial or read-only setting removes is not counted."""
     fields = _fields(source, values)[0]
     if "kiro.tools" in fields:
         return []
@@ -304,6 +359,8 @@ def render_agent_kiro(source: str, values: Optional[Values]) -> str:
         agent["description"] = str(fields["description"])
     agent["prompt"] = body
     agent["tools"] = _tools(fields)
+    if not agent["tools"]:
+        raise KiroRefused("no tool is left for the Kiro agent, and what Kiro does with an empty tools list is not documented")
     if "kiro.model" in fields:
         agent["model"] = str(fields["kiro.model"])
     return json.dumps(agent, indent=2, ensure_ascii=False) + "\n"
@@ -312,8 +369,8 @@ def render_agent_kiro(source: str, values: Optional[Values]) -> str:
 def render_plain_agent_kiro(markdown: str) -> str:
     """The Kiro agent for a Claude-style subagent file that has no `kiro.` lines and no machine values to fill in.
 
-    disallowedTools, `permissionMode: plan`, and `readonly: true` limit what the agent may do, and an unreadable
-    tool list raises RenderError.
+    disallowedTools and read-only settings limit what the agent may do, and anything Kiro's copy cannot follow
+    raises KiroRefused, a RenderError.
     """
     return render_agent_kiro(markdown, Values(home="", projects="", worktrees="", module="", app="kiro", os="", cli="", hooks={}))
 
@@ -380,4 +437,6 @@ def carry_back_agent_kiro(source: str, old_render: str, edited: str, values: Val
     old_body, new_body = str(old.get("prompt", "")), str(new.get("prompt", ""))
     source_body = "".join(lines[end + 1:])
     body = source_body if old_body == new_body else carry_back_text(source_body, old_body, new_body, values, end + 1)
-    return "".join(header + additions) + lines[end] + body
+    carried = "".join(header + additions) + lines[end] + body
+    render_agent_kiro(carried, values)   # Such as an edit that leaves no tool.
+    return carried

@@ -7,12 +7,12 @@ import shlex
 import shutil
 import subprocess
 import sys
-import unicodedata
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import gitops, project_scope, render
+from .render import AGENT_INERT_KEYS, APP_KEY_PREFIX, OTHER_LINE_BREAKS, header_blocks
 from . import kiro_agents
 from .mcp_sync import MCP_APPS, McpSpec
 from .model import Inventory, Item, Machine, Module, module_applies
@@ -173,13 +173,7 @@ TEXT_SUFFIXES = (".md", ".markdown")
 # reads `version`.
 SKILL_INERT_KEYS = ("name", "description", "when_to_use", "argument-hint", "arguments", "disable-model-invocation",
                     "user-invocable", "paths", "metadata", "license", "compatibility", "version", "model", "effort")
-# Subagents, with or without an app name in front such as `claude.` or `codex.`; see
-# https://code.claude.com/docs/en/sub-agents.
-AGENT_INERT_KEYS = ("name", "description", "model", "effort", "color")
 AGENT_HOOK_TOKEN = re.compile(r"\{\{kit\.hook [^}]*\}\}")
-APP_KEY_PREFIX = re.compile(r"^[a-z]+\.")
-# A header line that starts a field: a plain key, then a colon followed by a space or the line's end.
-HEADER_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:[ \t]|$)")
 # Claude Code runs !`command` in a skill when the ! starts a line or follows whitespace, and runs a
 # fenced block opened with ```!; see "Dynamic context injection" in the skills reference.
 INLINE_COMMAND = re.compile(r"(?:^|(?<=\s))!`[^`\n]*`", re.M)
@@ -187,21 +181,8 @@ INLINE_COMMAND = re.compile(r"(?:^|(?<=\s))!`[^`\n]*`", re.M)
 # however a renderer treats it.
 FENCE_OPEN = re.compile(r"^ {0,3}(`{3,}|~{3,})[ \t]*!")
 EMPTY_SIGNATURE = ((), (), ())
-# Characters other than \n that str.splitlines(), and so the renderer, or a YAML reader treats as a
-# line break. A bare \r is one of them; the \r of a \r\n pair is removed before any check.
-OTHER_LINE_BREAKS = "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
-
 # One file of an item on one side of a change: its bytes, or None when the file is absent, and its executable bit.
 FileState = Tuple[Optional[bytes], bool]
-
-
-def _after_invisible(text: str) -> str:
-    """`text` from its first visible character: spaces of every kind, line breaks, control characters,
-    and format characters such as a byte order mark or a zero-width space are skipped."""
-    start = 0
-    while start < len(text) and (text[start].isspace() or unicodedata.category(text[start]) in ("Cf", "Cc")):
-        start += 1
-    return text[start:]
 
 
 def _header_fields(text: str, inert: Tuple[str, ...], app_prefixed: bool) -> Optional[tuple]:
@@ -215,31 +196,9 @@ def _header_fields(text: str, inert: Tuple[str, ...], app_prefixed: bool) -> Opt
     header that holds any line break other than \n is unreadable too, because the renderer and
     YAML readers split lines there and would see fields this reading does not.
     """
-    if not text.startswith("---"):
-        return None if _after_invisible(text).startswith("---") else ()
-    lines = text.split("\n")
-    if lines[0] != "---":
+    blocks = header_blocks(text)
+    if blocks is None:
         return None
-    end = next((number for number in range(1, len(lines)) if lines[number].startswith("---")), None)
-    if end is None or lines[end] != "---":
-        return None
-    if any(char in OTHER_LINE_BREAKS for line in lines[1:end] for char in line):
-        return None
-    blocks: List[Tuple[str, List[str]]] = []
-    for line in lines[1:end]:
-        if not line.strip() or line.startswith("#"):
-            if blocks and line.strip():
-                blocks[-1][1].append(line.rstrip())
-            continue
-        if line[0] in " \t" or line == "-" or line.startswith("- "):
-            if not blocks:
-                return None  # Text before the first key.
-            blocks[-1][1].append(line.rstrip())
-            continue
-        match = HEADER_KEY.match(line)
-        if not match:
-            return None
-        blocks.append((match.group(1), [line.rstrip()]))
     fields = []
     for key, block in blocks:
         bare = APP_KEY_PREFIX.sub("", key) if app_prefixed else key
@@ -842,11 +801,17 @@ class Planner:
         return wrap_local(kiro_agents.kiro_markdown(source, values), prepend, append)
 
     def _kiro_agent(self, plan: Plan, module: Module, item: Item, source: str, values: render.Values) -> Optional[Tuple[str, str]]:
-        """(Kiro's JSON, its render kind), or None when a local override leaves a header Kiro's copy cannot be made from.
+        """(Kiro's JSON, its render kind), or None when Kiro gets no copy of this item.
 
-        The module's own file is converted first, so what is wrong in it is the module's error, not the override's.
+        The module's own file is converted first, so what is wrong in it is never blamed on the override. A header
+        Kiro's copy cannot follow takes only the Kiro copy; any other error there is the module's, for every app.
         """
-        own = kiro_agents.render_agent_kiro(source, values)
+        try:
+            own = kiro_agents.render_agent_kiro(source, values)
+        except kiro_agents.KiroRefused as error:
+            plan.refused[item.key] = (f"agent-kit-sync wrote no Kiro copy of {item.key}, so this subagent is not available in Kiro on this computer, "
+                                      f"because in the module's file {error}. Change the module's file, then sync again.")
+            return None
         text = self.kiro_overridden(module.name, item.name, source, values)
         if text is None:
             return own, "agent-kiro"

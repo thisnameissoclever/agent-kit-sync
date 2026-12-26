@@ -1409,6 +1409,8 @@ class Engine:
                     kiro_agents.render_agent_kiro(text, values)
                 else:
                     render.render_agent_md(text, app, values)
+            except kiro_agents.KiroRefused:
+                continue  # Only Kiro's copy is left out; the next sync removes it and says why.
             except render.RenderError as error:
                 raise render.RenderError(f"after this edit, the {self._app_label(app)} copy cannot be written: {error}") from None
 
@@ -3531,7 +3533,7 @@ class Engine:
                 self.alerts.close(key)
 
     def _report_kiro_refusals(self, plan: Plan) -> None:
-        """Alert for each Kiro agent an override left unwritten, once the copies that could be removed are gone."""
+        """Alert for each Kiro agent left unwritten, once the copies that could be removed are gone."""
         for key, message in plan.refused.items():
             for entry in self.index.copies.values():
                 if entry["item_key"] != key or entry.get("render_kind") not in ("agent-kiro", "local-agent-kiro"):
