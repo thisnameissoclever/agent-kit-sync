@@ -172,6 +172,15 @@ def render_agent_kiro(source: str, values: Values) -> str:
     return json.dumps(agent, indent=2, ensure_ascii=False) + "\n"
 
 
+def render_plain_agent_kiro(markdown: str) -> str:
+    """The Kiro agent for a Claude-style subagent file that has no `kiro.` lines and no machine values to fill in.
+
+    Only disallowedTools limits what the agent may do here: permissionMode and readonly have no Kiro form and are
+    not read, so a caller whose source limits an agent that way must say it with disallowedTools.
+    """
+    return render_agent_kiro(markdown, Values(home="", projects="", worktrees="", module="", app="kiro", os="", cli="", hooks={}))
+
+
 def _parsed(text: str) -> dict:
     try:
         data = json.loads(text)

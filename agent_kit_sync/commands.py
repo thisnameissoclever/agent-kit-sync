@@ -542,6 +542,8 @@ def cmd_doctor(args, layout: Layout) -> int:
                 problems.append(f"The Kiro dispatcher exited with {code} on a sample {event} event: {out[:200]}")
     notes.extend(unlisted_apps(machine))
     scoped_notes, scoped_problems = scoped_report(layout, machine, Index(layout))
+    from .placement import report
+    notes.extend(report(Index(layout), []))
     notes.extend(scoped_notes)
     problems.extend(scoped_problems)
     for line in notes:
@@ -599,7 +601,7 @@ def _kiro_dropped_tools(layout: Layout, machine, index) -> List[str]:
     from . import kiro_agents
     from .model import load_inventory, load_local_modules
     from .plan import values_for
-    notes = []
+    notes: List[str] = []
     try:
         modules = {m.name: m for m in list(load_inventory(layout.config).modules) + list(load_local_modules(layout))}
     except Exception as error:  # noqa: BLE001 - doctor reports the config repo's problems elsewhere.
@@ -619,7 +621,7 @@ def _kiro_dropped_tools(layout: Layout, machine, index) -> List[str]:
             continue
         if dropped:
             notes.append(f"Kiro agent {entry['item_key']} does not get {', '.join(dropped)}, which Kiro has no tool selector for. A kiro.tools line in its file sets the list.")
-    return notes
+    return list(dict.fromkeys(notes))   # A project agent has one copy in each checkout.
 
 
 def _snake(event: str) -> str:
@@ -901,7 +903,7 @@ def cmd_undo(args, layout: Layout) -> int:
             path = Path(entry["path"])
             if entry.get("kind") == "project-skill":
                 # A checkout may have changed ownership or contents since the recorded run.
-                say(f"agent-kit-sync left project skill file {path} alone during undo. Review it by hand. The next sync applies the current configuration safely.")
+                say(f"agent-kit-sync left project file {path} alone during undo. Review it by hand. The next sync applies the current configuration safely.")
                 touched.discard(str(path))
                 continue
             if entry.get("kind") in ("instructions", "settings"):
@@ -1031,7 +1033,8 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.write_cursor_rules(plan, everything_removed=True)
             engine._write_settings(plan)
             engine.index.save()
-            from . import mcp_sync
+            from . import mcp_sync, placement
+            placement.remove_git_hooks(engine)
             mcp_sync.sync_mcp_servers(layout, machine, [], engine.index, engine.alerts, removing=True)
             engine.index.save()
             kiro_problems: List[str] = []

@@ -734,5 +734,13 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(dispatch.tool_kind("kiro", "mcp_unknown_tool"), "mcp")
 
 
+class PlainRenderTests(unittest.TestCase):
+    def test_plain_markdown_needs_no_kiro_header(self):
+        text = ("---\nname: reader\ndescription: Read only\n"
+                "claude.tools: Read, Grep, Bash\nclaude.disallowedTools: Bash\n---\nRead it.\n")
+        data = json.loads(kiro_agents.render_plain_agent_kiro(text))
+        self.assertEqual(data, {"name": "reader", "description": "Read only", "prompt": "Read it.\n", "tools": ["read"]})
+
+
 if __name__ == "__main__":
     unittest.main()

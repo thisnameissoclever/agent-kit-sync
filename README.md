@@ -43,6 +43,8 @@ agent-kit-sync accepts no responsibility for anything that leaks from a public c
 |---|---|---|---|---|---|
 | Skills | `~/.claude/skills/` | `~/.agents/skills/` | Reads the Claude Code and Codex folders | `~/.gemini/config/plugins/agent-kit-sync/skills/` | Reads the Codex folder `~/.agents/skills/`; `~/.kiro/skills/` when Codex does not get the skill |
 | Subagent definitions | `~/.claude/agents/` | `~/.codex/agents/` (TOML) | `~/.cursor/agents/` | `~/.gemini/config/plugins/agent-kit-sync/agents/` | `~/.kiro/agents/` (JSON) |
+| Project skills, in a named repository | `.claude/skills/` | `.agents/skills/` | `.agents/skills/` | `.agents/skills/` | Reads `.agents/skills/` |
+| Project subagents, in a named repository | `.claude/agents/` | `.codex/agents/` (TOML) | Reads the Claude Code and Codex folders, or else `.cursor/agents/` | `.agents/agents/` | `.kiro/agents/` (JSON) |
 | Instruction sections | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md` | `~/.cursor/rules/agent-kit-sync--*.mdc`, written only | `~/.gemini/config/plugins/agent-kit-sync/rules/agent-kit-sync--*.md`, written only | `~/.kiro/steering/agent-kit-sync--*.md`, written only |
 | Sections for named repositories | Copies under `installed-project-sections/`, sent as added context at session start | The same | Through Claude Code's registration, with the copy rendered for Cursor | The same, through the plugin's hook | The same, through its hooks file |
 | Agent settings | `~/.claude/settings.json` | `~/.codex/config.toml` | Not yet | Not yet | Not yet |
@@ -179,7 +181,7 @@ name = "review"
 dir = "skills/review"
 ```
 
-A request to install a personal skill for specific repositories uses a separate table in a registered module's `module.toml`. For example, keep the skill source at `modules/review/skills/AB-review/SKILL.md` in the config repository and add this to `modules/review/module.toml`.
+A request to install a personal skill or subagent for specific repositories uses a separate table in a registered module's `module.toml`. For example, keep the skill source at `modules/review/skills/AB-review/SKILL.md` in the config repository and add this to `modules/review/module.toml`.
 
 ```toml
 requires = { tags = ["personal"], exclude_tags = ["work"] }
@@ -188,13 +190,28 @@ requires = { tags = ["personal"], exclude_tags = ["work"] }
 name = "AB-review"
 dir = "skills/AB-review"
 repositories = ["example-org/sample-app"]
+
+[[project_agents]]
+name = "pre-merge-reviewer"
+file = "agents/pre-merge-reviewer.md"
+repositories = ["example-org/sample-app"]
+apps = ["claude", "codex"]
 ```
 
-Place `requires` before the item tables. The example includes machines tagged `personal` and excludes every machine tagged `work`, even when it has both tags. Set tags to match the intended machines or omit `requires`. Each repository must be a distinct literal GitHub `owner/repository` pair. Global `[[skills]]` entries cannot set `repositories`.
+`[[project_agents]]` takes the same source file as `[[agents]]`. Its `apps` list is optional and narrows the module's apps. Place `requires` before the item tables. The example includes machines tagged `personal` and excludes every machine tagged `work`, even when it has both tags. Set tags to match the intended machines or omit `requires`. Each repository must be a distinct literal GitHub `owner/repository` pair. Global `[[skills]]` and `[[agents]]` entries cannot set `repositories`, and an older agent-kit-sync ignores the project tables, so it never installs these items for every project.
 
-The projects folder must contain a direct child named `sample-app`, ignoring case. Its effective Git origin must identify `example-org/sample-app`. The sync installs `AB-review` under `.claude/skills/` for Claude and under `.agents/skills/` for Codex, Cursor, and Antigravity when those apps are enabled. It installs in the verified main checkout. Other linked worktrees do not receive separate copies.
+The projects folder must contain a direct child named `sample-app`, ignoring case. Its effective Git origin must identify `example-org/sample-app`. That folder is the main checkout. The sync installs the items in it and in every linked worktree of it, wherever the worktree sits. A worktree counts when its folder exists and its Git files and the main checkout's point at each other. A worktree may be reached through a symbolic link or a Windows junction: the sync follows it to the real folder and refuses links only below that. The main checkout itself must be reached without one.
 
-Edit the source in the config repository. Sync leaves local edits in place and reports the conflict. It keeps a rule for each managed file in Git's local `info/exclude` so the copies stay out of repository status. Undo leaves the copies for the next sync. After syncing, check the provider's skill list in the intended repositories and an unrelated one. Run `agent-kit-sync status` to check for alerts.
+| Item | Claude Code | Codex | Cursor | Antigravity |
+|---|---|---|---|---|
+| Skill `AB-review` | `.claude/skills/AB-review/` | `.agents/skills/AB-review/` | `.agents/skills/AB-review/` | `.agents/skills/AB-review/` |
+| Subagent `pre-merge-reviewer` | `.claude/agents/pre-merge-reviewer.md` | `.codex/agents/pre-merge-reviewer.toml` | `.cursor/agents/pre-merge-reviewer.md`, only when neither Claude Code nor Codex gets the item | `.agents/agents/pre-merge-reviewer.md` |
+
+An app gets its file when this machine has the app and the module and item name it. Kiro reads `.agents/skills/` in a project, so a project skill gets no second copy for it. Kiro's copy of a project subagent is the same JSON as its global one, and an edit of it is not carried back, as for the other project copies. Whether Codex and Cursor load project subagents from these folders has not been checked against a running app, and no Kiro session has run one.
+
+Edit the source in the config repository. A sync leaves alone a file that Git tracks, that is reached through a link below its checkout, that was edited, or that agent-kit-sync did not install, and raises one alert for each item and repository, naming how many checkouts are affected and an example. It asks Git again immediately before it writes or removes a file; a file committed in the instant after that check is not noticed. In a linked worktree only, a file that already holds exactly what the sync would write is recorded as installed. It keeps a rule for each managed file in Git's local `info/exclude`, which covers every worktree, so the copies stay out of repository status. Once Git no longer lists a removed worktree and its files are gone, the next sync forgets its copies without an alert. A worktree that Git still lists but whose folder is away, as on a drive that is not mounted, keeps its copies and records until it returns. So does every worktree while the repository's worktree list cannot be read. A sync and `uninstall` cannot reach a checkout that is away, so its files are still there when it returns; the next sync handles them, but after `uninstall` you remove them yourself. Undo leaves the copies for the next sync. After syncing, check the provider's skill or agent list in the intended repositories and an unrelated one. Run `agent-kit-sync status`, which lists each project item with its repositories and the number of worktrees holding a copy, and any alerts.
+
+Claude Code lists a project subagent only when its file exists before the app starts, so a sync that runs later is too late for a new worktree. For each repository with a project item, a sync therefore writes two settings into that repository's own Git configuration: `hook.agent-kit-sync.event = post-checkout` and `hook.agent-kit-sync.command`. When `git worktree add` creates a worktree, Git runs the command, which copies the bytes already installed for that repository into it. It renders and downloads nothing and replaces no file. An ordinary checkout or branch switch starts no Python. The command prints nothing and always succeeds, within 20 seconds, even when Python or the kit folder is missing, so it cannot fail the Git command; problems it can record go to `logs/place-project-items.log` in the kit folder. It runs beside a `core.hooksPath` hook. Git older than 2.54 ignores these settings, so there the next sync fills the worktree; `status` and `doctor` say which applies. A sync removes the settings when the repository has no project item left, and `uninstall` removes them everywhere. A `hook.agent-kit-sync` value that agent-kit-sync did not write is left alone.
 
 Every item of a module needs its own name, even when the items are of different kinds: a section and a hook cannot both be called `orchestrator-mode`. Every record of an item, such as its installed version, your approval, and a held change, is kept under `MODULE/NAME`, so a shared name would make the two items read each other's records as changes. A module that shares a name stops the sync with a `config` alert: installed items stay as they are, but nothing installs or is pushed until one item is renamed.
 
@@ -521,7 +538,7 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 
 `agent-kit-sync uninstall --yes --without-sync` removes agent-kit-sync without that sync and past all of those stops, for a machine that cannot sync, such as a broken installation. Edits not yet synced are then not carried back to the config repo. Copies, instruction blocks, and settings edited since agent-kit-sync last wrote them are left as they are, and the config repo checkout, with any commit it has not pushed, and the held changes stay in the kit folder. It still needs a `machine.toml` it can read, because that file says where agent-kit-sync installed.
 
-When it goes ahead, uninstall removes its marked blocks, the setting keys it added, its hook registrations, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
+When it goes ahead, uninstall removes its marked blocks, the setting keys it added, its hook registrations, its checkout hook in each repository, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
 
 ## Security
 
@@ -543,6 +560,8 @@ A `[policy]` table in `kit.toml` removes the per-machine protections of the rows
 - Kiro's skills page says CLI 3.7.1 and later reads `.agents/skills`; it says nothing about the Kiro editor, so a skill that Codex gets may not appear there.
 - Sections for named repositories reach only a session that starts inside a matching repository, and a real client session has not yet confirmed delivery for any app. Cursor-only machines and Antigravity child agents have no route.
 - Skills from other repositories, such as public skill collections, cannot be added as sources yet.
+- A new worktree gets its project items at creation only with Git 2.54 or later. A clone made after the last sync gets them at the next sync.
+- `uninstall` cannot remove files from a main checkout or linked worktree that is away at the time.
 - Test results cover only the systems on which the tests actually ran. The optional **Tests** workflow can test agent-kit-sync on Linux, macOS, and Windows on demand. Your own hooks are tested on Windows only when a Windows machine installs them.
 
 ## Contributing

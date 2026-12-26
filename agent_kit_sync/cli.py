@@ -250,6 +250,9 @@ def cmd_status(args, layout: Layout) -> int:
     say(f"Vault files tracked: {len(engine.index.vault)}; managed MCP servers: {len(engine.index.mcp)}")
     for name, reason in sorted(skipped.items()):
         say(f"Skipped module {name}: {reason}")
+    from .placement import report
+    for line in report(engine.index, [] if config_error else modules):
+        say(line)
     from .commands import scoped_report
     scoped_notes, scoped_problems = scoped_report(layout, engine.machine, engine.index, scoped_decisions)
     for line in scoped_notes:
@@ -593,6 +596,11 @@ def tolerate_console_encoding(*streams) -> None:
 
 
 def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> int:
+    words = sys.argv[1:] if argv is None else argv
+    if words[:1] == ["place-project-items"]:
+        # Git runs this from a checkout hook, so it is handled before anything that could exit with an error.
+        from .placement import run_hook
+        return run_hook(list(words[1:]), layout_from_env)
     parser = build_parser()
     args = parser.parse_args(argv)
     layout = layout_from_env()
