@@ -31,7 +31,8 @@ def cmd_sync(args, layout: Layout) -> int:
     from .engine import Engine, QUIET_SECONDS
     from .model import ConfigError
     from .notify import notify
-    from .state import LockBusy, request_rerun, run_lock, take_rerun
+    from .state import LockBusy, request_rerun, run_lock, take_rerun, uninstall_mark
+    mark = uninstall_mark(layout)
     if args.background and not retain_worker_lease(layout.root):
         request_rerun(layout)
         return 0
@@ -39,10 +40,15 @@ def cmd_sync(args, layout: Layout) -> int:
         deadline = time.monotonic() + 120
         while time.monotonic() < deadline and _recent_edit(layout, QUIET_SECONDS):
             time.sleep(2)
+    code = 0
     try:
         for round_ in range(2):
             engines: list = []
             with run_lock(layout, wait=0 if args.background else 30):
+                if uninstall_mark(layout) != mark:
+                    if not args.background:
+                        say("agent-kit-sync was uninstalled while this sync waited, so it did nothing.")
+                    return code
                 for attempt in range(3):
                     take_rerun(layout)
                     code = _one_run(args, layout, engines)

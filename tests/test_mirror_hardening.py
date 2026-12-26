@@ -283,6 +283,52 @@ class SkillRestrictionTests(HardCase):
         self.assertIn("skipped skills/deploy: it is excluded for codex, which reads .agents/skills", self.status(machine))
 
 
+class SkillHeaderFormTests(HardCase):
+    """Ways of writing a restriction that must not get past the reader."""
+
+    def test_forms_that_hide_a_restriction_get_no_shared_copy(self):
+        body = "name: deploy\ndescription: Deploy the app\n"
+        limit = "disable-model-invocation: true\n"
+        indented = "".join("  " + line + "\n" for line in (body + limit).splitlines())
+        forms = {
+            "space after the opening line": f"--- \n{body}{limit}---\nRun.\n",
+            "tab after the opening line": f"---\t\n{body}{limit}---\nRun.\n",
+            "header indented as a whole": f"---\n{indented}---\nRun.\n",
+            "a limit nested under another key": f"---\n{body}metadata:\n  {limit}---\nRun.\n",
+            "a header never closed": f"---\n{body}{limit}Run.\n",
+        }
+        for name, text in forms.items():
+            with self.subTest(name):
+                self.assertTrue(mirrors.skill_refusal(".agents/skills", text.encode(), None))
+        self.assertEqual(mirrors.skill_refusal(".agents/skills", f"---\n{body}disable-model-invocation: false\n---\nRun.\n".encode(), None), "")
+        self.assertEqual(mirrors.skill_refusal(".agents/skills", b"No header.\n", None), "")
+
+    def test_every_form_of_the_codex_setting_counts(self):
+        skill_md = b"---\nname: deploy\ndescription: d\n---\nRun.\n"
+        for yaml in ("policy:\n  # allow_implicit_invocation: true\n  allow_implicit_invocation: false\n",
+                     "policy:\n  allow_implicit_invocation: true\n  allow_implicit_invocation: false\n",
+                     "policy:\n  allow_implicit_invocation:\n"):
+            with self.subTest(yaml):
+                self.assertTrue(mirrors.skill_refusal(".agents/skills", skill_md, yaml.encode()))
+        for yaml in ("policy:\n  allow_implicit_invocation: true\n", "# allow_implicit_invocation: false\n"):
+            with self.subTest(yaml):
+                self.assertEqual(mirrors.skill_refusal(".agents/skills", skill_md, yaml.encode()), "")
+
+
+class ExclusionTests(HardCase):
+    def test_adding_an_exclusion_removes_the_earlier_copy(self):
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        self.assertIn(CODEX, self.files())
+        self.assertIn(".agents/skills/deploy/SKILL.md", self.files())
+        self.change(MANIFEST + 'exclude = ["codex:agents/reviewer", "codex:skills/deploy"]\n')
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertNotIn(CODEX, self.files())
+        self.assertFalse([p for p in self.files() if p.startswith(".agents/skills/")])
+        self.assertIn(".agents/agents/reviewer.md", self.files())
+
+
 class CursorReadsTests(HardCase):
     def test_a_file_cursor_reads_without_its_limits_is_reported(self):
         machine, _repo = self.setup_mirror('apps = ["claude", "cursor"]\n' + MANIFEST, apps=("claude", "cursor"))
@@ -312,6 +358,67 @@ class CurrentPlanTests(HardCase):
         with machine.env(), redirect_stdout(io.StringIO()):
             cli._one_run(SimpleNamespace(offline=False, quiet_wait=False, background=True), machine.layout)
         self.assertLessEqual(GENERATED, self.files())
+
+    def uninstall_during_a_push(self, *flags):
+        """A background worker is in a push when `uninstall` runs, and something asks for another sync."""
+        from agent_kit_sync.state import request_rerun
+        machine, _repo = self.setup_mirror()
+        settings = machine.path(".claude", "settings.json")
+        done = []
+
+        def push(root, commit, primary, options=()):
+            if not done:
+                done.append(self.command(machine, "uninstall", "--yes", *flags))
+                self.assertNotIn("launcher.py", settings.read_text(encoding="utf-8") if settings.exists() else "")
+                request_rerun(machine.layout)
+            return "behind", ""
+
+        with machine.env(), redirect_stdout(io.StringIO()), mock.patch.object(mirrors, "push", push):
+            main(["sync", "--background", "--now"])
+        self.assertEqual(done[0][0], 0, done[0][1])
+        self.assertNotIn("launcher.py", settings.read_text(encoding="utf-8") if settings.exists() else "", "the hooks came back")
+        from agent_kit_sync.state import Index
+        self.assertEqual(Index(machine.layout).hooks, [])
+        self.assertEqual(Index(machine.layout).copies, {})
+
+    def test_an_uninstall_during_a_push_stays_done(self):
+        self.uninstall_during_a_push()
+
+    def test_an_uninstall_without_a_sync_during_a_push_stays_done(self):
+        self.uninstall_during_a_push("--without-sync")
+
+    def test_uninstall_clears_a_pending_request_for_a_sync(self):
+        from agent_kit_sync.state import request_rerun
+        machine, _repo = self.setup_mirror()
+        self.sync(machine)
+        request_rerun(machine.layout)
+        code, text = self.command(machine, "uninstall", "--yes", "--without-sync")
+        self.assertEqual(code, 0, text)
+        self.assertFalse((machine.layout.state / "rerun").exists())
+
+    def damaged_during_a_push(self, damage):
+        machine, repo = self.setup_mirror()
+        real = mirrors.push
+
+        def push(root, commit, primary, *options):
+            outcome = real(root, commit, primary, *options)
+            damage(machine.layout.state / "mirror-plan.json")
+            return outcome
+
+        with mock.patch.object(mirrors, "push", push):
+            self.sync(machine)
+        self.assertNotEqual(git(repo, "for-each-ref", "refs/agent-kit-sync/"), "", "cleaned up as after an uninstall")
+        self.assertIn(KEY, mirrors.load_state(machine.layout))
+
+    def test_a_plan_that_cannot_be_read_is_not_an_uninstall(self):
+        self.damaged_during_a_push(lambda path: path.write_bytes(b"\x00 not json"))
+
+    def test_a_plan_from_a_newer_version_is_not_an_uninstall(self):
+        def extra(path):
+            data = json.loads(path.read_text(encoding="utf-8"))
+            data["specs"][0]["newer_limit"] = ["x"]
+            path.write_text(json.dumps(data), encoding="utf-8")
+        self.damaged_during_a_push(extra)
 
     def test_a_mirror_disabled_before_its_push_is_not_pushed(self):
         machine, _repo = self.setup_mirror()
@@ -693,6 +800,112 @@ class PrePushTests(HardCase):
         path.write_bytes(text.encode("utf-8"))
         path.chmod(0o755)
         return path
+
+    def husky(self, repo):
+        """The folder Husky 9 generates at install time: ignored by its own .gitignore, with a wrapper for every hook."""
+        folder = repo / ".husky" / "_"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / ".gitignore").write_bytes(b"*")
+        (folder / "h").write_bytes(b'#!/usr/bin/env sh\nn=$(basename "$0")\ns=$(dirname "$(dirname "$0")")/$n\n[ ! -f "$s" ] && exit 0\nsh -e "$s" "$@"\n')
+        self.local_hook(folder, '#!/usr/bin/env sh\n. "$(dirname "$0")/h"\n')
+        git(repo, "config", "core.hooksPath", ".husky/_")
+
+    RECORD = 'pwd >> "$(git rev-parse --git-common-dir)/husky-ran"\n'
+
+    def test_a_husky_hook_runs_once_from_the_temporary_worktree(self):
+        machine, repo = self.setup_mirror()
+        self.publish({".husky/pre-push": self.RECORD})
+        git(repo, "pull", "-q")
+        self.husky(repo)
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertLessEqual(GENERATED, self.files())
+        ran, = (repo / ".git" / "husky-ran").read_text().splitlines()
+        self.assertIn("agent-kit-sync-push-", ran)
+        self.assertEqual(self.temporary(machine), [])
+        self.assertEqual(git(repo, "status", "--porcelain"), "")
+
+    def test_a_husky_hook_newer_than_the_checkout_runs(self):
+        machine, repo = self.setup_mirror()
+        self.husky(repo)
+        self.publish({".husky/pre-push": "echo 'new husky hook says no' >&2\nexit 1\n"})
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head)
+        self.assertIn("new husky hook says no", self.messages(engine))
+
+    def test_husky_without_a_pre_push_script_pushes(self):
+        machine, repo = self.setup_mirror()
+        self.husky(repo)
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertLessEqual(GENERATED, self.files())
+
+    def test_an_absolute_hooks_path_into_the_checkout_runs_the_new_commits_hook(self):
+        machine, repo = self.setup_mirror()
+        self.publish({".githooks/pre-push": "#!/bin/sh\nexit 0\n"})
+        git(self.dev, "update-index", "--chmod=+x", ".githooks/pre-push")
+        git(self.dev, "commit", "-q", "-m", "make the hook runnable")
+        git(self.dev, "push", "-q", "origin", "HEAD:main")
+        git(repo, "pull", "-q")
+        git(repo, "config", "core.hooksPath", (repo / ".githooks").as_posix())
+        self.publish({".githooks/pre-push": "#!/bin/sh\necho 'second version says no' >&2\nexit 1\n"})
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head, "the checkout's older hook ran")
+        self.assertIn("second version says no", self.messages(engine))
+
+    @unittest.skipIf(os.name == "nt", "Windows has no executable bit")
+    def test_a_hook_file_git_would_not_run_counts_for_nothing(self):
+        machine, repo = self.setup_mirror()
+        folder = repo / ".local-hooks"
+        self.local_hook(folder, "#!/bin/sh\nexit 1\n").chmod(0o644)
+        git(repo, "config", "core.hooksPath", ".local-hooks")
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertLessEqual(GENERATED, self.files())
+
+    def test_a_hooks_folder_that_cannot_be_copied_stops_the_push(self):
+        machine, repo = self.setup_mirror()
+        folder = repo / ".local-hooks"
+        git(repo, "config", "core.hooksPath", ".local-hooks")
+
+        def subfolder():
+            (folder / "lib").mkdir()
+
+        def link():
+            outside = self.tmp / "elsewhere"
+            outside.mkdir(exist_ok=True)
+            if os.name == "nt":
+                import _winapi
+                _winapi.CreateJunction(str(outside), str(folder / "linked"))
+            else:
+                os.symlink(outside, folder / "linked")
+
+        def many():
+            for number in range(200):
+                (folder / f"file{number}").write_bytes(b"x")
+
+        def large():
+            (folder / "large.bin").write_bytes(b"x" * (5 * 1024 * 1024 + 1))
+
+        def not_ignored():
+            (folder / ".gitignore").unlink()
+
+        head = self.head()
+        for spoil, words in ((subfolder, "a link or a subfolder"), (link, "a link or a subfolder"), (many, "more than 200 files"),
+                             (large, "more than 5 MB"), (not_ignored, "neither committed nor ignored")):
+            with self.subTest(words):
+                if folder.exists():
+                    mirrors.mirror_push._remove_tree(str(folder))
+                self.local_hook(folder, "#!/bin/sh\nexit 0\n")
+                (folder / ".gitignore").write_bytes(b"*")
+                spoil()
+                mirrors.unblock(machine.layout)
+                engine, _report = self.sync(machine)
+                self.assertEqual(self.head(), head, "pushed without the hook")
+                self.assertIn(words, self.messages(engine))
+                self.assertEqual(self.temporary(machine), [])
 
     def test_a_hook_committed_after_the_checkouts_commit_is_run(self):
         machine, repo = self.setup_mirror()

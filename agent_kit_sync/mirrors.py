@@ -225,6 +225,8 @@ SKILL_HARMLESS = frozenset(("name", "description", "license", "metadata", "versi
                             "arguments", "allowed-tools", "model", "effort", "shell", "user-invocable"))
 # Limits Claude Code reads from that header. Its copy keeps them; no other folder's readers all do.
 SKILL_CLAUDE_LIMITS = frozenset(("disable-model-invocation", "disallowed-tools", "hooks", "context", "agent", "paths"))
+_LIMIT_KEY = re.compile(r"(?:^\s*(?:-\s+)?|[{,]\s*)[\"']?(" + "|".join(sorted(SKILL_CLAUDE_LIMITS)) + r")[\"']?\s*:")
+_SWITCHED_OFF = re.compile(r"^disable-model-invocation:\s*[\"']?false[\"']?\s*(?:#.*)?$", re.IGNORECASE)
 _IMPLICIT = re.compile(r"allow_implicit_invocation[\"']?\s*:\s*([^\s,}#]+)")
 
 
@@ -232,20 +234,43 @@ def skill_refusal(folder: str, skill: bytes, openai: Optional[bytes]) -> str:
     """Why the skill gets no copy in `folder`, or "". `skill` is its SKILL.md and `openai` its agents/openai.yaml, which
     is where Codex reads that the model may not start it."""
     try:
-        lines, start, end = render.split_frontmatter(skill.decode("utf-8-sig").replace("\r\n", "\n"))
-        fields = _header_fields(lines, start, end) if start >= 0 else {}
+        header = _skill_header(skill.decode("utf-8-sig"))
+        fields = _header_fields(header, -1, len(header)) if header else {}
         if "disable-model-invocation" in fields and _word(fields["disable-model-invocation"]).lower() == "false":
             del fields["disable-model-invocation"]
-    except (UnicodeDecodeError, render.RenderError, Unrenderable) as error:
+    except (UnicodeDecodeError, Unrenderable) as error:
         return f"its SKILL.md header cannot be read ({error})"
     claude = folder == TARGETS["claude"].skills
-    lost = sorted(set(fields) - SKILL_HARMLESS - (SKILL_CLAUDE_LIMITS if claude else frozenset()))
+    lost = set(fields) - SKILL_HARMLESS - (SKILL_CLAUDE_LIMITS if claude else frozenset())
+    if not claude:
+        # A second guard: a limit named anywhere in the header, however it is nested or written.
+        for line in header or ():
+            if not line.lstrip().startswith("#") and not _SWITCHED_OFF.match(line):
+                lost.update(_LIMIT_KEY.findall(line))
     if lost:
-        return f"its header sets {', '.join(lost)}, which an app reading that folder would not apply"
-    found = _IMPLICIT.search(openai.decode("utf-8", "replace")) if openai else None
-    if found and found.group(1).strip("\"'").lower() != "true" and not (claude and "disable-model-invocation" in fields):
-        return "its agents/openai.yaml says the model may not start it, which an app reading that folder would not apply"
+        return f"its header sets {', '.join(sorted(lost))}, which an app reading that folder would not apply"
+    if openai and not (claude and "disable-model-invocation" in fields):
+        said = "\n".join(line for line in openai.decode("utf-8", "replace").splitlines() if not line.lstrip().startswith("#"))
+        allowed = [value for value in _IMPLICIT.findall(said) if value.strip("\"'").lower() == "true"]
+        if len(allowed) != said.count("allow_implicit_invocation"):
+            return "its agents/openai.yaml says the model may not start it, which an app reading that folder would not apply"
     return ""
+
+
+def _skill_header(text: str) -> List[str]:
+    """The lines between the two `---` lines of a SKILL.md header, or none without one. Read more strictly than
+    `render.split_frontmatter`, so that no way of writing the header hides a limit."""
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    if lines[0].strip() != "---":
+        return []
+    end = next((number for number in range(1, len(lines)) if lines[number].strip() == "---"), None)
+    if end is None:
+        raise Unrenderable("it is never closed")
+    header = [line + "\n" for line in lines[1:end]]
+    first = next((line for line in header if line.strip() and not line.lstrip().startswith("#")), "")
+    if first and not render.FRONT_KEY.match(first):
+        raise Unrenderable("it does not start with a field at the left margin")
+    return header
 
 
 def parse_agent(data: bytes) -> Agent:
@@ -924,12 +949,12 @@ def _tail(text: str) -> str:
     return "\n".join(lines[-15:])[-1500:]
 
 
-def push(root: Path, commit: str, primary: str) -> Tuple[str, str]:
+def push(root: Path, commit: str, primary: str, options=()) -> Tuple[str, str]:
     """("pushed" | "behind" | "offline" | "refused", the reason). Never forces and never skips a hook.
 
     After a push that ran out of time, the remote is asked what it holds before anything is decided.
     """
-    args = ("push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "origin", f"{commit}:refs/heads/{primary}")
+    args = (*options, "push", "--porcelain", "--no-follow-tags", "--recurse-submodules=no", "origin", f"{commit}:refs/heads/{primary}")
     try:
         done = _remote(root, *args, timeout=PUSH_TIMEOUT)
     except gitops.GitError as error:
@@ -1033,14 +1058,26 @@ def write_plan(layout: Layout, specs: List[Spec], paused: Dict[str, str]) -> Non
         atomic_write(_plan_path(layout), (json.dumps(data, indent=1, sort_keys=True) + "\n").encode("utf-8"))
 
 
+class PlanUnreadable(Exception):
+    """The plan file is there and this version cannot read all of it, such as a field a newer version wrote."""
+
+
 def read_plan(layout: Layout) -> Optional[Tuple[List[Spec], Dict[str, str]]]:
-    """(the mirrors, why any of them waits) as the last sync left them; None after an uninstall."""
+    """(the mirrors, why any of them waits) as the last sync left them; None when there is no plan, as after an uninstall.
+
+    Raises PlanUnreadable rather than guess: an unknown field may be a limit. The next sync writes the file again.
+    """
+    content = read_or_none(_plan_path(layout))
+    if content is None:
+        return None
     try:
-        data = json.loads((read_or_none(_plan_path(layout)) or b"").decode("utf-8"))
+        data = json.loads(content.decode("utf-8"))
+        if set(data) != {"specs", "paused"}:
+            raise PlanUnreadable("unknown entries")
         specs = [Spec(**{key: tuple(value) if isinstance(value, list) else value for key, value in entry.items()}) for entry in data["specs"]]
         return specs, dict(data["paused"])
-    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
-        return None
+    except (ValueError, KeyError, TypeError, AttributeError, UnicodeDecodeError) as error:
+        raise PlanUnreadable(str(error)) from None
 
 
 def forget_plan(layout: Layout) -> None:
@@ -1055,12 +1092,28 @@ def _named_now(layout: Layout) -> Optional[Dict[str, Tuple[str, List[Spec]]]]:
     return None if plan is None else by_repository(plan[0])
 
 
+def _still_planned(layout: Layout, key: str) -> bool:
+    try:
+        named = _named_now(layout)
+    except PlanUnreadable:
+        return False
+    return named is not None and key in named
+
+
 def run(engine) -> None:
     """Bring every mirrored repository up to date. A failure in one is reported and leaves the others to run.
 
     A repository another run is working on is skipped. Another sync may change the configuration, or an uninstall may
-    run, while this one pushes, so the plan is read again before each repository.
+    run, while this one pushes, so the plan is read again before each repository. A plan that cannot be read stops the
+    run and nothing is cleaned up.
     """
+    try:
+        _run_planned(engine)
+    except PlanUnreadable:
+        pass
+
+
+def _run_planned(engine) -> None:
     layout, alerts = engine.layout, engine.alerts
     for alert in alerts.open():
         if alert.get("key", "").startswith("mirror-edited:") and time.time() - alert.get("since", alert.get("time", 0)) > NOTICE_SECONDS:
@@ -1088,8 +1141,7 @@ def run(engine) -> None:
                     except Exception as error:  # noqa: BLE001 -- one repository's failure must never fail the sync.
                         record["waiting"] = redact(str(error))[:600]
                         alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not update the copies in {repository}: {record['waiting']}", "agent-kit-sync status")
-                after = _named_now(layout)
-                if after is None:
+                if _named_now(layout) is None:
                     _clean_checkout(layout, key, record)   # Uninstalled during the push.
                     return
                 change_state(layout, lambda state: state.__setitem__(key, record))
@@ -1245,15 +1297,18 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
         if commit is None:
             record.update(copies=result.copies, fingerprint=seen)
             return
+        if not _still_planned(layout, key):
+            return    # Uninstalled or removed from the config while this ran.
         with mirror_push.pushing_from(layout, key, root, commit) as where:
-            if mirror_push.loses_hook(root, where):
-                why = ("this checkout has a pre-push hook that the temporary worktree would not run, such as one in a folder that is not committed. "
-                       "Commit the hook's folder, or remove core.hooksPath, then run agent-kit-sync repair.")
+            options, unhooked = mirror_push.map_hooks(layout, root, where)
+            if unhooked:
+                why = (f"this checkout has a pre-push hook that the temporary worktree would not run, because {unhooked}. "
+                       "Commit the hooks folder, or have Git ignore a generated one, then run agent-kit-sync repair.")
                 record.update(fingerprint=seen, blocked=why, note="nothing was pushed")
                 alerts.raise_(alert, f"agent-kit-sync did not push copies to {repository}: {why}", "agent-kit-sync repair")
                 return
             hooked = mirror_push.active_hook(where)
-            outcome, reason = push(where, commit, primary)
+            outcome, reason = push(where, commit, primary, options)
         if outcome == "pushed":
             _pushed(engine, key, repository, specs, root, base, commit, seen, primary, result, record)
             return

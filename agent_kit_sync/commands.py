@@ -960,6 +960,9 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.write_antigravity_plugin(plan, everything_removed=True)
             from .setup import restore_registrations
             restore_registrations(layout)
+            from .state import mark_uninstalled, take_rerun
+            mark_uninstalled(layout)
+            take_rerun(layout)   # Last: no request made before now may start another install.
     except LockBusy:
         say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
         return 1

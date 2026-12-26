@@ -346,6 +346,19 @@ else:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def uninstall_mark(layout: Layout) -> bytes:
+    """Changes with every uninstall. A sync that began before one must not install anything again."""
+    try:
+        return (layout.state / "uninstalled").read_bytes()
+    except FileNotFoundError:
+        return b""
+
+
+def mark_uninstalled(layout: Layout) -> None:
+    layout.state.mkdir(parents=True, exist_ok=True)
+    (layout.state / "uninstalled").write_bytes(new_id().encode("ascii"))
+
+
 def request_rerun(layout: Layout) -> None:
     layout.state.mkdir(parents=True, exist_ok=True)
     (layout.state / "rerun").write_bytes(b"1")

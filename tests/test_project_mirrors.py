@@ -282,7 +282,7 @@ class SyncTests(MirrorCase):
         before = self.head()
         real = mirrors.push
 
-        def lose(root, commit, primary):
+        def lose(root, commit, primary, options=()):
             with mock.patch.object(mirrors, "push", real):
                 engine, _report = first.sync()     # The other computer lands first.
                 self.clean(engine)
