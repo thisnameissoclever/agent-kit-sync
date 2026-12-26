@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import difflib
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Callable, Collection, Dict, List, Optional, Sequence, Set, Tuple
 
@@ -20,6 +21,15 @@ PATH_NAMES = ("projects", "worktrees", "module", "home")
 APP_PREFIXES = ("claude.", "codex.", "cursor.", "antigravity.", "kiro.")
 FRONT_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(.*)$")
 SHARED_AGENT_KEYS = ("name", "description")
+# Subagent header fields that change nothing a subagent may do, with or without an app name in front such as
+# `claude.` or `codex.`; see https://code.claude.com/docs/en/sub-agents.
+AGENT_INERT_KEYS = ("name", "description", "model", "effort", "color")
+APP_KEY_PREFIX = re.compile(r"^[a-z]+\.")
+# A header line that starts a field: a plain key, then a colon followed by a space or the line's end.
+HEADER_KEY = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9_.-]*):(?:[ \t]|$)")
+# Characters other than \n that str.splitlines(), and so the renderer, or a YAML reader treats as a
+# line break. A bare \r is one of them; the \r of a \r\n pair is removed before any check.
+OTHER_LINE_BREAKS = "\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 ONLY_START = re.compile(r"^\s*\{\{kit\.only(?: ([^{}\n]*))?\}\}\s*$")
 ONLY_END = re.compile(r"^\s*\{\{kit\.end\}\}\s*$")
 SHOWN = re.compile(r"^\s*<!-- agent-kit-sync (?:only [a-z ]+|end only) -->\s*$")
@@ -382,6 +392,54 @@ def split_frontmatter(text: str) -> Tuple[List[str], int, int]:
         if lines[number].rstrip("\r\n") == "---":
             return lines, 0, number
     raise RenderError("a subagent definition opens a --- header block without closing it")
+
+
+def _after_invisible(text: str) -> str:
+    """`text` from its first visible character: spaces of every kind, line breaks, control characters,
+    and format characters such as a byte order mark or a zero-width space are skipped."""
+    start = 0
+    while start < len(text) and (text[start].isspace() or unicodedata.category(text[start]) in ("Cf", "Cc")):
+        start += 1
+    return text[start:]
+
+
+def header_blocks(text: str) -> Optional[List[Tuple[str, List[str]]]]:
+    """The header of a Markdown file with \\n line breaks, as (key, lines) blocks in source order.
+
+    Returns an empty list for a file with no header, and None for a header this cannot read
+    exactly: anything before the opening --- line, including a byte order mark, a zero-width or
+    no-break space, or blank lines; an opening or closing line with more than ---; no closing
+    line; or a line at the left margin that is not a `key:` line, a `- ` list item, a # comment,
+    or blank, such as a quoted key, a key with a space before its colon, or a YAML merge key. A
+    header that holds any line break other than \\n is unreadable too, because the renderer and
+    YAML readers split lines there and would see fields this reading does not.
+    """
+    if not text.startswith("---"):
+        return None if _after_invisible(text).startswith("---") else []
+    lines = text.split("\n")
+    if lines[0] != "---":
+        return None
+    end = next((number for number in range(1, len(lines)) if lines[number].startswith("---")), None)
+    if end is None or lines[end] != "---":
+        return None
+    if any(char in OTHER_LINE_BREAKS for line in lines[1:end] for char in line):
+        return None
+    blocks: List[Tuple[str, List[str]]] = []
+    for line in lines[1:end]:
+        if not line.strip() or line.startswith("#"):
+            if blocks and line.strip():
+                blocks[-1][1].append(line.rstrip())
+            continue
+        if line[0] in " \t" or line == "-" or line.startswith("- "):
+            if not blocks:
+                return None  # Text before the first key.
+            blocks[-1][1].append(line.rstrip())
+            continue
+        match = HEADER_KEY.match(line)
+        if not match:
+            return None
+        blocks.append((match.group(1), [line.rstrip()]))
+    return blocks
 
 
 def front_entries(lines: Sequence[str], start: int, end: int) -> List[Tuple[str, int, int]]:

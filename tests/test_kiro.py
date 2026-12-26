@@ -24,6 +24,7 @@ from agent_kit_sync import cli, commands, dispatch, kiro, kiro_agents, kiro_rule
 from agent_kit_sync.fsutil import sha256
 from agent_kit_sync.model import Machine as MachineModel
 from agent_kit_sync.paths import Layout, os_name
+from agent_kit_sync import engine as engine_module
 from agent_kit_sync.plan import scoped_routes
 from agent_kit_sync.state import Alerts, Held, Index
 
@@ -109,7 +110,8 @@ class AgentRenderTests(unittest.TestCase):
         self.assertEqual(_render('kiro.tools: ["@builtin", "@mcp", "fs_write", "knowledge"]\ndisallowedTools: Write, mcp__sample\n')["tools"],
                          ["read", "shell", "web", "subagent"])
         self.assertEqual(_render('tools: Read, mcp__sample__lookup\ndisallowedTools: mcp__*\n')["tools"], ["read"])
-        self.assertEqual(_render('tools: Read\ndisallowedTools: "*"\n')["tools"], [])
+        with self.assertRaisesRegex(kiro_agents.KiroRefused, "no tool is left"):
+            _render('tools: Read\ndisallowedTools: "*"\n')
 
     def test_no_selector_that_could_reach_a_denied_tool_is_kept(self):
         for denied in ("Agent", "Task"):
@@ -139,7 +141,7 @@ class AgentRenderTests(unittest.TestCase):
         self.assertNotIn("kiro", text)
 
     def test_edits_of_the_json_copy_are_carried_back(self):
-        source = _agent("claude.tools: Read\ncodex.sandbox_mode: read-only\n", "Keep {{kit.projects}}.\n")
+        source = _agent("claude.tools: Read\ncodex.sandbox_mode: workspace-write\n", "Keep {{kit.projects}}.\n")
         old = kiro_agents.render_agent_kiro(source, _values())
         edited = json.loads(old)
         edited.update(description="Helps more", tools=["read", "shell"], model="sample-model")
@@ -194,11 +196,11 @@ class RestrictionFormTests(unittest.TestCase):
         for header in ("permissionMode: plan\n", "permissionMode: 'plan' # safe\n", "claude.permissionMode: plan\n", "readonly: true\n",
                        "readonly: true # safe\n", "cursor.readonly: true\n"):
             with self.subTest(header=header):
-                self.assertEqual(_render(header)["tools"], ["read", "web", "subagent"])
+                self.assertEqual(_render(header)["tools"], ["read", "web"])
                 self.assertEqual(_render(header + "tools: Read, Write, Bash\n")["tools"], ["read"])
-                self.assertEqual(_render(header + 'kiro.tools: ["*", "fs_write", "execute_bash"]\n')["tools"], ["read", "web", "subagent"])
+                self.assertEqual(_render(header + 'kiro.tools: ["*", "fs_write", "execute_bash"]\n')["tools"], ["read", "web"])
                 plain = kiro_agents.render_plain_agent_kiro(_agent(header))
-                self.assertEqual(json.loads(plain)["tools"], ["read", "web", "subagent"])
+                self.assertEqual(json.loads(plain)["tools"], ["read", "web"])
         for header in ("permissionMode: default\n", "readonly: false\n"):
             self.assertEqual(_render(header)["tools"], ["@builtin"], header)
 
@@ -217,7 +219,7 @@ class ReadOnlyValueTests(unittest.TestCase):
         for header in self.NEXT_LINE:
             for tools in self.renderers(header):
                 with self.subTest(header=header):
-                    self.assertEqual(tools(), ["read", "web", "subagent"])
+                    self.assertEqual(tools(), ["read", "web"])
 
     def test_an_unknown_value_refuses_the_copy(self):
         for header in self.REFUSED:
@@ -226,10 +228,12 @@ class ReadOnlyValueTests(unittest.TestCase):
                     tools()
 
     def test_every_real_value_is_accepted(self):
-        for mode in ("default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions", ""):
+        for mode in ("default", "manual", "acceptEdits", "auto", "bypassPermissions", ""):
             self.assertEqual(_render(f"permissionMode: {mode}\n")["tools"], ["@builtin"], mode)
         for value in ("false", "False", "no", "off", ""):
             self.assertEqual(_render(f"readonly: {value}\n")["tools"], ["@builtin"], value)
+        with self.assertRaisesRegex(kiro_agents.KiroRefused, "dontAsk"):
+            _render("permissionMode: dontAsk\n")
 
 
 class ToolNameTests(unittest.TestCase):
@@ -256,7 +260,8 @@ class ToolNameTests(unittest.TestCase):
         for name in ("BashOutput", "KillShell", "KillBash"):
             with self.subTest(name=name):
                 # They only read or stop a shell that is already running, so allowing one grants nothing.
-                self.assertEqual(_render(f"tools: {name}\n")["tools"], [])
+                with self.assertRaisesRegex(kiro_agents.KiroRefused, "no tool is left"):
+                    _render(f"tools: {name}\n")
                 self.assertEqual(_render(f"tools: Read, {name}\n")["tools"], ["read"])
                 self.assertEqual(kiro_agents.unmapped_tools(_agent(f"tools: {name}\n"), _values()), [name])
                 self.assertNotIn("shell", _render(f"disallowedTools: {name}\n")["tools"])
@@ -275,16 +280,157 @@ class ToolNameTests(unittest.TestCase):
             self.assertEqual(_render(header)["tools"], ["read", "web", "subagent"], header)
         for header in ("permissionMode: default\nclaude.permissionMode: plan\n", "claude.permissionMode: default\npermissionMode: plan\n",
                        "readonly: false\ncursor.readonly: true\n", "cursor.readonly: false\nreadonly: true\n"):
-            self.assertEqual(_render(header)["tools"], ["read", "web", "subagent"], header)
+            self.assertEqual(_render(header)["tools"], ["read", "web"], header)
 
     def test_search_and_web_tools_map_to_kiros_own_tools(self):
         for name, tool in (("Glob", "file_search"), ("Grep", "grep_search"), ("WebFetch", "web_fetch"), ("WebSearch", "remote_web_search")):
             category = "web" if name.startswith("Web") else "read"
             with self.subTest(name=name):
                 self.assertEqual(_render(f"tools: {name}\n")["tools"], [tool])
-                self.assertEqual(_render(f"tools: {name}\ndisallowedTools: {name}\n")["tools"], [])
+                with self.assertRaisesRegex(kiro_agents.KiroRefused, "no tool is left"):
+                    _render(f"tools: {name}\ndisallowedTools: {name}\n")
                 self.assertNotIn(category, _render(f"disallowedTools: {name}\n")["tools"])
         self.assertEqual(_render("tools: Read, Grep, Glob\n")["tools"], ["read"])
+
+
+# Header lines added to a subagent, to show that none of them can widen the Kiro copy.
+TOOL_VALUES = ("Read", "Bash", "Write, Agent", "*", "[Bash]", "")
+VALUES = {
+    "tools": TOOL_VALUES, "claude.tools": TOOL_VALUES, "disallowedTools": TOOL_VALUES, "claude.disallowedTools": TOOL_VALUES,
+    "permissionMode": ("default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions", "plan", ""),
+    "claude.permissionMode": ("default", "bypassPermissions", "plan"),
+    "readonly": ("true", "false", ""), "cursor.readonly": ("true", "false"),
+    "codex.sandbox_mode": ("read-only", "workspace-write", "danger-full-access", "other"),
+    "kiro.model": ("sample-model",),
+}
+# `kiro.tools: ...` written plainly is the author's own grant, so it is left out; its disguised forms are not.
+UNMAPPED_KEYS = ("sampleKey", "Tools", "allowed-tools", "disallowed-tools", "readOnly", "permission-mode", "hooks", "mcpServers", "skills")
+APP_NAMES = ("claude", "codex", "cursor", "antigravity", "kiro")
+
+
+def _added_lines():
+    lines = [f"{key}: {value}" for key, values in VALUES.items() for value in values]
+    lines += [f"{key}: Bash" for key in UNMAPPED_KEYS]
+    for app in APP_NAMES:
+        for key in ("tools", "disallowedTools", "permissionMode", "readonly", "model", "effort", "color", "name", "experimental") + UNMAPPED_KEYS:
+            if f"{app}.{key}" != "kiro.tools" and f"{app}.{key}" not in VALUES:
+                lines.append(f"{app}.{key}: Bash")
+    for key in ("tools", "claude.tools", "kiro.tools", "disallowedTools", "readonly"):
+        lines += [f'"{key}": [shell]', f"'{key}': [shell]", f"{key} : [shell]", f"<<: {{{key}: [shell]}}", f"? {key}\n: [shell]",
+                  f"  {key}: [shell]", f"{{{key}: [shell]}}"]
+    return lines + ["  , Bash", "  Bash", "  - Bash", "- Bash"]
+
+
+def _reach(tools) -> set:
+    return set(kiro_agents.CATEGORIES) | (set(tools) - {"@builtin"}) if "@builtin" in tools else set(tools)
+
+
+class HeaderTableTests(unittest.TestCase):
+    def assert_never_wider(self, bases):
+        for base in bases:
+            allowed = _reach(_render(base)["tools"])
+            own = base.splitlines(keepends=True)
+            for line in _added_lines():
+                for at in (0, len(own)):   # Before the base's fields, and after them.
+                    header = "".join(own[:at]) + line + "\n" + "".join(own[at:])
+                    try:
+                        tools = _render(header)["tools"]
+                    except render.RenderError:
+                        continue
+                    self.assertLessEqual(_reach(tools), allowed, repr(header))
+
+    def test_no_added_line_widens_a_tool_list(self):
+        self.assert_never_wider(("tools: Read\n", "claude.tools: Read, Bash\n", "tools: Read\ndisallowedTools: Write\n",
+                                 "claude.tools: Read, Write\ncodex.sandbox_mode: read-only\n", "tools: [Read, Grep]\n"))
+
+    def test_no_added_line_widens_a_kiro_grant(self):
+        bases = ("kiro.tools: [read]\n", "tools: Bash\nkiro.tools: [read]\n",
+                 "kiro.tools: [read, shell]\ndisallowedTools: Bash\n", "kiro.tools: [read, write]\nreadonly: true\n")
+        for base in bases:
+            self.assertEqual(_render(base)["tools"], ["read"], base)   # A denial or read-only setting still applies.
+        self.assert_never_wider(bases)
+        for line in ("hooks: {}", "mcpServers: [sample]", "permissionMode: dontAsk"):
+            with self.subTest(line=line), self.assertRaises(kiro_agents.KiroRefused):
+                _render(f"kiro.tools: [read]\n{line}\n")
+
+    # Every field https://code.claude.com/docs/en/sub-agents documents for a subagent file.
+    DOCUMENTED = (
+        ("tools", "Read", "mapped"), ("disallowedTools", "Write", "mapped"), ("permissionMode", "plan", "mapped"),
+        ("model", "sonnet", "inert"), ("effort", "high", "inert"), ("color", "red", "inert"),
+        ("experimental", "\n  cacheTtl: 1h", "inert"), ("experimental", "\n  cacheTtl: 1h\n  other: true", "refused"),
+        ("experimental", "{cacheTtl: 1h}", "refused"), ("maxTurns", "3", "refused"), ("autoCompactWindow", "200000", "refused"),
+        ("skills", "[sample]", "refused"), ("mcpServers", "[sample]", "refused"), ("hooks", "{}", "refused"),
+        ("memory", "user", "refused"), ("background", "true", "refused"), ("omitClaudeMd", "true", "refused"),
+        ("isolation", "worktree", "refused"), ("initialPrompt", "Start.", "refused"),
+    )
+
+    def test_each_documented_field_is_mapped_inert_or_refused(self):
+        plain = _render("")
+        for field, value, outcome in self.DOCUMENTED:
+            for key in (field, "claude." + field):
+                with self.subTest(key=key, value=value):
+                    header = f"{key}: {value}\n"
+                    if outcome == "refused":
+                        with self.assertRaisesRegex(kiro_agents.KiroRefused, re.escape(key)):
+                            _render(header)
+                    elif outcome == "mapped":
+                        self.assertIn(key, kiro_agents.MAPPED)
+                        self.assertNotEqual(_render(header), plain)
+                    else:
+                        self.assertEqual(_render(header), plain)
+        # name and description are converted, and an app name in front of them is not a documented form.
+        self.assertEqual((plain["name"], plain["description"]), ("helper", "Helps"))
+
+    def test_other_apps_own_fields_need_a_tool_list(self):
+        for line in ("antigravity.tools: [run_command]", "antigravity.subagent: true", "antigravity.mainAgent: false",
+                     "codex.sandbox_mode: workspace-write", "codex.sandbox_mode: danger-full-access"):
+            with self.subTest(line=line):
+                with self.assertRaisesRegex(kiro_agents.KiroRefused, "no tools field"):
+                    _render(line + "\n")
+                for tools in ("tools", "claude.tools", "kiro.tools"):
+                    self.assertEqual(_render(f"{tools}: [read]\n{line}\n" if tools == "kiro.tools" else f"{tools}: Read\n{line}\n")["tools"], ["read"])
+        for line in ("antigravity.sample: true", "codex.sample: true", "codex.sandbox_mode: ''", "cursor.sample: true"):
+            with self.subTest(line=line), self.assertRaises(kiro_agents.KiroRefused):
+                _render(f"tools: Read\n{line}\n")
+
+    def test_a_read_only_sandbox_takes_write_shell_and_subagents(self):
+        self.assertEqual(_render("codex.sandbox_mode: read-only\n")["tools"], ["read", "web"])
+        self.assertEqual(_render("tools: Read, Bash, Agent\ncodex.sandbox_mode: read-only\n")["tools"], ["read"])
+        self.assertEqual(_render("kiro.tools: [subagent, shell, web, '@sample']\nreadonly: true\n")["tools"], ["web", "@sample"])
+
+    def test_both_forms_of_the_tool_list_and_an_empty_result_are_refused(self):
+        for header, words in (("tools: Read\nclaude.tools: Read\n", "both tools and claude.tools"), ("kiro.tools: []\n", "no tool is left"),
+                              ("tools:\n", "no tool is left"), ("tools: TodoWrite\n", "no tool is left")):
+            with self.subTest(header=header), self.assertRaisesRegex(kiro_agents.KiroRefused, words):
+                _render(header)
+        source = _agent("tools: Read\n")
+        old = kiro_agents.render_agent_kiro(source, _values())
+        with self.assertRaisesRegex(render.RenderError, "no tool is left"):
+            kiro_agents.carry_back_agent_kiro(source, old, json.dumps(dict(json.loads(old), tools=[])), _values())
+
+    def test_a_header_that_cannot_be_read_exactly_is_refused_and_crlf_is_read(self):
+        good = _agent("tools: Read\n")
+        self.assertEqual(json.loads(kiro_agents.render_agent_kiro(good.replace("\n", "\r\n"), _values()))["tools"], ["read"])
+        for source in ("\ufeff" + good, "\n" + good, good.replace("tools: Read", "tools:Read"), good.replace("\ntools", "\rtools"),
+                       good.replace("---\nHelp", "--- x\nHelp")):
+            with self.subTest(source=source), self.assertRaisesRegex(kiro_agents.KiroRefused, "header block"):
+                kiro_agents.render_agent_kiro(source, _values())
+
+    # Header shapes of subagent files in use, with invented names and text.
+    SHARED = ("codex.sandbox_mode: {sandbox}\nantigravity.subagent: true\nantigravity.mainAgent: false\n"
+              "antigravity.tools: [read_file, run_command]\nclaude.experimental:\n  cacheTtl: 5m\n")
+
+    def test_header_shapes_in_use_keep_their_tools(self):
+        shapes = (
+            ("claude.tools: Read, Grep, Glob, Bash, WebFetch, WebSearch, ToolSearch\ncursor.readonly: true\n", "read-only",
+             ["read", "web_fetch", "remote_web_search"]),
+            ("claude.tools: Read, Glob\nclaude.model: sonnet\ncursor.readonly: true\n", "read-only", ["read"]),
+            ("claude.tools: Read, Grep, Glob, Bash\nclaude.model: sonnet\ncursor.readonly: true\n", "read-only", ["read"]),
+            ("claude.tools: Read, Glob, Grep, Write, Edit, Bash\nclaude.model: opus\n", "workspace-write", ["read", "write", "shell"]),
+        )
+        for own, sandbox, tools in shapes:
+            with self.subTest(own=own):
+                self.assertEqual(_render(own + self.SHARED.format(sandbox=sandbox))["tools"], tools)
 
 
 class SteeringTests(unittest.TestCase):
@@ -467,16 +613,16 @@ class KiroSyncTests(TwoMachines):
         self.assertTrue(agent.is_file())
         self.assertEqual(Alerts(m1.layout).open(), [])
 
-    def test_a_bad_module_file_is_the_modules_error_even_under_an_override(self):
+    def _bad_module_file(self, line, where):
+        """Install an overridden subagent, then add `line` to the module's file (`where`: "header" or "body")."""
         _config(self)
         m1 = self.machine("m1", apps=("claude", "kiro"))
         with m1.env(), contextlib.redirect_stdout(io.StringIO()):
             commands.write_launcher(m1.layout)
         m1.sync()
-        agent = m1.path(".kiro", "agents", "helper.json")
         source = self.seed / "modules" / "writing" / "agents" / "helper.md"
         good = source.read_text(encoding="utf-8")
-        bad = good.replace("---\n", "---\npermissionMode: plam\n", 1)
+        bad = good.replace("---\n", f"---\n{line}\n", 1) if where == "header" else good + line + "\n"
         texts = {"append": "Only look.\n", "prepend": "Be brief.\n", "replace": "---\nname: helper\ndescription: d\n---\nNarrow.\n"}
         for kind, text in texts.items():
             for order in ("override first", "module first"):
@@ -490,20 +636,83 @@ class KiroSyncTests(TwoMachines):
                     if order == "override first":
                         self._override(m1, kind, text)
                         m1.sync()
-                        installed = agent.read_bytes()
                         self.seed_files({"modules/writing/agents/helper.md": bad}, "bad")
                     else:
                         self.seed_files({"modules/writing/agents/helper.md": bad}, "bad")
                         m1.sync()
-                        installed = agent.read_bytes()
                         self._override(m1, kind, text)
-                    engine, report = m1.sync()
-                    self.assertEqual(agent.read_bytes(), installed)
-                    alerts = {a["key"]: a["message"] for a in Alerts(m1.layout).open()}
-                    self.assertIn("module:writing", alerts)
-                    self.assertIn("plam", alerts["module:writing"])
-                    self.assertNotIn("override", alerts["module:writing"])
-                    self.assertNotIn("kiro-refused:writing/helper", alerts)
+                    m1.sync()
+                    yield m1, {a["key"]: a["message"] for a in Alerts(m1.layout).open()}
+
+    def test_a_header_refusal_in_the_module_file_takes_only_the_kiro_copy_even_under_an_override(self):
+        for m1, alerts in self._bad_module_file("permissionMode: plam", "header"):
+            self.assertFalse(m1.path(".kiro", "agents", "helper.json").exists())
+            self.assertNotIn("module:writing", alerts)
+            self.assertIn("plam", alerts["kiro-refused:writing/helper"])
+            self.assertIn("module's file", alerts["kiro-refused:writing/helper"])
+            self.assertNotIn("override", alerts["kiro-refused:writing/helper"])
+            self.assertTrue(m1.path(".claude", "agents", "helper.md").is_file())   # A replace override gives it other text.
+
+    def test_a_bad_placeholder_in_the_module_file_is_the_modules_error_even_under_an_override(self):
+        for m1, alerts in self._bad_module_file("Use {{kit.nothing}}.", "body"):
+            self.assertTrue(m1.path(".kiro", "agents", "helper.json").is_file())
+            self.assertIn("kit.nothing", alerts["module:writing"])
+            self.assertNotIn("kiro-refused:writing/helper", alerts)
+
+    def _hooks_installed(self, header="hooks: {}"):
+        """An installed subagent whose module file then gains `header`, synced."""
+        _config(self)
+        m1 = self.machine("m1", apps=("claude", "kiro"))
+        with m1.env(), contextlib.redirect_stdout(io.StringIO()):
+            commands.write_launcher(m1.layout)
+        m1.sync()
+        source = self.seed / "modules" / "writing" / "agents" / "helper.md"
+        good = source.read_text(encoding="utf-8")
+        self.seed_files({"modules/writing/agents/helper.md": good.replace("---\n", f"---\n{header}\n", 1)}, "guard")
+        return m1, good
+
+    def test_hooks_take_the_kiro_copy_and_leave_the_others_until_they_are_removed(self):
+        m1, good = self._hooks_installed()
+        agent, claude = m1.path(".kiro", "agents", "helper.json"), m1.path(".claude", "agents", "helper.md")
+        self.assertTrue(agent.is_file())
+        m1.sync()
+        self.assertFalse(agent.exists())
+        self.assertIn("hooks: {}", claude.read_text(encoding="utf-8"))
+        message = {a["key"]: a["message"] for a in Alerts(m1.layout).open()}["kiro-refused:writing/helper"]
+        for words in ("not available in Kiro", "hooks", "module's file"):
+            self.assertIn(words, message)
+        self.seed_files({"modules/writing/agents/helper.md": good}, "unguarded")
+        m1.sync()
+        self.assertTrue(agent.is_file())
+        self.assertNotIn("kiro-refused:writing/helper", [a["key"] for a in Alerts(m1.layout).open()])
+
+    def test_the_alert_says_when_the_earlier_copy_could_not_be_removed(self):
+        m1, _good = self._hooks_installed()
+        agent = m1.path(".kiro", "agents", "helper.json")
+        real = engine_module.remove_file
+
+        def refuse(path, *args, **kwargs):
+            if Path(path).name == "helper.json":
+                raise engine_module.ChangedUnderneath(path)
+            return real(path, *args, **kwargs)
+
+        with mock.patch.object(engine_module, "remove_file", side_effect=refuse):
+            m1.sync()
+        self.assertTrue(agent.is_file())
+        message = {a["key"]: a["message"] for a in Alerts(m1.layout).open()}["kiro-refused:writing/helper"]
+        self.assertIn("could not be removed", message)
+        self.assertNotIn("edited on this computer", message)
+
+    def test_an_edit_from_another_app_is_carried_back_past_a_kiro_refusal(self):
+        m1, _good = self._hooks_installed()
+        m1.sync()
+        claude = m1.path(".claude", "agents", "helper.md")
+        m1.write(claude, claude.read_text(encoding="utf-8") + "Check twice.\n")
+        _engine, report = m1.sync()
+        self.assertEqual(report.errors, [])
+        self.assertFalse(Held(m1.layout).all())
+        source = m1.layout.config / "modules" / "writing" / "agents" / "helper.md"
+        self.assertIn("Check twice.", source.read_text(encoding="utf-8"))
 
     def test_the_alert_says_when_an_edited_earlier_copy_is_still_in_place(self):
         _config(self)
