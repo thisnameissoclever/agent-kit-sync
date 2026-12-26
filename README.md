@@ -317,7 +317,7 @@ Codex and Cursor cannot take away web access, MCP tools, or starting other agent
 
 ### Starting a repository
 
-Nothing is committed to a repository until you start it, once. Until then a sync raises an alert that names both commands:
+Nothing is committed to a repository until you start it, once. Until then `agent-kit-sync status` shows an alert that names both commands. Like any change that waits for your decision, it is quiet and appears in no session:
 
 ```
 agent-kit-sync mirrors --dry-run

@@ -585,6 +585,14 @@ class DispatchUnitTests(unittest.TestCase):
             self.assertTrue(dispatch.waits_for_user(alerts[0]))
             self.assertFalse(any(dispatch.waits_for_user(a) for a in alerts[1:]))
 
+    def test_the_agent_is_never_told_to_run_an_alerts_own_command(self):
+        alerts = [{"id": "1", "message": "The push was refused.", "command": "agent-kit-sync repair"},
+                  {"id": "2", "message": "Start it.", "command": "agent-kit-sync mirrors --start example-org/sample-app"}]
+        _user, [line] = dispatch.alert_lines("session_start", alerts)
+        self.assertIn("raised 2 alert(s) for the user. Run `agent-kit-sync status` to see them", line)
+        self.assertNotIn("repair", line)
+        self.assertNotIn("--start", line)
+
     def test_alerts_join_a_lone_hooks_json(self):
         alert = {"id": "1", "message": "Something failed.", "command": "agent-kit-sync status"}
         printed = json.dumps({"systemMessage": "Mine.", "hookSpecificOutput": {"hookEventName": "UserPromptSubmit", "additionalContext": "Context."}}).encode()

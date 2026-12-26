@@ -537,6 +537,9 @@ class StartTests(HardCase):
         self.assertEqual(self.keys(engine), [f"mirror-start:{KEY}"])
         for words in ("agent-kit-sync mirrors --dry-run", f"agent-kit-sync mirrors --start {KEY}"):
             self.assertIn(words, self.messages(engine))
+        [alert] = engine.alerts.open()
+        self.assertTrue(alert.get("waiting"), "only the user decides on a first push, so no session may be told about it")
+        self.assertEqual(alert["command"], "agent-kit-sync mirrors --dry-run")
         code, text = self.command(machine, "mirrors", "--dry-run")
         self.assertEqual(code, 0)
         self.assertIn(f"--- {CODEX}: add", text)

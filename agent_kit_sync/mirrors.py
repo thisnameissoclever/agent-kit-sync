@@ -1331,8 +1331,8 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
             if needed:
                 record["note"] = "waits for its first start"
                 alerts.raise_(f"mirror-start:{key}", f"agent-kit-sync has copies for {repository} and commits none until you start it. "
-                              f"See them with agent-kit-sync mirrors --dry-run, then run agent-kit-sync mirrors --start {repository}.",
-                              f"agent-kit-sync mirrors --start {repository}")
+                              "See them with agent-kit-sync mirrors --dry-run. Once the user approves them, run agent-kit-sync mirrors "
+                              f"--start {repository}, which commits and pushes.", "agent-kit-sync mirrors --dry-run", waiting=True)
             return
         if not needed:
             record.update(copies=result.copies)

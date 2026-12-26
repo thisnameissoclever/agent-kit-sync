@@ -444,8 +444,8 @@ def alert_lines(event: str, alerts: list) -> tuple:
     user = ["agent-kit-sync: " + alert["message"] for alert in alerts]
     context = []
     if alerts and event != "stop":
-        commands = sorted({alert.get("command") or "agent-kit-sync status" for alert in alerts})
-        context.append(f"agent-kit-sync raised {len(alerts)} alert(s) for the user. Run `{commands[0]}` to see them, then follow the agent-kit-sync-resolve skill to help the user decide.")
+        # Never an alert's own command here: that is what settles it, and it can change or push something.
+        context.append(f"agent-kit-sync raised {len(alerts)} alert(s) for the user. Run `agent-kit-sync status` to see them, then follow the agent-kit-sync-resolve skill to help the user decide.")
     return user, context
 
 
