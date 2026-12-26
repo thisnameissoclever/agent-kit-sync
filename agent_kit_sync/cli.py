@@ -31,8 +31,12 @@ def cmd_sync(args, layout: Layout) -> int:
     from .engine import Engine, QUIET_SECONDS
     from .model import ConfigError
     from .notify import notify
-    from .state import LockBusy, request_rerun, run_lock, take_rerun, uninstall_mark
+    from .state import LockBusy, clear_uninstall_mark, request_rerun, run_lock, take_rerun, uninstall_mark
+    if not args.background:
+        clear_uninstall_mark(layout)
     mark = uninstall_mark(layout)
+    if args.background and mark:
+        return 0   # A worker asked for by a hook never installs again after an uninstall.
     if args.background and not retain_worker_lease(layout.root):
         request_rerun(layout)
         return 0

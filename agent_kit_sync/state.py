@@ -359,6 +359,11 @@ def mark_uninstalled(layout: Layout) -> None:
     (layout.state / "uninstalled").write_bytes(new_id().encode("ascii"))
 
 
+def clear_uninstall_mark(layout: Layout) -> None:
+    """A person asked for a sync, setup, or update, so this tool may install again."""
+    (layout.state / "uninstalled").unlink(missing_ok=True)
+
+
 def request_rerun(layout: Layout) -> None:
     layout.state.mkdir(parents=True, exist_ok=True)
     (layout.state / "rerun").write_bytes(b"1")

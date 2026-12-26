@@ -636,7 +636,7 @@ agent-kit-sync does not support cloud sessions, such as Claude Code on the web. 
 
 `agent-kit-sync uninstall --yes --without-sync` removes agent-kit-sync without that sync and past all of those stops, for a machine that cannot sync, such as a broken installation. Edits not yet synced are then not carried back to the config repo. Copies, instruction blocks, and settings edited since agent-kit-sync last wrote them are left as they are, and the config repo checkout, with any commit it has not pushed, and the held changes stay in the kit folder. It still needs a `machine.toml` it can read, because that file says where agent-kit-sync installed.
 
-When it goes ahead, uninstall removes its marked blocks, the setting keys it added, its hook registrations, its checkout hook in each repository, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself.
+When it goes ahead, uninstall removes its marked blocks, the setting keys it added, its hook registrations, its checkout hook in each repository, and the files it installed. It restores the files and values those replaced. Everything else in those files stays as it is. The kit folder, `~/.agent-kit-sync`, stays so you can inspect its backups and logs; delete it yourself. An app session that was open during the uninstall can still hold the removed hooks. The sync they start, and the checkout hook, do nothing until you run `sync`, `setup`, or `update` yourself.
 
 ## Security
 

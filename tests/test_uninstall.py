@@ -4,6 +4,11 @@
 that unsynced edits were not carried back.
 """
 
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 from support import git
@@ -11,11 +16,59 @@ from test_git_read_failures import during, failing_command
 from test_module_fields import ALL_APPLY, NOTES, PLAIN
 from test_own_edits import APPS, OwnEditCase
 
-from agent_kit_sync import commands
+from agent_kit_sync import background, cli, commands, placement, processes
 from agent_kit_sync.engine import Engine
-from agent_kit_sync.state import Held, LockBusy
+from agent_kit_sync.paths import Layout
+from agent_kit_sync.state import Held, LockBusy, mark_uninstalled, uninstall_mark
 
 SOURCE = "modules/work/skills/notes/SKILL.md"
+
+
+class AfterUninstallTests(unittest.TestCase):
+    """What a hook that an open app session still holds may do after an uninstall. Nothing real is started."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="aks-mark-")
+        self.addCleanup(folder.cleanup)
+        self.layout = Layout(Path(folder.name))
+        mark_uninstalled(self.layout)
+
+    def test_a_hook_starts_no_background_sync(self):
+        with mock.patch.dict(os.environ, {"AGENT_KIT_SYNC_TEST": "", "AGENT_KIT_SYNC_NO_BACKGROUND": ""}), \
+                mock.patch.object(processes, "popen") as started:
+            self.assertFalse(background.start(["sync"], self.layout.root))
+        started.assert_not_called()
+        self.assertFalse((self.layout.state / "rerun").exists())
+
+    def test_a_background_sync_does_nothing(self):
+        args = SimpleNamespace(background=True, quiet_wait=False, offline=True)
+        with mock.patch.object(background, "retain_worker_lease", return_value=True), mock.patch.object(cli, "_one_run") as ran:
+            self.assertEqual(cli.cmd_sync(args, self.layout), 0)
+        ran.assert_not_called()
+        self.assertTrue(uninstall_mark(self.layout))
+
+    def test_the_checkout_hook_places_nothing(self):
+        with mock.patch.object(placement.project_scope, "identify") as looked:
+            placement.place(self.layout, ["0" * 40], str(self.layout.root))
+        looked.assert_not_called()
+
+    def test_a_sync_a_person_runs_proceeds_and_lets_hooks_work_again(self):
+        args = SimpleNamespace(background=False, quiet_wait=False, offline=True)
+        with mock.patch.object(cli, "_one_run", return_value=0) as ran:
+            self.assertEqual(cli.cmd_sync(args, self.layout), 0)
+        ran.assert_called_once()
+        self.assertEqual(uninstall_mark(self.layout), b"")
+
+    def test_setup_and_update_a_person_runs_remove_the_mark(self):
+        with mock.patch("agent_kit_sync.setup.run", return_value=0):
+            commands.cmd_setup(SimpleNamespace(step="check"), self.layout)
+            self.assertTrue(uninstall_mark(self.layout), "a step that only reads removed the mark")
+            commands.cmd_setup(SimpleNamespace(step="apply"), self.layout)
+        self.assertEqual(uninstall_mark(self.layout), b"")
+        mark_uninstalled(self.layout)
+        with mock.patch("agent_kit_sync.selfupdate.update", return_value=("current", "")):
+            commands.cmd_update(SimpleNamespace(apply=True), self.layout)
+        self.assertEqual(uninstall_mark(self.layout), b"")
 
 
 class UninstallCase(OwnEditCase):

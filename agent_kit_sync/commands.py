@@ -99,6 +99,9 @@ def ensure_tool(layout: Layout, tool_url: Optional[str]) -> str:
 
 def cmd_setup(args, layout: Layout) -> int:
     from . import setup as setup_steps
+    from .state import clear_uninstall_mark
+    if args.step in ("init", "apply", "register"):
+        clear_uninstall_mark(layout)
     return setup_steps.run(args, layout)
 
 
@@ -1595,6 +1598,8 @@ def cmd_vault(args, layout: Layout) -> int:
 def cmd_update(args, layout: Layout) -> int:
     from .model import load_machine
     from .selfupdate import update
+    from .state import clear_uninstall_mark
+    clear_uninstall_mark(layout)
     policy = "apply" if args.apply else load_machine(layout).policy.get("tool_updates", "apply")
     outcome, detail = update(layout, policy)
     say(f"Tool update: {outcome} {detail}".strip())

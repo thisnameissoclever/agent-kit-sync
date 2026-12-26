@@ -24,7 +24,7 @@ from typing import List, Optional, Tuple
 from . import gitops, project_scope, project_skills
 from .fsutil import ChangedUnderneath, atomic_write, read_or_none, sha256
 from .paths import Layout, os_name
-from .state import Index
+from .state import Index, uninstall_mark
 
 COMMAND_NAME = "place-project-items"
 COMMAND_KEY = "hook.agent-kit-sync.command"
@@ -230,7 +230,7 @@ def _log(layout: Layout, message: str) -> None:
 def place(layout: Layout, args: List[str], folder: str) -> None:
     """Copy the installed project items of `folder`'s repository into it, when Git has just created it."""
     # Git passes the previous commit, which is all zeros for a new worktree or clone.
-    if not args or not args[0] or args[0].strip("0"):
+    if not args or not args[0] or args[0].strip("0") or uninstall_mark(layout):
         return
     lookup = project_scope.identify(folder)
     if lookup.state != project_scope.FOUND or not lookup.checkout.linked:
