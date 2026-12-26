@@ -1,12 +1,15 @@
 """Project items when a sync and Git work at the same time, and when a worktree moves, leaves, or cannot be read."""
 
+import io
 import os
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from support import git
 from test_project_items_sync import AGENT, ENOUGH_GIT, MANIFEST, SOURCE, ZEROS, HookCase
 from agent_kit_sync import gitops, placement, project_skills
+from agent_kit_sync.cli import main
 from agent_kit_sync.engine import Engine
 from agent_kit_sync.project_scope import resolved_path
 
@@ -133,6 +136,61 @@ class UnignoredTests(ReviewCase):
         machine.sync()
         self.assertTrue(self.agent(trees[0]).is_file())
         self.assertFalse(self.agent(trees[1]).exists())
+
+
+class LaterUnignoredTests(ReviewCase):
+    def test_an_installed_copy_that_git_stops_ignoring_is_reported(self):
+        machine, _repo, tree = self.installed()
+        (tree / ".gitignore").write_text(".claude/*\n!.claude/agents/\n!.claude/agents/*\n", encoding="utf-8")
+        engine, _report = machine.sync()
+        alert, = self.project_alerts(engine)
+        self.assertIn(str(self.agent(tree)), alert["message"])
+        self.assertIn("no longer ignores", alert["message"])
+        self.assertTrue(self.agent(tree).is_file())
+        with mock.patch.object(gitops, "run", wraps=gitops.run) as run:
+            engine, _report = machine.sync()
+        self.assertEqual([c.args for c in run.call_args_list if c.args[0] is not None and Path(c.args[0]) == tree], [])
+        self.assertEqual(len(self.project_alerts(engine)), 1)
+        (tree / ".gitignore").unlink()
+        engine, _report = machine.sync()
+        self.clean(engine)
+
+
+class RecoveredWorktreeTests(ReviewCase):
+    def test_the_recovery_alert_closes_once_the_run_records_the_copy(self):
+        machine, _repo, tree = self.installed()
+        key, entry = next((k, e) for k, e in self.index(machine)["copies"].items() if e.get("path") == str(self.agent(tree)))
+        with machine.env():
+            engine = Engine(machine.layout)
+            engine.index.drop_copy(key)
+            engine.index.save()
+            engine.journal.begin([{"path": entry["path"], "hash": entry["hash"], "copy_key": key, "index": entry, "rendered": True}])
+        engine, _report = machine.sync()
+        self.assertIn(str(self.agent(tree)), self.records(machine))
+        self.clean(engine)
+
+
+class LinkedMainTests(ReviewCase):
+    def linked_main(self):
+        machine, repo, tree = self.installed()
+        projects = machine.path("Projects")
+        os.rename(projects, self.tmp / "projects-real")
+        link(self.tmp / "projects-real", projects)
+        return machine, repo, tree
+
+    def test_the_alert_counts_the_worktree_copies_it_keeps(self):
+        machine, _repo, _tree = self.linked_main()
+        engine, _report = machine.sync()
+        alert, = self.project_alerts(engine)
+        self.assertIn(": 2.", alert["message"])   # The main checkout and the worktree.
+
+    def test_uninstall_names_the_files_it_left(self):
+        machine, _repo, tree = self.linked_main()
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            self.assertEqual(main(["uninstall", "--yes", "--without-sync"]), 0)
+        self.assertTrue(self.agent(tree).is_file())
+        self.assertIn(str(self.agent(tree)), out.getvalue())
 
 
 class AwayWorktreeTests(ReviewCase):

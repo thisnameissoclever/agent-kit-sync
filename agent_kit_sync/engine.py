@@ -369,6 +369,8 @@ class Engine:
         self._project_keys: Set[str] = set()
         self._tracked: Dict[Path, Optional[set]] = {}   # Each checkout's tracked paths, asked of Git at most once a sync.
         self._recovered: Set[str] = set()               # Alerts crash recovery raised, which this run leaves open.
+        self._refusals: Dict[Tuple[str, str], list] = {}   # What the last write of copies left alone in checkouts.
+        self._checked: Set[str] = set()                 # Copies Git confirmed it ignores, to record what decides that.
         self._scoped_in_config: Set[str] = set()   # keys of every section the config repo scopes
         self._vault_carried: Set[str] = set()      # vault item keys encrypted locally before merge in this run
 
@@ -3434,7 +3436,7 @@ class Engine:
 
     def _write_copies(self, plan: Plan, hooks: Optional[List[dict]] = None) -> None:
         self._tracked.clear()   # A file may have been committed since this run last asked.
-        self._refusals = {}
+        self._refusals, self._checked = {}, set()
         noted = placement.adopt_placed(self)
         wanted: Dict[str, Copy] = {}
         for copy in plan.copies:
@@ -3546,6 +3548,7 @@ class Engine:
         self._drop_removed_worktrees(kept)
         self._remove_stale(kept, plan)
         self._raise_project_alerts(plan)
+        self._record_ignore_checks()
         placement.update_git_hooks(self, set(wanted), set(plan.failed))
         self._close_retired_fixed_place_alerts(set(wanted), collided_fixed)
         self._sweep_scoped_orphans(plan)
@@ -3569,6 +3572,15 @@ class Engine:
                     return ""
                 return cause if cause and signature == project_skills.refusal_signature(root, path, cause) else ""
         return ""
+
+    def _record_ignore_checks(self) -> None:
+        """Keep on each checked copy what Git's answer depended on, read after this sync's last exclude rule is written."""
+        for key in self._checked:
+            entry = self.index.copies.get(key)
+            if entry:
+                entry["ignore_signature"] = project_skills.refusal_signature(entry["project_root"], entry["path"], "unignored")
+        if self._checked:
+            self.index.save()
 
     def _refused_now(self, item_key: str, root: Path, main: Optional[Path], path: Path, cache: dict, message: str) -> bool:
         """Check a destination again just before it is written or removed; note it and return True when it must be left."""
@@ -3644,12 +3656,13 @@ class Engine:
         A record is dropped only when the repository no longer lists the worktree and the worktree has left its folder.
         A worktree that is listed and away, as on a drive that is not mounted, and anything that cannot be read, keeps it.
         "judge" leaves it to the ordinary rules for retiring a copy.
+        "linked main" keeps it too, because the main checkout is reached through a link.
         """
         root, main = entry.get("project_root"), entry.get("main_root")
         if not root or not main or main == root:
             return "judge"
         if project_skills.behind_link(main):
-            return "keep"   # The plan refuses a main checkout reached through a link, which says nothing about the item.
+            return "linked main"   # The plan refuses such a main checkout, which says nothing about the item.
         if main not in self._listed:
             self._listed[main] = project_skills.listed_worktrees(main)
         listed, absent = self._listed[main], project_skills.gone(root)
@@ -3667,6 +3680,10 @@ class Engine:
             if copy_key in wanted:
                 continue
             verdict = self._worktree_record(entry)
+            if verdict == "linked main" and os.path.lexists(entry["path"]):
+                self._refuse_project(entry["item_key"], Path(entry["project_root"]), Path(entry["main_root"]), Path(entry["path"]),
+                                     f"agent-kit-sync left {entry['path']} in place, still active, because the main checkout {entry['main_root']} is reached "
+                                     "through a link or junction. Make it a real folder again and sync, or remove the file by hand.")
             if verdict == "drop":
                 self.index.drop_copy(copy_key)
             elif verdict == "keep" and not os.path.lexists(entry["path"]):
@@ -3709,6 +3726,17 @@ class Engine:
         elif planned and entry["hash"] == sha256(copy.data):
             if not project_skills.add_exclude_rule(root, path):
                 return refuse(f"agent-kit-sync could not protect {path} from Git. Check the destination and sync again.")
+            # Git is asked again only when something that decides what it ignores here has changed since it last confirmed.
+            if entry.get("ignore_signature") != project_skills.refusal_signature(root, path, "unignored"):
+                exposed = (f"agent-kit-sync installed {path}, but Git no longer ignores it, so `git add -A` would include it. "
+                           "Remove the .gitignore or info/exclude line that un-ignores it, then sync again.")
+                before = self._refused_before(item_key, root, copy.main_root, path)
+                if before == "unignored":
+                    return refuse(exposed, before)
+                ignored = project_skills.ignored(root, path)
+                if not ignored:
+                    return refuse(exposed, "unignored" if ignored is False else "")
+                self._checked.add(key)
             self._settled(key)
             return True
         unprotected = f"agent-kit-sync could not protect {path} from Git. Check the destination and sync again."
@@ -3721,6 +3749,7 @@ class Engine:
         ignored = project_skills.ensure_excluded(root, path, self._tracked)
         if not ignored:
             return refuse(unprotected, "unignored" if ignored is False else "")
+        self._checked.add(key)
         if planned and entry is not None:
             # The record is from an earlier worktree at this place, and the file already holds what belongs there now.
             self.index.put_copy(key, self._copy_entry(copy), copy.data)
@@ -3822,6 +3851,7 @@ class Engine:
         second install must compare the file with what the first one wrote."""
         self.carried.pop(key, None)
         self.carried_text.pop(key, None)
+        self._recovered.discard(f"project-skill:{key}")   # On record now, so an interrupted write of it is settled.
 
     def _line_breaks_only(self, copy_key: str, entry: dict, current: bytes) -> bool:
         """True when an installed copy differs from the one written only in its line breaks, which
@@ -3949,7 +3979,7 @@ class Engine:
             fixed_place = bool(entry.get("fixed_place"))
             path = Path(entry["path"])
             project_root = Path(entry["project_root"]) if entry.get("project_root") else None
-            if project_root and self._worktree_record(entry) == "keep":
+            if project_root and self._worktree_record(entry) in ("keep", "linked main"):
                 continue
             main = Path(entry["main_root"]) if entry.get("main_root") else project_root
             unsafe = f"agent-kit-sync left {path} alone because its destination is linked, tracked, or unavailable. Check it before removing the file."
