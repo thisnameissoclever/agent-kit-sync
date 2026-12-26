@@ -6,6 +6,7 @@ from . import processes
 import argparse
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -369,6 +370,10 @@ def cmd_status(args, layout: Layout) -> int:
     return 1 if unread or config_error else 0
 
 
+# The backup Kiro leaves beside an agent file it upgrades: NAME.json.bak, then NAME.json.bak.1 and so on.
+KIRO_BACKUP = re.compile(r"(.+\.json)\.bak(\.\d+)?")
+
+
 def _unsynced(engine) -> List[str]:
     from .fsutil import real
     known = {real(Path(entry["path"])) for entry in engine.index.copies.values()}
@@ -391,6 +396,9 @@ def _unsynced(engine) -> List[str]:
         for child in sorted(folder.iterdir()):
             if child.name.startswith("."):
                 continue
+            backup = KIRO_BACKUP.fullmatch(child.name)
+            if backup and "kiro" in machine.apps and folder == machine.app_homes["kiro"] / "agents" and real(folder / backup.group(1)) in known:
+                continue  # Kiro's backup of a copy this tool wrote.
             files = [child] if child.is_file() else [p for p in child.rglob("*") if p.is_file()]
             if not any(real(p) in known for p in files):
                 found.append(str(child))

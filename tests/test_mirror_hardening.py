@@ -183,7 +183,7 @@ class RenderingTests(unittest.TestCase):
             "codex": 'name = "reviewer"\ndescription = "Review a change"\nsandbox_mode = "read-only"\ndeveloper_instructions = \'\'\'\nLook at the change.\n\'\'\'\n',
             "antigravity": "---\nname: reviewer\ndescription: Review a change\nsubagent: true\nmainAgent: false\ntools: [view_file, read_file, grep_search]\n---\nLook at the change.\n",
             "cursor": "---\nname: reviewer\ndescription: Review a change\nreadonly: true\n---\nLook at the change.\n",
-            "kiro": '{\n  "name": "reviewer",\n  "description": "Review a change",\n  "prompt": "Look at the change.\\n",\n  "tools": [\n    "read"\n  ]\n}\n',
+            "kiro": '{\n  "name": "reviewer",\n  "description": "Review a change",\n  "prompt": "Look at the change.\\n",\n  "tools": [\n    "read"\n  ],\n  "permissions": {\n    "rules": []\n  }\n}\n',
         },
     }
 
