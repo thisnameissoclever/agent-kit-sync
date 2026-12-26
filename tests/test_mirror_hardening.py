@@ -1039,6 +1039,62 @@ class PrePushTests(HardCase):
         self.assertEqual(self.head(), head, "pushed without the hook")
         self.assertIn("applies only to the checkout", self.messages(engine))
 
+    def pushed_options(self, machine):
+        seen, real = [], mirrors.push
+
+        def push(root, commit, primary, options=()):
+            seen.append(list(options))
+            return real(root, commit, primary, options)
+
+        with mock.patch.object(mirrors, "push", push):
+            engine, _report = self.sync(machine)
+        self.clean(engine)
+        return seen
+
+    def test_a_relative_hooks_path_the_worktree_reads_itself_is_not_passed_on(self):
+        machine, repo = self.setup_mirror()
+        self.committed_hook(repo)
+        git(repo, "config", "core.hooksPath", ".githooks")
+        self.assertEqual(self.pushed_options(machine), [[]])
+        self.assertTrue((repo / ".git" / "hook-ran").is_file())
+
+    def test_an_included_hooks_path_the_worktree_does_not_see_is_passed_on(self):
+        machine, repo = self.setup_mirror()
+        self.committed_hook(repo)
+        self.include(repo, "onbranch:main", ".githooks")
+        options, = self.pushed_options(machine)
+        self.assertEqual(options[0], "-c")
+        self.assertTrue(options[1].startswith("core.hooksPath="))
+        self.assertTrue((repo / ".git" / "hook-ran").is_file())
+
+    def test_on_windows_a_folder_holding_only_pre_push_exe_is_a_hook(self):
+        machine, repo = self.setup_mirror()
+        folder = repo / ".local-hooks"
+        folder.mkdir()
+        (folder / ".gitignore").write_bytes(b"*")
+        (folder / "pre-push.exe").write_bytes(b"a stand-in, never launched")
+        git(repo, "config", "core.hooksPath", ".local-hooks")
+        push = mirrors.mirror_push
+        for windows in (True, False):
+            with self.subTest(windows=windows), machine.env(), mock.patch.object(push, "_windows", return_value=windows):
+                self.assertEqual(push.active_hook(repo), windows)
+                with push.pushing_from(machine.layout, KEY, repo, git(repo, "rev-parse", "HEAD").strip()) as where:
+                    self.assertEqual(push.map_hooks(machine.layout, repo, where), ([], ""))
+                    self.assertEqual((where / ".local-hooks" / "pre-push.exe").is_file(), windows)
+
+    def test_a_hook_reset_for_linked_worktrees_is_left_to_git(self):
+        if mirrors.mirror_push.gitops.out(self.tmp, "version").split()[2].split(".")[:2] < ["2", "54"]:
+            self.skipTest("Git 2.54 or later reads hook.<name>.command")
+        machine, repo = self.setup_mirror()
+        git(repo, "config", "hook.check.command", "false")
+        git(repo, "config", "hook.check.event", "pre-push")
+        extra = self.tmp / "extra.gitconfig"
+        extra.write_bytes(b'[hook "check"]\n\tevent =\n')
+        git(repo, "config", "includeIf.gitdir:**/worktrees/**.path", extra.as_posix())
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertLessEqual(GENERATED, self.files())
+
     def test_a_husky_script_the_new_commit_lacks_stops_the_push(self):
         machine, repo = self.setup_mirror()
         self.publish({".husky/pre-push": self.RECORD})

@@ -31,11 +31,9 @@ def cmd_sync(args, layout: Layout) -> int:
     from .engine import Engine, QUIET_SECONDS
     from .model import ConfigError
     from .notify import notify
-    from .state import LockBusy, clear_uninstall_mark, request_rerun, run_lock, take_rerun, uninstall_mark
-    if not args.background:
-        clear_uninstall_mark(layout)
+    from .state import LockBusy, allow_hook_work, hook_work_blocked, request_rerun, run_lock, take_rerun, uninstall_mark
     mark = uninstall_mark(layout)
-    if args.background and mark:
+    if args.background and hook_work_blocked(layout):
         return 0   # A worker asked for by a hook never installs again after an uninstall.
     if args.background and not retain_worker_lease(layout.root):
         request_rerun(layout)
@@ -53,6 +51,8 @@ def cmd_sync(args, layout: Layout) -> int:
                     if not args.background:
                         say("agent-kit-sync was uninstalled while this sync waited, so it did nothing.")
                     return code
+                if not args.background:
+                    allow_hook_work(layout)
                 for attempt in range(3):
                     take_rerun(layout)
                     code = _one_run(args, layout, engines)
@@ -261,6 +261,9 @@ def cmd_status(args, layout: Layout) -> int:
     from .model import ConfigError, policy_lines
     engine = Engine(layout)
     say(f"agent-kit-sync {VERSION} on {engine.machine.name}; apps: {', '.join(engine.machine.apps) or 'none'}")
+    from .state import HOOKS_BLOCKED_NOTE, hook_work_blocked
+    if hook_work_blocked(layout):
+        say(HOOKS_BLOCKED_NOTE)
     head, unread = None, None
     try:
         head = gitops.head(layout.config) if (layout.config / ".git").exists() else None

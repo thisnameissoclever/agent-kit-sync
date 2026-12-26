@@ -93,12 +93,12 @@ def retain_worker_lease(root):
 
 def start(argv, root):
     from .paths import Layout
-    from .state import request_rerun, uninstall_mark
+    from .state import hook_work_blocked, request_rerun
     layout = Layout(Path(root))
     if os.environ.get("AGENT_KIT_SYNC_TEST") == "1" or os.environ.get("AGENT_KIT_SYNC_NO_BACKGROUND"):
         return False
-    if uninstall_mark(layout):
-        return False  # An app session can still hold a removed hook. Only a person installs again.
+    if hook_work_blocked(layout):
+        return False  # An app session can still hold a removed hook. Only a command that installs ends this.
     request_rerun(layout)
     lease = reserve(root)
     if lease is None:

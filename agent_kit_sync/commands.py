@@ -99,9 +99,6 @@ def ensure_tool(layout: Layout, tool_url: Optional[str]) -> str:
 
 def cmd_setup(args, layout: Layout) -> int:
     from . import setup as setup_steps
-    from .state import clear_uninstall_mark
-    if args.step in ("init", "apply", "register"):
-        clear_uninstall_mark(layout)
     return setup_steps.run(args, layout)
 
 
@@ -443,6 +440,9 @@ def cmd_doctor(args, layout: Layout) -> int:
     problems = []
     notes = []
     machine = load_machine(layout)
+    from .state import HOOKS_BLOCKED_NOTE, hook_work_blocked
+    if hook_work_blocked(layout):
+        notes.append(HOOKS_BLOCKED_NOTE)
     if shutil.which("git") is None:
         problems.append("Git is not on the command path.")
     for folder in machine.defaulted:
@@ -772,6 +772,8 @@ def cmd_repair(args, layout: Layout) -> int:
     atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"))
     write_launcher(layout)
     machine = load_machine(layout)
+    from .state import allow_hook_work
+    allow_hook_work(layout)
     from . import mirrors
     mirrors.unblock(layout)   # A refused push is tried again at the next sync.
     hooks = Index(layout).hooks
@@ -946,6 +948,8 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.restoring = True
             from .plan import Plan
             plan = Plan()
+            from .state import mark_uninstalled, take_rerun
+            mark_uninstalled(layout)   # Before the first removal: one that fails part way must not be undone by a hook.
             engine.index.hooks = []
             engine._write_copies(plan)
             engine._write_sections(plan)
@@ -963,8 +967,6 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine.write_antigravity_plugin(plan, everything_removed=True)
             from .setup import restore_registrations
             restore_registrations(layout)
-            from .state import mark_uninstalled, take_rerun
-            mark_uninstalled(layout)
             take_rerun(layout)   # Last: no request made before now may start another install.
     except LockBusy:
         say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
@@ -1598,8 +1600,6 @@ def cmd_vault(args, layout: Layout) -> int:
 def cmd_update(args, layout: Layout) -> int:
     from .model import load_machine
     from .selfupdate import update
-    from .state import clear_uninstall_mark
-    clear_uninstall_mark(layout)
     policy = "apply" if args.apply else load_machine(layout).policy.get("tool_updates", "apply")
     outcome, detail = update(layout, policy)
     say(f"Tool update: {outcome} {detail}".strip())

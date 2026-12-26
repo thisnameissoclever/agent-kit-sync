@@ -346,6 +346,10 @@ else:
         fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+HOOKS_BLOCKED_NOTE = ("agent-kit-sync was uninstalled from this machine, so what app and checkout hooks start does nothing. "
+                      "Run agent-kit-sync sync to end this.")
+
+
 def uninstall_mark(layout: Layout) -> bytes:
     """Changes with every uninstall. A sync that began before one must not install anything again."""
     try:
@@ -355,13 +359,19 @@ def uninstall_mark(layout: Layout) -> bytes:
 
 
 def mark_uninstalled(layout: Layout) -> None:
+    """Block what hooks start, then change the mark. The mark is never removed, so an older sync cannot miss it."""
     layout.state.mkdir(parents=True, exist_ok=True)
+    (layout.state / "hooks-blocked").write_bytes(b"1")
     (layout.state / "uninstalled").write_bytes(new_id().encode("ascii"))
 
 
-def clear_uninstall_mark(layout: Layout) -> None:
-    """A person asked for a sync, setup, or update, so this tool may install again."""
-    (layout.state / "uninstalled").unlink(missing_ok=True)
+def hook_work_blocked(layout: Layout) -> bool:
+    return (layout.state / "hooks-blocked").exists()
+
+
+def allow_hook_work(layout: Layout) -> None:
+    """A command that installs was run, so hooks may sync again."""
+    (layout.state / "hooks-blocked").unlink(missing_ok=True)
 
 
 def request_rerun(layout: Layout) -> None:

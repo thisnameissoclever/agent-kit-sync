@@ -16,10 +16,10 @@ from test_git_read_failures import during, failing_command
 from test_module_fields import ALL_APPLY, NOTES, PLAIN
 from test_own_edits import APPS, OwnEditCase
 
-from agent_kit_sync import background, cli, commands, placement, processes
+from agent_kit_sync import background, cli, commands, placement, processes, setup
 from agent_kit_sync.engine import Engine
 from agent_kit_sync.paths import Layout
-from agent_kit_sync.state import Held, LockBusy, mark_uninstalled, uninstall_mark
+from agent_kit_sync.state import Held, LockBusy, allow_hook_work, hook_work_blocked, mark_uninstalled, uninstall_mark
 
 SOURCE = "modules/work/skills/notes/SKILL.md"
 
@@ -45,30 +45,67 @@ class AfterUninstallTests(unittest.TestCase):
         with mock.patch.object(background, "retain_worker_lease", return_value=True), mock.patch.object(cli, "_one_run") as ran:
             self.assertEqual(cli.cmd_sync(args, self.layout), 0)
         ran.assert_not_called()
-        self.assertTrue(uninstall_mark(self.layout))
+        self.assertTrue(hook_work_blocked(self.layout))
 
     def test_the_checkout_hook_places_nothing(self):
         with mock.patch.object(placement.project_scope, "identify") as looked:
             placement.place(self.layout, ["0" * 40], str(self.layout.root))
         looked.assert_not_called()
 
-    def test_a_sync_a_person_runs_proceeds_and_lets_hooks_work_again(self):
+    def test_a_sync_without_background_proceeds_and_ends_the_block(self):
         args = SimpleNamespace(background=False, quiet_wait=False, offline=True)
         with mock.patch.object(cli, "_one_run", return_value=0) as ran:
             self.assertEqual(cli.cmd_sync(args, self.layout), 0)
         ran.assert_called_once()
-        self.assertEqual(uninstall_mark(self.layout), b"")
+        self.assertFalse(hook_work_blocked(self.layout))
+        self.assertTrue(uninstall_mark(self.layout), "the mark an older sync compares against was removed")
 
-    def test_setup_and_update_a_person_runs_remove_the_mark(self):
-        with mock.patch("agent_kit_sync.setup.run", return_value=0):
-            commands.cmd_setup(SimpleNamespace(step="check"), self.layout)
-            self.assertTrue(uninstall_mark(self.layout), "a step that only reads removed the mark")
-            commands.cmd_setup(SimpleNamespace(step="apply"), self.layout)
-        self.assertEqual(uninstall_mark(self.layout), b"")
-        mark_uninstalled(self.layout)
-        with mock.patch("agent_kit_sync.selfupdate.update", return_value=("current", "")):
+    def test_a_worker_from_before_the_uninstall_stays_stopped_after_the_block_ends(self):
+        allow_hook_work(self.layout)
+        (self.layout.state / "uninstalled").unlink()   # A machine that was never uninstalled.
+        worker = SimpleNamespace(background=True, quiet_wait=True, offline=True)
+        later = SimpleNamespace(background=False, quiet_wait=False, offline=True)
+
+        def during_the_quiet_wait(layout, seconds):
+            mark_uninstalled(layout)
+            cli.cmd_sync(later, layout)
+            return False
+
+        with mock.patch.object(background, "retain_worker_lease", return_value=True), \
+                mock.patch.object(cli, "_recent_edit", during_the_quiet_wait), mock.patch.object(cli, "_one_run", return_value=0) as ran:
+            self.assertEqual(cli.cmd_sync(worker, self.layout), 0)
+        self.assertEqual(ran.call_count, 1, "the older worker installed again")
+
+    def test_update_leaves_the_block(self):
+        with mock.patch("agent_kit_sync.selfupdate.update", return_value=("updated", "")):
             commands.cmd_update(SimpleNamespace(apply=True), self.layout)
-        self.assertEqual(uninstall_mark(self.layout), b"")
+        self.assertTrue(hook_work_blocked(self.layout))
+
+    def test_only_the_setup_steps_that_install_end_the_block(self):
+        for step in ("check", "scan", "report", "init"):
+            with mock.patch.object(setup, step, return_value=0):
+                commands.cmd_setup(SimpleNamespace(step=step), self.layout)
+            self.assertTrue(hook_work_blocked(self.layout), step)
+        with mock.patch("agent_kit_sync.model.load_machine"), mock.patch("agent_kit_sync.register.register", return_value={}), \
+                mock.patch.object(setup, "_settle_codex", return_value={}), mock.patch.object(setup, "out"):
+            commands.cmd_setup(SimpleNamespace(step="register"), self.layout)
+        self.assertFalse(hook_work_blocked(self.layout))
+        mark_uninstalled(self.layout)
+        answers = self.layout.state / "answers.toml"
+        answers.write_text("", encoding="utf-8")
+        with mock.patch("agent_kit_sync.engine.Engine", side_effect=RuntimeError("installing")), \
+                mock.patch.object(setup, "detect_apps", return_value=[]), self.assertRaisesRegex(RuntimeError, "installing"):
+            commands.cmd_setup(SimpleNamespace(step="apply", answers=str(answers)), self.layout)
+        self.assertFalse(hook_work_blocked(self.layout))
+
+    def test_repair_ends_the_block(self):
+        self.layout.machine_file.parent.mkdir(parents=True, exist_ok=True)
+        self.layout.machine_file.write_text('name = "a"\n', encoding="utf-8")
+        with mock.patch.object(commands, "write_launcher"), mock.patch("agent_kit_sync.model.load_machine"), \
+                mock.patch("agent_kit_sync.register.register", return_value={}), mock.patch("agent_kit_sync.codex_trust.settle", return_value=None), \
+                mock.patch.object(commands, "say"):
+            self.assertEqual(commands.cmd_repair(SimpleNamespace(), self.layout), 0)
+        self.assertFalse(hook_work_blocked(self.layout))
 
 
 class UninstallCase(OwnEditCase):
@@ -221,3 +258,27 @@ class WithoutSyncTests(UninstallCase):
         text = " ".join(subparsers.choices["uninstall"].format_help().split())
         self.assertIn("--without-sync", text)
         self.assertIn("not carried back", text)
+
+
+class BlockedAfterUninstallTests(UninstallCase):
+    def test_status_and_doctor_say_that_hooks_do_nothing(self):
+        a = self.installed()
+        code, out = self.cli(a, "uninstall", "--yes")
+        self.assertEqual(code, 0, out)
+        for command in ("status", "doctor"):
+            _code, out = self.cli(a, command)
+            self.assertEqual(out.count("what app and checkout hooks start does nothing"), 1, out)
+        self.cli(a, "sync")
+        _code, out = self.cli(a, "status")
+        self.assertNotIn("hooks start does nothing", out)
+
+    def test_an_uninstall_that_fails_part_way_leaves_hooks_blocked(self):
+        a = self.installed()
+        with mock.patch("agent_kit_sync.register.unregister", side_effect=RuntimeError("cannot write the settings")):
+            try:
+                code, out = self.cli(a, "uninstall", "--yes", "--without-sync")
+                self.assertNotEqual(code, 0, out)
+            except RuntimeError:
+                pass
+        self.assertTrue(hook_work_blocked(a.layout))
+        self.assertTrue(uninstall_mark(a.layout))

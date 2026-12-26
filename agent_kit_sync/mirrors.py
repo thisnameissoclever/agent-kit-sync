@@ -955,7 +955,8 @@ def _tail(text: str) -> str:
 
 def push(root: Path, commit: str, primary: str, options=()) -> Tuple[str, str]:
     """("pushed" | "behind" | "offline" | "refused", the reason). Never forces and never passes --no-verify. `options`
-    come from `mirror_push.map_hooks`, which has already stopped a push that would leave the checkout's hook out.
+    come from `mirror_push.map_hooks`, which has already stopped a push where the worktree would not run the checkout's
+    hook. It follows Git's own answer in the worktree, so a `hook.<name>.event` reset there leaves that hook out.
 
     After a push that ran out of time, the remote is asked what it holds before anything is decided.
     """

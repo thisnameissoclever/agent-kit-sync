@@ -52,12 +52,22 @@ def _git(root: Path, layout: Layout, *args: str, check: bool = True, timeout: in
     return gitops.run(root, *quiet, *args, check=check, timeout=timeout, strip_config=True)
 
 
+def _windows() -> bool:
+    return os.name == "nt"
+
+
+def _hook_file(folder: Path) -> Path:
+    """The pre-push hook in `folder` as Git picks it, or where it would be. On Windows Git also runs `pre-push.exe`."""
+    names = ("pre-push", "pre-push.exe") if _windows() else ("pre-push",)
+    return next((folder / name for name in names if (folder / name).is_file()), folder / names[0])
+
+
 def _hook_path(root: Path, options=()) -> Path:
     """The pre-push file Git would run for a push from `root` with `options`, whether or not it exists. Git is run as
     the push runs it, and a Git that cannot answer raises, so nothing is pushed."""
     found = gitops.run(root, *options, "rev-parse", "--git-path", "hooks/pre-push", plain=True).stdout.decode("utf-8", "surrogateescape")
     found = found.rstrip("\r\n")
-    return Path(found) if os.path.isabs(found) else Path(root) / found
+    return _hook_file((Path(found) if os.path.isabs(found) else Path(root) / found).parent)
 
 
 def _config(root: Path, *args: str) -> str:
@@ -86,7 +96,7 @@ def active_hook(root: Path, options=()) -> bool:
 
 
 def _runnable(path: Path) -> bool:
-    return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+    return path.is_file() and (_windows() or os.access(path, os.X_OK))
 
 
 def _same(one: Path, other: Path) -> bool:
@@ -124,22 +134,22 @@ def map_hooks(layout: Layout, root: Path, where: Path):
     configured = bool(_config(root, "--get", "core.hooksPath").strip())
     rel = _inside(root, str(folder)) if configured else None
     target = folder if rel is None else where / rel
-    options = ["-c", f"core.hooksPath={target.as_posix()}"] if configured else []
     if rel is not None and wanted:
         if not _git(where, layout, "ls-files", "-z", "--", f":(literal){rel}").stdout:
             why = _copy_hooks(layout, folder, where, rel)
             if why:
-                return options, why
-        if not _runnable(target / "pre-push"):
-            return options, "its pre-push file is not committed, while other files in that folder are"
-    if not wanted:
-        return options, ""
-    meant = target / "pre-push"
-    if not configured and not _same(_hook_path(where), meant):
+                return [], why
+        if not _runnable(_hook_file(target)):
+            return [], "its pre-push file is not committed, while other files in that folder are"
+    # The folder is given with `-c` only when the worktree's own Git would look elsewhere: Git commands that the hook runs
+    # inherit it, in other repositories too.
+    options = []
+    if (configured or wanted) and not _same(_hook_path(where).parent, target):
         options = ["-c", f"core.hooksPath={target.as_posix()}"]
-    there = _hook_path(where, options)
-    if not (_runnable(there) and _same(there, meant)):
-        return options, "Git in the temporary worktree would not find it"
+    if wanted:
+        there = _hook_path(where, options)
+        if not (_runnable(there) and _same(there, _hook_file(target))):
+            return options, "Git in the temporary worktree would not find it"
     return options, ""
 
 
