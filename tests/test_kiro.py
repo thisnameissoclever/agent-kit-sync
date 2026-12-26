@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -160,6 +161,47 @@ class AgentRenderTests(unittest.TestCase):
             kiro_agents.carry_back_agent_kiro(source, old, "{not json", _values())
 
 
+class RestrictionFormTests(unittest.TestCase):
+    """Header forms YAML reads, which must never leave a denied tool in the Kiro agent."""
+
+    DENY = ("Write, Edit, Bash", "Write, Edit, Bash # read only", "[Write, Edit, Bash] # ro", "[Write, Edit, Bash]", '"Write, Edit, Bash"',
+            "'Write, Edit, Bash' # ro", '["Write", "Edit", "Bash"]', "['Write', 'Edit', 'Bash'] # ro", "\n- Write\n- Edit # no edits\n- 'Bash'",
+            "# ro\n  - Write\n  - Edit\n  - Bash", "[Write,\n  Edit,\n  Bash]", "Write, Edit, Bash(git push:*) # ro")
+
+    def test_every_form_of_a_denial_is_read(self):
+        for value in self.DENY:
+            for key in ("disallowedTools", "claude.disallowedTools"):
+                with self.subTest(key=key, value=value):
+                    self.assertEqual(_render(f"{key}: {value}\n")["tools"], ["read", "web", "subagent"])
+
+    def test_every_form_of_a_tool_list_is_read(self):
+        for value in ("Read, Bash # c", "[Read, Bash] # c", '"Read, Bash"', "['Read', \"Bash\"]", "\n- Read\n- Bash # c"):
+            with self.subTest(value=value):
+                self.assertEqual(_render(f"tools: {value}\n")["tools"], ["read", "shell"])
+
+    def test_an_entry_that_is_not_a_tool_name_refuses_the_copy(self):
+        for header in ("disallowedTools: Bash]\n", 'disallowedTools: "Write\n', "disallowedTools: [Bash\n", "disallowedTools: Write Edit\n",
+                       "disallowedTools: >\n  Bash\n", "disallowedTools: {Bash: no}\n", "disallowedTools: *anchor, Bash]\n",
+                       'tools: Read, "Bash\n', '"disallowedTools": Bash\n', "disallowedTools : Bash\n"):
+            with self.subTest(header=header), self.assertRaisesRegex(render.RenderError, "tool|field"):
+                _render(header)
+
+    def test_a_known_tool_without_a_selector_is_still_ignored(self):
+        self.assertEqual(_render("tools: Read, TodoWrite\ndisallowedTools: TodoWrite\n")["tools"], ["read"])
+
+    def test_a_read_only_agent_gets_no_write_or_shell(self):
+        for header in ("permissionMode: plan\n", "permissionMode: 'plan' # safe\n", "claude.permissionMode: plan\n", "readonly: true\n",
+                       "readonly: true # safe\n", "cursor.readonly: true\n"):
+            with self.subTest(header=header):
+                self.assertEqual(_render(header)["tools"], ["read", "web", "subagent"])
+                self.assertEqual(_render(header + "tools: Read, Write, Bash\n")["tools"], ["read"])
+                self.assertEqual(_render(header + 'kiro.tools: ["*", "fs_write", "execute_bash"]\n')["tools"], ["read", "web", "subagent"])
+                plain = kiro_agents.render_plain_agent_kiro(_agent(header))
+                self.assertEqual(json.loads(plain)["tools"], ["read", "web", "subagent"])
+        for header in ("permissionMode: default\n", "readonly: false\n"):
+            self.assertEqual(_render(header)["tools"], ["@builtin"], header)
+
+
 class SteeringTests(unittest.TestCase):
     def test_front_matter_comes_first_and_large_files_are_reported(self):
         with tempfile.TemporaryDirectory(prefix="aks-kiro-rules-") as folder:
@@ -275,6 +317,35 @@ class KiroSyncTests(TwoMachines):
         self.assertFalse(steering.exists())
         self.assertEqual(user_steering.read_text(encoding="utf-8"), "Mine.\n")
         self.assertEqual(sorted(json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]), ["mine"])
+
+    def test_a_local_override_of_a_subagent_reaches_the_kiro_copy(self):
+        _config(self)
+        m1 = self.machine("m1", apps=("kiro",))
+        with m1.env(), contextlib.redirect_stdout(io.StringIO()):
+            commands.write_launcher(m1.layout)
+        m1.sync()
+        agent = m1.path(".kiro", "agents", "helper.json")
+        source = m1.layout.config / "modules" / "writing" / "agents" / "helper.md"
+        before = source.read_bytes()
+        local = m1.path("local.md")
+        for kind, text in (("append", "Only look.\n"), ("prepend", "Be brief.\n"),
+                           ("replace", "---\nname: helper\ndescription: Narrow\ntools: Grep\n---\nSearch only.\n")):
+            with self.subTest(kind=kind):
+                m1.write(local, text)
+                data = m1.machine_data()
+                data["overrides"] = {"writing/helper": {"kind": kind, "file": str(local)}}
+                m1.write_machine(data)
+                engine, report = m1.sync()
+                self.assertEqual(report.errors, [])
+                copy = json.loads(agent.read_text(encoding="utf-8"))
+                self.assertIn(text.splitlines()[-1], copy["prompt"])
+                self.assertEqual(copy["tools"], ["read"])
+        edited = json.dumps(dict(copy, prompt="Do anything.\n"))
+        m1.write(agent, edited)
+        m1.sync()
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(local.read_text(encoding="utf-8"), text)
+        self.assertEqual(agent.read_text(encoding="utf-8"), edited)
 
     def test_sync_and_uninstall_carry_on_past_a_broken_kiro_hooks_file(self):
         self.standard_config()
@@ -732,6 +803,73 @@ class DispatchTests(unittest.TestCase):
         (self.layout.state / "index.json").write_text(json.dumps({"mcp": {"a": {"app": "kiro", "name": "sample.docs-server"}}}), encoding="utf-8")
         self.assertEqual(kiro.tool_name("mcp_sampledocs_server_look_up", state), "mcp__sample.docs-server__look_up")
         self.assertEqual(dispatch.tool_kind("kiro", "mcp_unknown_tool"), "mcp")
+
+
+class FailOpenCommandTests(unittest.TestCase):
+    """The registered command itself, run by the shells that could run it, against a broken or removed kit."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(prefix="aks-kiro-open-")
+        self.addCleanup(folder.cleanup)
+        self.home = Path(folder.name)
+        self.layout = Layout(self.home / "kit")
+        self.layout.root.mkdir()
+        self.template = Path(kiro.__file__).with_name("launcher_template.py")
+
+    def command(self, event, closed=False, python=None):
+        machine = MachineModel(name="box", apps=["kiro"], app_homes={"kiro": self.home / ".kiro"}, python=python or sys.executable, tags=[],
+                               projects=None, worktrees=None, git_identity={}, policy={}, overrides={}, cloud=False)
+        hook = {"name": "h", "events": [event], "on_failure": "closed" if closed else "open"}
+        return register.kiro_commands(self.layout, machine, [hook])[0][event]["command"]
+
+    def codes(self, command):
+        """The exit code under each shell. Kiro CLI starts a hook with Node's shell option: cmd on Windows, sh elsewhere."""
+        shells = {"sh": ["/bin/sh", "-c", command]}
+        if os_name() == "windows":
+            shells = {"cmd": f'{os.environ.get("COMSPEC", "cmd.exe")} /d /s /c "{command}"',
+                      "powershell": ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]}
+        return {name: processes.run(args, input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120).returncode
+                for name, args in shells.items()}
+
+    def broken_tool(self, body):
+        package = self.layout.root / "tool" / "v1" / "agent_kit_sync"
+        package.mkdir(parents=True)
+        (package / "__init__.py").write_text("", encoding="utf-8")
+        (package / "dispatch.py").write_text(body, encoding="utf-8")
+        (self.layout.root / "tool" / "current").write_text("v1", encoding="utf-8")
+
+    def assert_open(self, states):
+        for event in ("session_start", "user_prompt", "pre_tool_use", "post_tool_use", "stop", "pre_compact"):
+            for name, code in self.codes(self.command(event)).items():
+                self.assertEqual(code, 0, (states, event, name))
+
+    def test_a_removed_launcher_blocks_nothing(self):
+        self.assert_open("no launcher")
+        for name, code in self.codes(self.command("pre_tool_use", closed=True)).items():
+            self.assertNotEqual(code, 0, name)
+
+    def test_a_kit_with_no_tool_or_a_crashing_one_blocks_nothing(self):
+        shutil.copyfile(self.template, self.layout.launcher)
+        self.assert_open("no tool")
+        self.broken_tool("raise RuntimeError('broken')\n")
+        self.assert_open("crash")
+
+    def test_a_missing_python_blocks_nothing(self):
+        shutil.copyfile(self.template, self.layout.launcher)
+        for event in ("pre_tool_use", "user_prompt"):
+            for name, code in self.codes(self.command(event, python=str(self.home / "gone" / "python.exe"))).items():
+                self.assertEqual(code, 0, (event, name))
+
+    def test_a_working_dispatchers_exit_code_and_output_still_arrive(self):
+        shutil.copyfile(self.template, self.layout.launcher)
+        self.broken_tool("def main(root, launcher, app, event):\n    print(event)\n    return 2 if event == 'pre_compact' else 0\n")
+        for name, code in self.codes(self.command("pre_compact")).items():
+            self.assertEqual(code, 2 if name != "powershell" else code, name)
+            self.assertNotEqual(code, 0, name)
+        args = self.command("pre_tool_use")
+        shell = f'{os.environ.get("COMSPEC", "cmd.exe")} /d /s /c "{args}"' if os_name() == "windows" else ["/bin/sh", "-c", args]
+        result = processes.run(shell, input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, b"pre_tool_use"))
 
 
 class PlainRenderTests(unittest.TestCase):

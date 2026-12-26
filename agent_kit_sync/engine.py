@@ -23,6 +23,8 @@ from .tree import CommitTree, Tree
 
 DELETION_GUARD = 3
 QUIET_SECONDS = 15
+KIRO_OVERRIDDEN = ("this Kiro agent has a local override on this machine, so an edit of it has no place to go; "
+                   "make the change in the override file or in the module's file")
 STATE_UNREAD = "nothing was committed, merged, installed, or pushed this time"  # When the checkout's state cannot be read.
 
 
@@ -1298,6 +1300,8 @@ class Engine:
             return
         entry = self.index.copies[change.copy_key]
         kind = entry["render_kind"]
+        if kind == "local-agent-kiro":
+            raise render.RenderError(KIRO_OVERRIDDEN)
         if kind.startswith("override-replace-"):
             return  # The edit went to this machine's replacement file; the config repo's version is unchanged.
         if kind.startswith("override-local-"):
@@ -1402,6 +1406,8 @@ class Engine:
         if old_render is None or source is None:
             raise render.RenderError("the copy this edit started from is not on record")
         kind = entry["render_kind"]
+        if kind == "local-agent-kiro":
+            raise render.RenderError(KIRO_OVERRIDDEN)
         if kind.startswith("override-replace-"):
             self._write_override_file(module.name, item.name, "replace", change.new)
             return source  # The config repo's version is unchanged.

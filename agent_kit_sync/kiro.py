@@ -103,6 +103,25 @@ def shell_command(parts: List[str], windows: bool) -> Optional[str]:
     return " ".join(plain)
 
 
+def fail_open(command: str, launcher: Path, event: str, windows: bool) -> str:
+    """`command` for an event that no hook fails closed on, so a removed or broken kit blocks nothing.
+
+    The Kiro editor blocks a tool call or prompt on any exit code but 0, and Python exits 2 for a missing
+    launcher, which Kiro CLI blocks on too. The dispatcher answers with exit code 0, so any other code is a
+    failure to run it. A compaction is the exception: a hook cancels it with exit code 2, so that code alone
+    is kept, and only while the launcher is there. Kiro CLI 3.8.1 starts a hook in cmd on Windows and in sh
+    elsewhere; `cmd /d /c` also gives the same result from PowerShell.
+    """
+    if not windows:
+        if event != "pre_compact":
+            return f"{command} || exit 0"
+        return f"{command}; code=$?; test $code = 2 && test -f {shlex.quote(str(launcher))} && exit 2; exit 0"
+    if event != "pre_compact":
+        return f'cmd /d /c "{command} || exit 0"'
+    path = command.split(" ")[3]   # Python, -I, -S, then the launcher, none of which holds a space.
+    return f'cmd /d /c "{command} & if errorlevel 3 (exit 0) else if errorlevel 2 (if exist {path} (exit 2) else (exit 0)) else exit 0"'
+
+
 def _ours(hook, launcher: Path) -> bool:
     from .register import ours
     if not isinstance(hook, dict) or not str(hook.get("name", "")).startswith(NAME_PREFIX):

@@ -391,10 +391,13 @@ def kiro_commands(layout: Layout, machine: Machine, hooks: List[dict]) -> Tuple[
         # A new prompt is what ends the count of turns a Stop hook asked for.
         events.setdefault("user_prompt", {"matcher": None, "seconds": 0})
     for event, spec in events.items():
-        command = kiro.shell_command(command_parts(layout, machine, "kiro", event), os_name() == "windows")
+        windows = os_name() == "windows"
+        command = kiro.shell_command(command_parts(layout, machine, "kiro", event), windows)
         if command is None:
             unwritable.append(event)
             continue
+        if not spec.get("closed"):
+            command = kiro.fail_open(command, layout.launcher, event, windows)
         commands[event] = {"trigger": APP_EVENTS["kiro"][event], "matcher": spec["matcher"] if event in ("pre_tool_use", "post_tool_use") else None,
                            "command": command, "timeout": max(60, spec.get("seconds", 0) + 5)}
     return commands, unwritable

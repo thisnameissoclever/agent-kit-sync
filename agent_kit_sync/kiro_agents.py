@@ -33,6 +33,14 @@ CATEGORIES = ("read", "write", "shell", "web", "subagent")
 # The JSON keys an edited copy can change and have carried back.
 KEYS = ("name", "description", "prompt", "tools", "model")
 OWN_FIELDS = ("kiro.tools", "kiro.model")
+TOOL_FIELDS = ("claude.tools", "tools", "claude.disallowedTools", "disallowedTools")
+# Claude Code's and Cursor's settings that make a subagent read-only.
+MODE_FIELDS = ("permissionMode", "claude.permissionMode")
+READONLY_FIELDS = ("readonly", "cursor.readonly")
+# One tool name, such as Bash, Bash(git:*), mcp__server__*, @server/tool, or *.
+TOOL_NAME = re.compile(r"(\*|@\*|@?\w[\w.*?/-]*)(\([^()]*(\([^()]*\)[^()]*)*\))?")
+# A restricting field written in a way the header reader would not see, such as with a space before the colon.
+HIDDEN_KEY = re.compile(r"""["']?(\w+\.)?(tools|disallowedTools|permissionMode|readonly)(["']\s*|\s+):""")
 
 
 def _fields(source: str, values: Values) -> Tuple[Dict[str, object], str, int]:
@@ -44,15 +52,20 @@ def _fields(source: str, values: Values) -> Tuple[Dict[str, object], str, int]:
         return fields, render_text(source, values).text, 0
     if any(ONLY_START.match(line) or ONLY_END.match(line) for line in lines[start:end + 1]):
         raise RenderError("a {{kit.only}} block is in the header block; write a field for one app with its name in front, such as kiro.tools")
+    for line in lines[start + 1:end]:
+        if HIDDEN_KEY.match(line):
+            raise RenderError(f"write the field name in {line.strip()!r} plainly, with no quotes and no space before the colon")
     for key, first, after in front_entries(lines, start, end):
         if key.startswith("kiro.") and key not in OWN_FIELDS:
             raise RenderError(f"agent-kit-sync writes only kiro.tools and kiro.model to a Kiro agent, not {key}")
-        if key in ("name", "description", "claude.tools", "tools", "claude.disallowedTools", "disallowedTools") or key in OWN_FIELDS:
+        if key in ("name", "description") or key in TOOL_FIELDS + MODE_FIELDS + READONLY_FIELDS + OWN_FIELDS:
             first_value = substitute(FRONT_KEY.match(lines[first]).group(2), values, header=True).strip()
             more = [substitute(line, values, header=True).rstrip("\r\n") for line in lines[first + 1:after]]
             more = [line for line in more if line.strip() and not line.lstrip().startswith("#")]
             if key.endswith("ools"):
                 fields[key] = _names(first_value, more, key)
+            elif key in MODE_FIELDS + READONLY_FIELDS:
+                fields[key] = _unquoted(_uncommented(first_value)).strip().lower()
             else:
                 fields[key] = _scalar(first_value, more)
     return fields, render_text("".join(lines[end + 1:]), values, end + 1).text, end + 1
@@ -68,17 +81,51 @@ def _scalar(first: str, more: List[str]):
     return yaml_scalar(" ".join([first] + [line.strip() for line in more]).strip())
 
 
+def _uncommented(text: str) -> str:
+    """One line of a header value without a trailing YAML comment. A `#` inside quotes is part of the value."""
+    quote = ""
+    for index, char in enumerate(text):
+        if quote:
+            if char == quote and not (quote == '"' and text[index - 1] == "\\"):
+                quote = ""
+        elif char in "\"'" and (not text[:index].rstrip() or text[:index].rstrip()[-1] in "[,"):
+            quote = char
+        elif char == "#" and (index == 0 or text[index - 1] in " \t"):
+            return text[:index].rstrip()
+    return text.strip()
+
+
+def _unquoted(text: str) -> str:
+    """The value of one quoted YAML scalar, or the text as it is when it is not one."""
+    if re.fullmatch(r"""\"(?:[^\"\\]|\\.)*\"|'(?:[^']|'')*'""", text):
+        return str(yaml_scalar(text))
+    return text
+
+
 def _names(first: str, more: List[str], key: str) -> List[str]:
-    """A list of tool names: `a, b`, `["a", "b"]`, or one `- a` line each."""
-    if more:
+    """A list of tool names, read as YAML reads it: `a, b`, `"a, b"`, `[a, "b"]`, or one `- a` line each.
+
+    Anything that does not come out as tool names refuses the copy, so a denial is never dropped unread.
+    """
+    first = _uncommented(first)
+    # A comma inside parentheses, as in Bash(git add:*, git commit:*), does not separate two names.
+    comma = r",(?![^()]*\))"
+    if first.startswith("["):
+        text = " ".join([first] + [_uncommented(line.strip()) for line in more])
+        if not text.endswith("]"):
+            raise RenderError(f"field {key} opens a [list] without closing it")
+        items = re.split(comma, text[1:-1])
+    elif more:
         if first or not all(line.lstrip().startswith("- ") for line in more):
             raise RenderError(f"field {key} must be a comma-separated list, a [list], or one - item per line")
-        items = [line.lstrip()[2:] for line in more]
+        items = [_uncommented(line.lstrip()[2:].strip()) for line in more]
     else:
-        text = first[1:-1] if first.startswith("[") and first.endswith("]") else first
-        # A comma inside parentheses, as in Bash(git add:*, git commit:*), does not separate two names.
-        items = re.split(r",(?![^()]*\))", text)
-    return [str(yaml_scalar(item)).strip() for item in items if item.strip()]
+        items = re.split(comma, _unquoted(first))
+    names = [_unquoted(item.strip()).strip() for item in items if item.strip()]
+    for name in names:
+        if not TOOL_NAME.fullmatch(name):
+            raise RenderError(f"field {key} holds {name!r}, which is not a tool name")
+    return names
 
 
 def _selector(name: str) -> Optional[str]:
@@ -134,11 +181,19 @@ def _allowed(selector: str, denied: List[str]) -> List[str]:
     return [] if blocked else [selector]
 
 
+def _read_only(fields: Dict[str, object]) -> bool:
+    return (any(fields.get(key) == "plan" for key in MODE_FIELDS)
+            or any(fields.get(key) in ("true", "yes", "on") for key in READONLY_FIELDS))
+
+
 def _tools(fields: Dict[str, object]) -> List[str]:
-    """The agent's tools list, without anything the source denies, also when kiro.tools sets it. A list
+    """The agent's tools list, without anything the source denies, also when kiro.tools sets it. A read-only
+    agent is denied writing and shell commands. A list
     works on both engines, as excludedTools would not."""
     # A scoped rule such as Bash(git:*) cannot be expressed: allowing it maps to nothing, denying it takes the category.
     denied = [d for d in (_selector(name.partition("(")[0]) for name in _disallowed(fields)) if d]
+    if _read_only(fields):
+        denied += ["write", "shell"]
     if "kiro.tools" in fields:
         selectors = list(fields["kiro.tools"])
     else:
@@ -175,8 +230,8 @@ def render_agent_kiro(source: str, values: Values) -> str:
 def render_plain_agent_kiro(markdown: str) -> str:
     """The Kiro agent for a Claude-style subagent file that has no `kiro.` lines and no machine values to fill in.
 
-    Only disallowedTools limits what the agent may do here: permissionMode and readonly have no Kiro form and are
-    not read, so a caller whose source limits an agent that way must say it with disallowedTools.
+    disallowedTools, `permissionMode: plan`, and `readonly: true` limit what the agent may do, and an unreadable
+    tool list raises RenderError.
     """
     return render_agent_kiro(markdown, Values(home="", projects="", worktrees="", module="", app="kiro", os="", cli="", hooks={}))
 
@@ -219,7 +274,7 @@ def carry_back_agent_kiro(source: str, old_render: str, edited: str, values: Val
                 raise RenderError("the Kiro field tools must be a list of names")
             fields = _fields(source, values)[0]
             if _tools(dict(fields, **{"kiro.tools": value})) != value:
-                raise RenderError("the edit adds a tool that disallowedTools denies; make this change in the module's file")
+                raise RenderError("the edit adds a tool that disallowedTools or a read-only setting denies; make this change in the module's file")
             line = f"{source_key}: {json.dumps(value)}\n"
         elif isinstance(value, str) and "\n" not in value:
             line = f"{source_key}: {yaml_quote(value)}\n"

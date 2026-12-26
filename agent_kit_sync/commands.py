@@ -607,7 +607,7 @@ def _kiro_dropped_tools(layout: Layout, machine, index) -> List[str]:
     except Exception as error:  # noqa: BLE001 - doctor reports the config repo's problems elsewhere.
         return [f"Kiro agents' tools were not checked: {error}"]
     for entry in index.copies.values():
-        if entry.get("render_kind") != "agent-kiro":
+        if entry.get("render_kind") not in ("agent-kiro", "local-agent-kiro"):
             continue
         module = modules.get(entry["item_key"].split("/", 1)[0])
         if module is None:
@@ -1047,7 +1047,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
     except LockBusy:
         say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
         return 1
-    # Entries left in Kiro's file run the kit folder's launcher, so deleting the folder first would make each of them block.
+    # Entries left in Kiro's file run the kit folder's launcher, so deleting the folder first would make an entry for a hook that fails closed block.
     later = "" if kiro_problems else "; delete it yourself when you no longer need its backups and logs"
     say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place{later}. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
     from .placement import left_behind
@@ -1064,7 +1064,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
     for problem in restore_problems:
         say(problem)
     for problem in kiro_problems:
-        say(f"agent-kit-sync's entries are still in Kiro's hooks file. Remove them before you delete the kit folder, or Kiro blocks every prompt and tool call: {problem}")
+        say(f"agent-kit-sync's entries are still in Kiro's hooks file. Remove them before you delete the kit folder, or Kiro blocks what a hook set to fail closed guards: {problem}")
     return 1 if kiro_problems or restore_problems else 0
 
 

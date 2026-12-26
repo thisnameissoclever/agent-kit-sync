@@ -802,7 +802,7 @@ class Planner:
             if app == "codex":
                 data, kind = render.render_agent_codex(source, values), "agent-codex"
             elif app == "kiro":
-                data, kind = kiro_agents.render_agent_kiro(source, values), "agent-kiro"
+                data, kind = self._kiro_agent(module, item, source, values)
             else:
                 data, kind = render.render_agent_md(source, app, values).text, "agent-md"
             if app not in ("codex", "kiro"):
@@ -813,6 +813,18 @@ class Planner:
                 key=(project_key(root, dest, item.key, rel) if root is not None else f"{app}|{item.key}|{rel}"), app=app, module=module.name, item=item.name, kind="agent",
                 project_root=root, main_root=self._main_of(root), path=dest, source_rel=rel, data=data.encode("utf-8"), executable=False, render_kind=kind, code=has_hooks, local=module.local,
             ))
+
+    def _kiro_agent(self, module: Module, item: Item, source: str, values: render.Values) -> Tuple[str, str]:
+        """(Kiro's JSON, its render kind). A local override changes the Markdown first, because the copy is not Markdown."""
+        prepend, append, replace = self._local_text(module.name, item.name)
+        if replace is None and prepend is None and append is None:
+            return kiro_agents.render_agent_kiro(source, values), "agent-kiro"
+        if replace is not None:
+            source = replace.decode("utf-8")
+        else:
+            from .sections import wrap_local
+            source = wrap_local(source, prepend, append)
+        return kiro_agents.render_agent_kiro(source, values), "local-agent-kiro"
 
     def _hook_args(self, module: Module, item: Item) -> List[str]:
         """The hook's args with this machine's values; {{kit.app}} is filled in when the hook runs."""
