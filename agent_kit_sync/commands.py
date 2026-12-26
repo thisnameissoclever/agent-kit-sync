@@ -81,7 +81,7 @@ def ensure_tool(layout: Layout, tool_url: Optional[str]) -> str:
         upstream = tool_url
         if upstream is None and gitops.has_remote(here):
             upstream = gitops.remote_url(here)
-        gitops.run(None, "clone", "-q", "--bare", source, str(layout.tool_repo), timeout=gitops.NETWORK_TIMEOUT)
+        gitops.run(None, "clone", "-q", "--bare", source, str(layout.tool_repo), timeout=gitops.TOOL_CLONE_TIMEOUT)
         if upstream:
             gitops.run(layout.tool_repo, "remote", "set-url", "origin", upstream)
     # A failed read raises here, before a version is installed, instead of falling back to HEAD.

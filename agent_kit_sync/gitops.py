@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 NETWORK_TIMEOUT = 60
+# The limit catches a stall; a first read of many small files from a busy hard disk can take minutes.
+TOOL_CLONE_TIMEOUT = 300
 LOCAL_TIMEOUT = 30
 
 
