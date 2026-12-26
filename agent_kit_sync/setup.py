@@ -19,11 +19,12 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List
+from typing import Dict, List, Optional
 
 from . import VERSION, gitops, toml
 from .fsutil import atomic_write, read_or_none
-from .paths import APPS, Layout, detect_apps, os_name
+from .dispatch import APP_EVENTS
+from .paths import APPS, Layout, default_app_home, detect_apps, os_name
 
 re_network = re.compile(r"^(?:https?://|ssh://|git://|[\w.-]+@[\w.-]+:)")
 SKIP_FOLDERS = {"node_modules", ".git", "Library", "AppData", ".Trash", ".cache", "Applications", "Pictures", "Music", "Movies"}
@@ -146,7 +147,7 @@ def scan_machine() -> dict:
         agents = (home / "config" / "agents") if app == "antigravity" else (home / "agents")
         if agents.is_dir():
             for child in sorted(agents.iterdir()):
-                if child.suffix in (".md", ".toml") and child.is_file():
+                if child.suffix in ((".json", ".md") if app == "kiro" else (".md", ".toml")) and child.is_file():
                     found["agents"].append({"app": app, "name": child.stem, "path": str(child)})
         if app == "antigravity":
             path = home / "config" / "hooks.json"
@@ -166,6 +167,18 @@ def scan_machine() -> dict:
                                     found["hooks"].append({"app": app, "file": str(path), "event": event, "matcher": item.get("matcher"), "command": handler.get("command"), "args": handler.get("args"), "timeout": handler.get("timeout"), "name": hook_name, "position": idx})
                         else:
                             found["hooks"].append({"app": app, "file": str(path), "event": event, "matcher": None, "command": item.get("command"), "args": item.get("args"), "timeout": item.get("timeout"), "name": hook_name, "position": idx})
+        elif app == "kiro":
+            for path in sorted((home / "hooks").glob("*.json")):
+                listed = read_json(path).get("hooks")
+                for position, item in enumerate(listed if isinstance(listed, list) else []):
+                    action = item.get("action") if isinstance(item, dict) else None
+                    if isinstance(action, dict) and action.get("type") == "command":
+                        found["hooks"].append({"app": app, "file": str(path), "event": item.get("trigger"), "matcher": item.get("matcher"), "command": action.get("command"), "args": None, "timeout": item.get("timeout"), "name": item.get("name"), "position": position})
+            for path in sorted((home / "steering").glob("*.md")):
+                if not path.name.startswith("agent-kit-sync--") and path.is_file():
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    headings = [m.group(2) for m in re.finditer(r"^(#{1,3})\s+(.*?)\s*$", text, re.M)]
+                    found["instructions"].append({"app": app, "path": str(path), "bytes": len(text.encode("utf-8")), "headings": headings})
         else:
             for settings_name in ("settings.json", "hooks.json"):
                 path = home / settings_name
@@ -339,17 +352,33 @@ def apply(args, layout: Layout) -> int:
     engine.replace_existing = set(answers.get("replace_existing", []))
     result = engine.run()  # The run uses the network only when the checkout has a remote.
     write_launcher(layout)
-    changed = register(layout, engine.machine, engine.index.hooks)
+    kiro_problems: List[str] = []
+    changed = register(layout, engine.machine, engine.index.hooks, kiro_problems)
     # Only now that the dispatcher runs the adopted hooks, remove their old registrations.
     installed_scripts = {Path(h["path"]).name for h in engine.index.hooks}
-    wanted = [e for e in answers.get("remove_registrations", []) if any(name in str(e.get("command", "")) for name in installed_scripts)]
+    wanted = [e for e in answers.get("remove_registrations", []) if any(name in str(e.get("command", "")) for name in installed_scripts)
+              and not _kiro_still_needs(e, engine.machine, engine.index.hooks, bool(kiro_problems))]
     skipped = [e for e in answers.get("remove_registrations", []) if e not in wanted]
     removed = remove_registrations(layout, wanted)
     # Approve last: removing a registration can move the dispatcher's group, and Codex keys each approval by position.
     codex_trust = _settle_codex(layout, engine.machine, engine.index.hooks, changed)
-    out({"installed": len(result.installed), "held": result.held, "errors": result.errors, "registered": changed, "removed_registrations": removed, "codex_approval": codex_trust,
+    out({"installed": len(result.installed), "held": result.held, "errors": result.errors, "registered": changed, "kiro_hooks_errors": kiro_problems, "removed_registrations": removed, "codex_approval": codex_trust,
          "kept_registrations": [e.get("command") for e in skipped], "pushed": result.pushed})
-    return 1 if result.errors else 0
+    return 1 if result.errors or kiro_problems else 0
+
+
+def _kiro_still_needs(entry: dict, machine, hooks: List[dict], failed: bool) -> bool:
+    """True for a registration in one of Kiro's hooks files that nothing replaces: Kiro's registration
+    failed or is incomplete, or the dispatcher does not run that script in Kiro at that event."""
+    home = machine.app_homes.get("kiro") or default_app_home("kiro")
+    folder = os.path.normcase(os.path.abspath(Path(str(entry.get("file", ""))).parent))
+    if folder != os.path.normcase(os.path.abspath(home / "hooks")):
+        return False
+    if failed or "kiro" not in machine.apps:
+        return True
+    events = [event for event, trigger in APP_EVENTS["kiro"].items() if trigger == entry.get("event")]
+    return not any(Path(h["path"]).name in str(entry.get("command", "")) and (not h.get("apps") or "kiro" in h["apps"])
+                   and set(events) & set(h.get("events", [])) for h in hooks)
 
 
 def _settle_codex(layout: Layout, machine, hooks: List[dict], changed: Dict[str, bool]) -> Dict[str, object]:
@@ -381,7 +410,18 @@ def remove_registrations(layout: Layout, entries: List[dict]) -> List[str]:
         previous = json.loads(record.read_text(encoding="utf-8")) if record.exists() else []
         previous += [{"file": str(path), "event": e["event"], "command": e["command"]} for e in wanted]
         data = json.loads(raw.decode("utf-8"))
-        if isinstance(data, dict) and isinstance(data.get("hooks"), dict):
+        if isinstance(data, dict) and isinstance(data.get("hooks"), list):
+            # A Kiro hooks file: {"version": "v1", "hooks": [{"trigger": ..., "action": {"command": ...}}]}.
+            kept_list = []
+            for item in data["hooks"]:
+                action = item.get("action") if isinstance(item, dict) else None
+                match = next((e for e in wanted if isinstance(action, dict) and item.get("trigger") == e["event"] and str(action.get("command")) == e["command"]), None)
+                if match:
+                    removed.append(f"{match['event']}: {match['command']}")
+                else:
+                    kept_list.append(item)
+            data["hooks"] = kept_list
+        elif isinstance(data, dict) and isinstance(data.get("hooks"), dict):
             hooks = data["hooks"]
             for entry in wanted:
                 groups = hooks.get(entry["event"], [])
@@ -441,19 +481,34 @@ def _private(path: Path) -> None:
         pass
 
 
-def restore_registrations(layout: Layout) -> List[str]:
-    """Put back the hook entries setup removed, from the saved backup of each file."""
+def restore_registrations(layout: Layout, problems: Optional[List[str]] = None) -> List[str]:
+    """Put back the hook entries setup removed, from the saved backup of each file. A file that cannot
+    be read is named in `problems`, when the caller gives the list, and its entries stay recorded."""
     record = layout.state / "backups" / "registrations" / "removed.json"
     if not record.exists():
         return []
-    restored = []
+    restored, left = [], []
     for entry in json.loads(record.read_text(encoding="utf-8")):
         path = Path(entry["file"])
         backup = layout.state / "backups" / "registrations" / (path.parent.name + "-" + path.name)
         original = read_json(backup)
         raw = read_or_none(path)
-        data = json.loads(raw.decode("utf-8")) if raw else {}
-        if isinstance(original.get("hooks"), dict):
+        try:
+            data = json.loads(raw.decode("utf-8")) if raw else {}
+        except ValueError as error:
+            if problems is None:
+                raise
+            problems.append(f"{path} is not valid JSON, so a hook entry setup removed from it was not put back: {error}")
+            left.append(entry)
+            continue
+        if isinstance(original.get("hooks"), list):
+            item = next((h for h in original["hooks"] if isinstance(h, dict) and h.get("trigger") == entry["event"] and str((h.get("action") or {}).get("command")) == entry["command"]), None)
+            listed = data.setdefault("hooks", [])
+            data.setdefault("version", "v1")
+            if item is None or item in listed:
+                continue
+            listed.append(item)
+        elif isinstance(original.get("hooks"), dict):
             group = next((g for g in (original.get("hooks") or {}).get(entry["event"], []) for h in g.get("hooks", []) if str(h.get("command")) == entry["command"]), None)
             if group is None:
                 continue
@@ -493,7 +548,10 @@ def restore_registrations(layout: Layout) -> List[str]:
         text = raw.decode("utf-8") if raw else ""
         atomic_write(path, (json.dumps(data, indent=json_indent(text), ensure_ascii=False) + ("\n" if text.endswith("\n") or not text else "")).encode("utf-8"))
         restored.append(entry["command"])
-    record.unlink()
+    if left:
+        atomic_write(record, json.dumps(left, indent=2).encode("utf-8"))
+    else:
+        record.unlink()
     return restored
 
 
@@ -503,6 +561,7 @@ def register_step(args, layout: Layout) -> int:
     from .state import Index
     machine = load_machine(layout)
     hooks = Index(layout).hooks
-    changed = register(layout, machine, hooks)
-    out({"registered": changed, "codex_approval": _settle_codex(layout, machine, hooks, changed)})
-    return 0
+    kiro_problems: List[str] = []
+    changed = register(layout, machine, hooks, kiro_problems)
+    out({"registered": changed, "kiro_hooks_errors": kiro_problems, "codex_approval": _settle_codex(layout, machine, hooks, changed)})
+    return 1 if kiro_problems else 0

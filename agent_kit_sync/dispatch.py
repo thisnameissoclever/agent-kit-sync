@@ -20,6 +20,9 @@ APP_EVENTS = {
               "stop": "Stop", "subagent_start": "SubagentStart", "subagent_stop": "SubagentStop", "pre_compact": "PreCompact", "session_end": "SessionEnd"},
     "antigravity": {"session_start": "SessionStart", "user_prompt": "PreInvocation", "pre_tool_use": "PreToolUse", "post_tool_use": "PostToolUse",
                     "stop": "Stop"},
+    # Kiro has no child-agent start event.
+    "kiro": {"session_start": "SessionStart", "user_prompt": "UserPromptSubmit", "pre_tool_use": "PreToolUse", "post_tool_use": "PostToolUse",
+             "stop": "Stop", "subagent_stop": "SubagentStop", "pre_compact": "PreCompact", "session_end": "SessionEnd"},
 }
 # Each app's tool names, by the tool's own names.
 APP_TOOLS = {
@@ -32,6 +35,9 @@ APP_TOOLS = {
                     "search": ["grep_search", "find_by_name", "list_dir"],
                     "web": ["search_web", "read_url_content"],
                     "task": ["invoke_subagent"], "mcp": ["call_mcp_tool", "mcp_.*"]},
+    "kiro": {"shell": ["execute_bash", "execute_pwsh", "control_bash_process", "control_pwsh_process"], "read": ["read_file", "list_directory"], "write": ["fs_write"],
+             "edit": ["str_replace", "fs_append", "delete_file", "code", "semantic_rename", "smart_relocate"], "search": ["grep_search", "file_search"],
+             "web": ["web_fetch", "remote_web_search"], "task": ["invoke_sub_agent"], "mcp": ["mcp_.*"]},
 }
 # Cursor runs Claude Code's entries and tests each matcher as a regular expression against its own
 # tool names, so a Claude Code matcher also lists these. Cursor reports every file edit as Write, and
@@ -42,12 +48,13 @@ WRITE_TOOLS = {
     "claude": ["Write", "Edit", "MultiEdit", "NotebookEdit"],
     "codex": ["apply_patch"],
     "antigravity": ["write_file", "write_to_file", "edit_file", "replace_file_content", "multi_replace_file_content"],
+    "kiro": ["fs_write", "fs_append", "str_replace", "delete_file", "semantic_rename", "smart_relocate"],
 }
 CLAUDE_MIN_ON_FAILURE = (2, 1, 295)
 
 
 def tool_kind(app: str, name: str) -> str:
-    if name.startswith(("mcp__", "MCP:")) or (app == "antigravity" and (name == "call_mcp_tool" or name.startswith("mcp_"))):
+    if name.startswith(("mcp__", "MCP:")) or (app == "antigravity" and (name == "call_mcp_tool" or name.startswith("mcp_"))) or (app == "kiro" and name.startswith("mcp_")):
         return "mcp"
     for kind, names in APP_TOOLS.get(app, {}).items():
         if name in names:
@@ -59,7 +66,9 @@ def tool_kind(app: str, name: str) -> str:
 
 def _resolved_tool_kind(app: str, calling: str, tool_name: str) -> str:
     """Resolve tool kind after to_claude() translation, falling back to Antigravity's native names."""
-    kind = tool_kind("claude" if calling == "antigravity" else app, tool_name)
+    kind = tool_kind("claude" if calling in ("antigravity", "kiro") else app, tool_name)
+    if calling == "kiro" and kind == tool_name.lower():
+        kind = tool_kind("kiro", tool_name)
     if calling == "antigravity" and kind == tool_name.lower():
         kind = tool_kind("antigravity", tool_name)
     return kind
@@ -69,6 +78,8 @@ def _exclusion_kind(app: str, calling: str, raw: dict, translated: dict, transla
     """Return a kind only for an exact native name and a successful translation."""
     if not translation_ok:
         return None
+    if calling == "kiro":
+        return None  # Kiro does not document its tools' argument names, so no call is known to be safe to skip.
     if calling == "antigravity":
         call = raw.get("toolCall")
         if not isinstance(call, dict) or not isinstance(call.get("args"), dict):
@@ -527,6 +538,21 @@ def cursor_fallback(event: str, combined: Combined) -> bytes:
 
 
 def main(layout_root, launcher, app: str, event: str) -> int:
+    if app == "kiro":
+        # Kiro shows nothing for a dispatcher that crashed, so it is logged. At a stop, Kiro starts
+        # another turn when a hook exits with 1, so a crash there exits 0 to avoid a loop.
+        try:
+            return _run(layout_root, launcher, app, event)
+        except Exception as error:  # noqa: BLE001
+            from . import kiro
+            message = f"the {event} dispatch failed: {error}"
+            sys.stderr.write(f"agent-kit-sync: {message}\n")
+            kiro.log(str(layout_root), [message])
+            return 0 if event in ("stop", "subagent_stop") else 1
+    return _run(layout_root, launcher, app, event)
+
+
+def _run(layout_root, launcher, app: str, event: str) -> int:
     layout_root = str(layout_root)
     raw = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
     try:
@@ -579,6 +605,17 @@ def main(layout_root, launcher, app: str, event: str) -> int:
                 antigravity.remove_old(state)
             except Exception:
                 pass
+    elif calling == "kiro":
+        from . import kiro
+        try:
+            payload = kiro.to_claude(event, raw_payload, state)
+        except Exception:
+            translation_ok = False
+            payload = dict(raw_payload)
+        if event == "session_start":
+            kiro.remove_old(state)
+        elif event == "user_prompt":
+            kiro.note_prompt(state, raw_payload)
     try:
         with open(os.path.join(state, "index.json"), encoding="utf-8") as handle:
             index = json.load(handle)
@@ -591,6 +628,8 @@ def main(layout_root, launcher, app: str, event: str) -> int:
             hooks = []
         elif event == "stop" and not antigravity.allow_stop_hooks(raw_payload):
             hooks = []
+    elif calling == "kiro" and event == "stop" and not kiro.allow_stop_hooks(state, raw_payload):
+        hooks = []
     if event in ("pre_tool_use", "post_tool_use") and hooks:
         kind = _resolved_tool_kind(app, calling, str(payload.get("tool_name", "")))
         hooks = [h for h in hooks if not h.get("tools") or kind in h["tools"]]
@@ -613,6 +652,8 @@ def main(layout_root, launcher, app: str, event: str) -> int:
                 payload = antigravity.with_transcripts(payload, state, event)
             except Exception:
                 payload = without_transcripts(payload)
+        raw = json.dumps(payload).encode("utf-8")
+    elif calling == "kiro":
         raw = json.dumps(payload).encode("utf-8")
     selection = None
     if event in ("session_start", "subagent_start") and any(isinstance(e, dict) and e.get("scoped") for e in index.get("copies", {}).values()):
@@ -639,6 +680,8 @@ def main(layout_root, launcher, app: str, event: str) -> int:
     deliver_alerts = event in ("session_start", "user_prompt", "pre_tool_use", "post_tool_use", "stop") and not (calling == "cursor" and event == "stop")
     if calling == "antigravity":
         deliver_alerts = (event == "session_start") or (event == "user_prompt" and run_user_prompt)
+    elif calling == "kiro":
+        deliver_alerts = event in ("session_start", "user_prompt")   # The events whose output reaches the session.
     if session and deliver_alerts:
         fresh = unseen_alerts(state, session)
     cursor_ask_is_deny = calling == "cursor" or (app == "claude" and os.path.isdir(os.path.join(os.path.expanduser("~"), ".cursor")))
@@ -649,18 +692,23 @@ def main(layout_root, launcher, app: str, event: str) -> int:
         try:
             hook_length = context_length(results)
             # Account for separators between hook contexts and the scoped text.
-            budget = startup_sections.INLINE_LIMIT - startup_sections.MARGIN - hook_length - 2 * len(results)
+            limit, margin = startup_sections.INLINE_LIMIT, startup_sections.MARGIN
+            if calling == "kiro":
+                from .kiro import CONTEXT_LIMIT as limit, CONTEXT_MARGIN as margin
+            budget = limit - margin - hook_length - 2 * len(results)
+            if calling == "kiro":
+                budget -= sum(len(line) + 2 for line in alert_lines(event, fresh)[0])   # They go ahead of this text.
             scoped = startup_sections.render(selection, budget)
             scoped_length = len(scoped.encode("utf-16-le", "surrogatepass")) // 2
             scoped_first = bool(scoped) and scoped_length > budget
         except Exception as error:
             startup_sections.record_failure(state, error)
     # Cursor and Antigravity get every answer through emit(), so stdout() reads one shape, not exit code 2 or plain text.
-    passed = None if calling in ("cursor", "antigravity") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped, scoped_first)
+    passed = None if calling in ("cursor", "antigravity", "kiro") else pass_through(app, event, results, fresh, cursor_ask_is_deny, scoped, scoped_first)
     if passed is None:
         combined = combine(app, event, results, bool(scoped))
         user, context = alert_lines(event, fresh)
-        combined.user += user
+        combined.user = user + combined.user if calling == "kiro" else combined.user + user
         scoped_context = [scoped] if scoped else []
         combined.context = (scoped_context + combined.context if scoped_first else combined.context + scoped_context) + context
         delivered = fresh
@@ -668,7 +716,7 @@ def main(layout_root, launcher, app: str, event: str) -> int:
     want_sync = event == "session_start"
     if event == "post_tool_use":
         tool_name = str(payload.get("tool_name", ""))
-        if tool_name in WRITE_TOOLS.get(app, []) or (calling == "antigravity" and tool_name in WRITE_TOOLS["claude"]):
+        if tool_name in WRITE_TOOLS.get(app, []) or (calling == "antigravity" and tool_name in WRITE_TOOLS["claude"]) or (calling == "kiro" and raw_payload.get("tool_name") in WRITE_TOOLS["kiro"]):
             want_sync = True
     if event == "stop" and copies_changed(index):
         want_sync = True
@@ -677,7 +725,14 @@ def main(layout_root, launcher, app: str, event: str) -> int:
             detach([sys.executable, "-I", "-S", str(launcher), "sync", "--background", "--quiet-wait" if event == "post_tool_use" else "--now"], layout_root)
         except OSError as error:
             sys.stderr.write(f"agent-kit-sync could not start its background worker: {error}\n")
-    if passed is None:
+    if calling == "kiro":
+        code, out, err = kiro.answer(event, combined, raw_payload, state)
+        if not kiro.carries_lines(event, combined):
+            delivered = []   # Alerts wait for an answer that carries them.
+            dropped = combined.user[len(user):]
+            if dropped:
+                kiro.log(layout_root, [f"{event}: {line}" for line in dropped])
+    elif passed is None:
         code, out = emit(app, event, combined, payload, cursor_ask_is_deny)
         # A lone native hook that succeeded keeps its own error text even when its answer is combined.
         lone = results[0] if len(results) == 1 else None

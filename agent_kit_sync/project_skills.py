@@ -17,10 +17,11 @@ from . import fsutil, gitops, project_scope
 _ORIGIN = re.compile(r"^(?:https://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?$", re.IGNORECASE | re.ASCII)
 _REPOSITORY = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 # The project folder each app reads subagents from, and the file type it loads there.
-AGENT_FOLDERS = {"claude": (".claude", ".md"), "codex": (".codex", ".toml"), "antigravity": (".agents", ".md"), "cursor": (".cursor", ".md")}
-_SKILL_FOLDERS = {"claude": ".claude", "codex": ".agents", "cursor": ".agents", "antigravity": ".agents"}
+AGENT_FOLDERS = {"claude": (".claude", ".md"), "codex": (".codex", ".toml"), "antigravity": (".agents", ".md"), "cursor": (".cursor", ".md"),
+                 "kiro": (".kiro", ".json")}
+_SKILL_FOLDERS = {"claude": ".claude", "codex": ".agents", "cursor": ".agents", "antigravity": ".agents", "kiro": ".agents"}
 # Every top folder a destination can lie in; one question to Git about these answers for all of a checkout's copies.
-_APP_FOLDERS = (".agents", ".claude", ".codex", ".cursor")
+_APP_FOLDERS = (".agents", ".claude", ".codex", ".cursor", ".kiro")
 
 
 def _git(root, *args):

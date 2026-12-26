@@ -16,7 +16,7 @@ from .fsutil import atomic_write, inside_without_links, read_or_none
 from .model import Machine
 from .paths import Layout, os_name
 
-MCP_APPS = ("antigravity", "t3", "claude", "codex", "cursor")
+MCP_APPS = ("antigravity", "t3", "claude", "codex", "cursor", "kiro")
 MANAGED_HEADER_FIELDS = ("command", "args", "url", "http_headers")
 
 
@@ -62,6 +62,10 @@ def cursor_mcp_path(app_home: Path) -> Path:
     return app_home / "mcp.json"
 
 
+def kiro_mcp_path(app_home: Path) -> Path:
+    return app_home / "settings" / "mcp.json"
+
+
 def codex_mcp_path(app_home: Path) -> Path:
     return app_home / "config.toml"
 
@@ -77,6 +81,8 @@ def active_mcp_targets(machine: Machine) -> Dict[str, Path]:
         targets["cursor"] = cursor_mcp_path(machine.app_homes["cursor"])
     if "codex" in machine.apps:
         targets["codex"] = codex_mcp_path(machine.app_homes["codex"])
+    if "kiro" in machine.apps:
+        targets["kiro"] = kiro_mcp_path(machine.app_homes["kiro"])
     t3_settings = t3_settings_path()
     if t3_settings.is_file():
         targets["t3"] = t3_settings

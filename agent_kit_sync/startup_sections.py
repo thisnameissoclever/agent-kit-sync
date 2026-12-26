@@ -205,7 +205,7 @@ def selection_for(layout_root, index: dict, app: str, calling: str, event: str, 
     `app` is the app whose registration ran the dispatcher (Claude Code for a Cursor call), `calling` the app that called, so
     Cursor reads the copy rendered for it from Claude Code's profile. Cursor's child event adds no context, so it gets none.
     """
-    if event not in EVENTS or (calling == "cursor" and event == "subagent_start") or (calling == "antigravity" and event != "session_start"):
+    if event not in EVENTS or (calling == "cursor" and event == "subagent_start") or (calling == "antigravity" and event != "session_start") or (calling == "kiro" and event != "session_start"):
         return Selection()
     return select(layout_root, index, app, calling, session_roots(calling, raw, payload))
 
