@@ -401,6 +401,12 @@ def ensure_excluded(root: Path, path: Path, cache=None):
     root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
     if not safe_path(root, path, cache) or not add_exclude_rule(root, path):
         return None
+    return ignored(root, path)
+
+
+def ignored(root: Path, path: Path):
+    """Whether Git ignores a destination: True, False when Git says it does not, and None when Git cannot say."""
+    root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
     try:
         _git(root, "check-ignore", "--no-index", "-q", "--", "/".join(path.relative_to(root).parts))
         return True

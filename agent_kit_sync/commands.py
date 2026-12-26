@@ -1050,6 +1050,12 @@ def cmd_uninstall(args, layout: Layout) -> int:
     # Entries left in Kiro's file run the kit folder's launcher, so deleting the folder first would make each of them block.
     later = "" if kiro_problems else "; delete it yourself when you no longer need its backups and logs"
     say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place{later}. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
+    from .placement import left_behind
+    left = left_behind(layout, engine.index)
+    if left:
+        say("Project files left in place:")
+        for path in left:
+            say("  " + path)
     if skip:
         say("The last sync was skipped, so edits not yet synced were not carried back to the config repo. Copies, instruction blocks, "
             "and settings edited since agent-kit-sync last wrote them are left as they are, except an installed copy of a section for named "

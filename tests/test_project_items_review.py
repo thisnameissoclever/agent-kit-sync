@@ -1,13 +1,18 @@
 """Project items when a sync and Git work at the same time, and when a worktree moves, leaves, or cannot be read."""
 
+import io
 import os
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
 from support import git
 from test_project_items_sync import AGENT, ENOUGH_GIT, MANIFEST, SOURCE, ZEROS, HookCase
-from agent_kit_sync import gitops, placement, project_skills
+from agent_kit_sync import dispatch, gitops, placement, project_skills
+from agent_kit_sync import engine as engine_module
+from agent_kit_sync.cli import main
 from agent_kit_sync.engine import Engine
+from agent_kit_sync.fsutil import ChangedUnderneath
 from agent_kit_sync.project_scope import resolved_path
 
 
@@ -133,6 +138,128 @@ class UnignoredTests(ReviewCase):
         machine.sync()
         self.assertTrue(self.agent(trees[0]).is_file())
         self.assertFalse(self.agent(trees[1]).exists())
+
+
+class LaterUnignoredTests(ReviewCase):
+    def test_an_installed_copy_that_git_stops_ignoring_is_reported(self):
+        machine, _repo, tree = self.installed()
+        (tree / ".gitignore").write_text(".claude/*\n!.claude/agents/\n!.claude/agents/*\n", encoding="utf-8")
+        engine, _report = machine.sync()
+        alert, = self.project_alerts(engine)
+        self.assertIn(str(self.agent(tree)), alert["message"])
+        self.assertIn("no longer ignores", alert["message"])
+        self.assertTrue(self.agent(tree).is_file())
+        with mock.patch.object(gitops, "run", wraps=gitops.run) as run:
+            engine, _report = machine.sync()
+        self.assertEqual([c.args for c in run.call_args_list if c.args[0] is not None and Path(c.args[0]) == tree], [])
+        self.assertEqual(len(self.project_alerts(engine)), 1)
+        (tree / ".gitignore").unlink()
+        engine, _report = machine.sync()
+        self.clean(engine)
+
+
+class RecoveredWorktreeTests(ReviewCase):
+    def test_the_recovery_alert_closes_once_the_run_records_the_copy(self):
+        machine, _repo, tree = self.installed()
+        key, entry = next((k, e) for k, e in self.index(machine)["copies"].items() if e.get("path") == str(self.agent(tree)))
+        with machine.env():
+            engine = Engine(machine.layout)
+            engine.index.drop_copy(key)
+            engine.index.save()
+            engine.journal.begin([{"path": entry["path"], "hash": entry["hash"], "copy_key": key, "index": entry, "rendered": True}])
+        engine, _report = machine.sync()
+        self.assertIn(str(self.agent(tree)), self.records(machine))
+        self.clean(engine)
+
+
+class LinkedMainTests(ReviewCase):
+    def linked_main(self):
+        machine, repo, tree = self.installed()
+        projects = machine.path("Projects")
+        os.rename(projects, self.tmp / "projects-real")
+        link(self.tmp / "projects-real", projects)
+        return machine, repo, tree
+
+    def test_the_alert_counts_the_worktree_copies_it_keeps(self):
+        machine, _repo, _tree = self.linked_main()
+        engine, _report = machine.sync()
+        alert, = self.project_alerts(engine)
+        self.assertIn(": 2.", alert["message"])   # The main checkout and the worktree.
+
+    def test_uninstall_names_the_files_it_left(self):
+        machine, _repo, tree = self.linked_main()
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            self.assertEqual(main(["uninstall", "--yes", "--without-sync"]), 0)
+        self.assertTrue(self.agent(tree).is_file())
+        self.assertIn(str(self.agent(tree)), out.getvalue())
+
+
+    def test_a_missing_copy_under_a_linked_main_checkout_starts_no_further_sync(self):
+        machine, _repo, tree = self.linked_main()
+        self.agent(tree).unlink()
+        machine.sync()
+        machine.sync()
+        self.assertFalse(dispatch.copies_changed(self.index(machine)))
+
+
+class UninstallListTests(ReviewCase):
+    def uninstall(self, machine):
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            self.assertEqual(main(["uninstall", "--yes", "--without-sync"]), 0)
+        return out.getvalue().splitlines()
+
+    def test_a_file_in_an_away_worktree_is_named(self):
+        machine, _repo, tree = self.installed()
+        os.rename(tree, self.tmp / "away")
+        lines = self.uninstall(machine)
+        self.assertIn("  " + str(self.agent(tree)), lines)
+
+    def test_a_file_that_could_not_be_removed_is_named(self):
+        machine, _repo, tree = self.installed()
+        real = engine_module.remove_file
+
+        def busy(path, **kwargs):
+            if Path(path) == self.agent(tree):
+                raise ChangedUnderneath(str(path))
+            return real(path, **kwargs)
+
+        with mock.patch.object(engine_module, "remove_file", busy):
+            lines = self.uninstall(machine)
+        self.assertIn("  " + str(self.agent(tree)), lines)
+
+    def test_a_placed_file_not_yet_on_record_is_named(self):
+        machine, repo = self.setup_agent()
+        self.launcher(machine)
+        machine.sync()
+        git(repo, "config", "--unset-all", placement.EVENT_KEY)
+        tree = self.worktree(machine, repo)
+        with machine.env():
+            placement.place(machine.layout, [ZEROS, "abc", "1"], str(tree))
+        with mock.patch.object(project_skills, "tracked_paths", side_effect=OSError("no answer")):
+            lines = self.uninstall(machine)
+        self.assertIn("  " + str(self.agent(tree)), lines)
+
+
+class UnansweredIgnoreTests(ReviewCase):
+    def test_a_check_git_cannot_answer_is_not_reported_as_exposed(self):
+        machine, _repo, tree = self.installed()
+        (tree / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        real = gitops.run
+
+        def fail(root, *args, **kwargs):
+            if args and args[0] == "check-ignore":
+                raise gitops.GitError(args, -1, "timed out")
+            return real(root, *args, **kwargs)
+
+        with mock.patch.object(gitops, "run", fail):
+            engine, _report = machine.sync()
+        alert, = self.project_alerts(engine)
+        self.assertNotIn("no longer ignores", alert["message"])
+        self.assertIn("could not check", alert["message"])
+        engine, _report = machine.sync()
+        self.clean(engine)
 
 
 class AwayWorktreeTests(ReviewCase):
