@@ -250,11 +250,32 @@ class ToolNameTests(unittest.TestCase):
         for denied in (names, "null"):
             self.assertEqual(_render(f"tools: Read\ndisallowedTools: {denied}\n")["tools"], ["read"])
 
-    def test_ls_and_the_background_shell_tools_map_to_their_categories(self):
-        for name, category in (("LS", "read"), ("BashOutput", "shell"), ("KillShell", "shell")):
+    def test_ls_and_the_background_shell_tools(self):
+        self.assertEqual(_render("tools: LS\n")["tools"], ["list_directory"])
+        self.assertNotIn("read", _render("disallowedTools: LS\n")["tools"])
+        for name in ("BashOutput", "KillShell", "KillBash"):
             with self.subTest(name=name):
-                self.assertEqual(_render(f"tools: {name}\n")["tools"], [category])
-                self.assertNotIn(category, _render(f"disallowedTools: {name}\n")["tools"])
+                # They only read or stop a shell that is already running, so allowing one grants nothing.
+                self.assertEqual(_render(f"tools: {name}\n")["tools"], [])
+                self.assertEqual(_render(f"tools: Read, {name}\n")["tools"], ["read"])
+                self.assertEqual(kiro_agents.unmapped_tools(_agent(f"tools: {name}\n"), _values()), [name])
+                self.assertNotIn("shell", _render(f"disallowedTools: {name}\n")["tools"])
+
+    def test_a_repeated_restriction_key_refuses_the_copy(self):
+        for header in ("permissionMode: plan\npermissionMode: default\n", "readonly: true\nreadonly: false\n",
+                       "disallowedTools: Bash\ndisallowedTools: Write\n", "tools: Read\ntools: Bash\n",
+                       "claude.tools: Read\nclaude.tools: Bash\n", "claude.disallowedTools: Bash\nclaude.disallowedTools: Write\n",
+                       "claude.permissionMode: plan\nclaude.permissionMode: default\n", "cursor.readonly: true\ncursor.readonly: false\n",
+                       "kiro.tools: [read]\nkiro.tools: [shell]\n"):
+            with self.subTest(header=header), self.assertRaisesRegex(render.RenderError, "more than once"):
+                _render(header)
+
+    def test_a_denial_or_read_only_setting_in_either_form_counts(self):
+        for header in ("disallowedTools: Write\nclaude.disallowedTools: Bash\n", "claude.disallowedTools: Write\ndisallowedTools: Bash\n"):
+            self.assertEqual(_render(header)["tools"], ["read", "web", "subagent"], header)
+        for header in ("permissionMode: default\nclaude.permissionMode: plan\n", "claude.permissionMode: default\npermissionMode: plan\n",
+                       "readonly: false\ncursor.readonly: true\n", "cursor.readonly: false\nreadonly: true\n"):
+            self.assertEqual(_render(header)["tools"], ["read", "web", "subagent"], header)
 
     def test_search_and_web_tools_map_to_kiros_own_tools(self):
         for name, tool in (("Glob", "file_search"), ("Grep", "grep_search"), ("WebFetch", "web_fetch"), ("WebSearch", "remote_web_search")):
@@ -445,6 +466,62 @@ class KiroSyncTests(TwoMachines):
         m1.sync()
         self.assertTrue(agent.is_file())
         self.assertEqual(Alerts(m1.layout).open(), [])
+
+    def test_a_bad_module_file_is_the_modules_error_even_under_an_override(self):
+        _config(self)
+        m1 = self.machine("m1", apps=("claude", "kiro"))
+        with m1.env(), contextlib.redirect_stdout(io.StringIO()):
+            commands.write_launcher(m1.layout)
+        m1.sync()
+        agent = m1.path(".kiro", "agents", "helper.json")
+        source = self.seed / "modules" / "writing" / "agents" / "helper.md"
+        good = source.read_text(encoding="utf-8")
+        bad = good.replace("---\n", "---\npermissionMode: plam\n", 1)
+        texts = {"append": "Only look.\n", "prepend": "Be brief.\n", "replace": "---\nname: helper\ndescription: d\n---\nNarrow.\n"}
+        for kind, text in texts.items():
+            for order in ("override first", "module first"):
+                with self.subTest(kind=kind, order=order):
+                    if source.read_text(encoding="utf-8") != good:   # Git refuses an empty commit.
+                        self.seed_files({"modules/writing/agents/helper.md": good}, "good")
+                    data = m1.machine_data()
+                    data["overrides"] = {}
+                    m1.write_machine(data)
+                    m1.sync()
+                    if order == "override first":
+                        self._override(m1, kind, text)
+                        m1.sync()
+                        installed = agent.read_bytes()
+                        self.seed_files({"modules/writing/agents/helper.md": bad}, "bad")
+                    else:
+                        self.seed_files({"modules/writing/agents/helper.md": bad}, "bad")
+                        m1.sync()
+                        installed = agent.read_bytes()
+                        self._override(m1, kind, text)
+                    engine, report = m1.sync()
+                    self.assertEqual(agent.read_bytes(), installed)
+                    alerts = {a["key"]: a["message"] for a in Alerts(m1.layout).open()}
+                    self.assertIn("module:writing", alerts)
+                    self.assertIn("plam", alerts["module:writing"])
+                    self.assertNotIn("override", alerts["module:writing"])
+                    self.assertNotIn("kiro-refused:writing/helper", alerts)
+
+    def test_the_alert_says_when_an_edited_earlier_copy_is_still_in_place(self):
+        _config(self)
+        m1 = self.machine("m1", apps=("claude", "kiro"))
+        with m1.env(), contextlib.redirect_stdout(io.StringIO()):
+            commands.write_launcher(m1.layout)
+        self._override(m1, "replace", "---\nname: helper\ndescription: d\ntools: Read\n---\nNarrow.\n")
+        m1.sync()
+        agent = m1.path(".kiro", "agents", "helper.json")
+        edited = agent.read_text(encoding="utf-8").replace("Narrow.", "Mine.")
+        agent.write_text(edited, encoding="utf-8")
+        self._override(m1, "replace", "---\nname: helper\ndescription: d\ndisallowedTools: Bahs\n---\nNarrower.\n")
+        for _sync in range(2):
+            engine, _report = m1.sync()
+            self.assertEqual(agent.read_text(encoding="utf-8"), edited)
+            message = {a["key"]: a["message"] for a in Alerts(m1.layout).open()}["kiro-refused:writing/helper"]
+            for words in ("still in place", "edited on this computer", "Kiro still uses it", "may allow more"):
+                self.assertIn(words, message)
 
     def test_doctor_reads_the_text_an_overridden_kiro_copy_was_made_from(self):
         _config(self)
@@ -926,6 +1003,7 @@ class FailOpenCommandTests(unittest.TestCase):
         self.layout = Layout(self.home / "kit")
         self.layout.root.mkdir()
         self.template = Path(kiro.__file__).with_name("launcher_template.py")
+        self.errors = {}
 
     def command(self, event, closed=False, python=None):
         machine = MachineModel(name="box", apps=["kiro"], app_homes={"kiro": self.home / ".kiro"}, python=python or sys.executable, tags=[],
@@ -939,8 +1017,12 @@ class FailOpenCommandTests(unittest.TestCase):
         if os_name() == "windows":
             shells = {"cmd": f'{os.environ.get("COMSPEC", "cmd.exe")} /d /s /c "{command}"',
                       "powershell": ["powershell", "-NoProfile", "-NonInteractive", "-Command", command]}
-        return {name: processes.run(args, input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120).returncode
-                for name, args in shells.items()}
+        codes = {}
+        for name, args in shells.items():
+            result = processes.run(args, input=b"{}", stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+            codes[name] = result.returncode
+            self.errors[name] = result.stderr.decode("utf-8", "replace")[-600:]   # Says why, such as a shell that could not start.
+        return codes
 
     def broken_tool(self, body):
         package = self.layout.root / "tool" / "v1" / "agent_kit_sync"
@@ -952,7 +1034,7 @@ class FailOpenCommandTests(unittest.TestCase):
     def assert_open(self, states):
         for event in ("session_start", "user_prompt", "pre_tool_use", "post_tool_use", "stop", "pre_compact"):
             for name, code in self.codes(self.command(event)).items():
-                self.assertEqual(code, 0, (states, event, name))
+                self.assertEqual(code, 0, (states, event, name, self.errors.get(name)))
 
     def test_a_removed_launcher_blocks_nothing(self):
         self.assert_open("no launcher")

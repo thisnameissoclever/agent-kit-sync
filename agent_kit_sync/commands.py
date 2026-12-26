@@ -626,7 +626,7 @@ def _kiro_dropped_tools(layout: Layout, machine, index) -> List[str]:
         except Exception:  # noqa: BLE001 - such as a hook placeholder, which only a sync can fill in.
             continue
         if dropped:
-            notes.append(f"Kiro agent {entry['item_key']} does not get {', '.join(dropped)}, which Kiro has no tool selector for. A kiro.tools line in its file sets the list.")
+            notes.append(f"Kiro agent {entry['item_key']} does not get {', '.join(dropped)}, because Kiro has no selector that grants only what they allow. A kiro.tools line in its file sets the list.")
     return list(dict.fromkeys(notes))   # A project agent has one copy in each checkout.
 
 

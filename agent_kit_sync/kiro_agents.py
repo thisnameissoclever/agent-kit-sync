@@ -27,9 +27,13 @@ SELECTORS = {
     "WebFetch": "web", "WebSearch": "web",
     "Agent": "subagent", "Task": "subagent",
 }
+# These only read or stop a shell that is already running. Kiro's shell selectors can run any command, so
+# allowing one grants nothing, and denying one still removes the category.
+NO_GRANT = frozenset({"BashOutput", "KillShell", "KillBash"})
 # Where Kiro has a tool of its own for one of them, an allow list names that tool instead of the category.
 # See https://kiro.dev/docs/tools.md.
-OWN_TOOLS = {"Glob": "file_search", "Grep": "grep_search", "WebFetch": "web_fetch", "WebSearch": "remote_web_search"}
+OWN_TOOLS = {"Glob": "file_search", "Grep": "grep_search", "LS": "list_directory", "WebFetch": "web_fetch",
+             "WebSearch": "remote_web_search"}
 # Claude Code's other tool names, past and present, which have no Kiro selector, so denying one changes nothing.
 # See https://code.claude.com/docs/en/tools-reference.md.
 UNMAPPED = frozenset("""Artifact AskUserQuestion CodeHost CronCreate CronDelete CronList EndConversation EnterPlanMode
@@ -70,7 +74,12 @@ def _entries(source: str, lines: List[str], start: int, end: int) -> List[Tuple[
         if HIDDEN_KEY.match(line):
             raise RenderError(f"write the field name in {line.strip()!r} plainly, with no quotes and no space before the colon")
     wanted = []
+    seen = set()
     for key, first, after in front_entries(lines, start, end):
+        if key in TOOL_FIELDS + MODE_FIELDS + READONLY_FIELDS + OWN_FIELDS:
+            if key in seen:   # Which value the app would use is not defined, so neither may widen the copy.
+                raise RenderError(f"field {key} is written more than once")
+            seen.add(key)
         if key.startswith("kiro.") and key not in OWN_FIELDS:
             raise RenderError(f"agent-kit-sync writes only kiro.tools and kiro.model to a Kiro agent, not {key}")
         if key in ("name", "description") or key in TOOL_FIELDS + MODE_FIELDS + READONLY_FIELDS + OWN_FIELDS:
@@ -192,6 +201,11 @@ def _selector(name: str) -> Optional[str]:
     return SELECTORS.get(name)
 
 
+def _granted(name: str) -> Optional[str]:
+    """The selector that a tools entry gives the Kiro agent, or None when it gives nothing."""
+    return None if name in NO_GRANT else OWN_TOOLS.get(name) or _selector(name)
+
+
 def _denied(name: str) -> Optional[str]:
     """The selector that a disallowedTools entry takes away, or None for a tool Kiro has no selector for."""
     # A scoped rule such as Bash(git:*) cannot be expressed, so it takes the whole category.
@@ -211,7 +225,8 @@ def _source_tools(fields: Dict[str, object]) -> Optional[List[str]]:
 
 
 def _disallowed(fields: Dict[str, object]) -> List[str]:
-    return list(fields.get("claude.disallowedTools", fields.get("disallowedTools", [])))
+    """Every denial: the plain field and the claude. one both count."""
+    return [name for key in ("claude.disallowedTools", "disallowedTools") for name in fields.get(key, [])]
 
 
 # Kiro's category for each tool ID that a kiro.tools line may name on its own.
@@ -263,7 +278,7 @@ def _tools(fields: Dict[str, object]) -> List[str]:
         selectors = list(fields["kiro.tools"])
     else:
         named = _source_tools(fields)
-        selectors = [ALL_BUILTIN] if named is None else [s for s in (OWN_TOOLS.get(name) or _selector(name) for name in named) if s]
+        selectors = [ALL_BUILTIN] if named is None else [s for s in map(_granted, named) if s]
         # A category already holds its own tools, so they are not listed beside it.
         selectors = [s for s in selectors if TOOL_CATEGORY.get(s) not in selectors]
     tools: List[str] = []
@@ -273,11 +288,11 @@ def _tools(fields: Dict[str, object]) -> List[str]:
 
 
 def unmapped_tools(source: str, values: Optional[Values]) -> List[str]:
-    """The tool names the source lists that the Kiro agent does not get, because Kiro has no selector for them."""
+    """The tool names the source lists that the Kiro agent does not get."""
     fields = _fields(source, values)[0]
     if "kiro.tools" in fields:
         return []
-    return [name for name in (_source_tools(fields) or []) if _selector(name) is None]
+    return [name for name in (_source_tools(fields) or []) if _granted(name) is None]
 
 
 def render_agent_kiro(source: str, values: Optional[Values]) -> str:

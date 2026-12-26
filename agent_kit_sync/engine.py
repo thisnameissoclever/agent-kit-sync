@@ -3320,18 +3320,13 @@ class Engine:
             name = alert.get("key", "")[len("module:"):] if alert.get("key", "").startswith("module:") else None
             if name and name not in plan.failed and not any(m.name == name for m in effective):
                 self.alerts.close(alert["key"])  # Such as a module kept while it left the config repo, now removed.
-        for key, message in plan.refused.items():
-            self.alerts.raise_(f"kiro-refused:{key}", message, "agent-kit-sync status")
-        for alert in self.alerts.open():
-            prefix, _, key = alert.get("key", "").partition(":")
-            if prefix == "kiro-refused" and key not in plan.refused and key.split("/", 1)[0] not in plan.failed:
-                self.alerts.close(alert["key"])
         previous_hooks = [h for h in self.index.hooks if h["module"] in self.failed_modules]
         hooks = previous_hooks + [
             {"module": h.module, "name": h.name, "path": str(h.path), "events": h.events, "tools": h.tools, "exclude_tools": h.exclude_tools, "protocol": h.protocol,
              "args": h.args, "runtime": h.runtime, "timeout": h.timeout, "on_failure": h.on_failure, "apps": h.apps, "order": h.order, **({"fork": True} if h.fork else {})}
             for h in plan.hooks]
         self._write_copies(plan, hooks)
+        self._report_kiro_refusals(plan)
         self._write_sections(plan)
         self.index.save()
         self.write_cursor_rules(plan)
@@ -3462,6 +3457,23 @@ class Engine:
             key = alert.get("key", "")
             if key.startswith("project-scope:") and key[len("project-scope:"):] not in kept:
                 self.alerts.close(key)
+
+    def _report_kiro_refusals(self, plan: Plan) -> None:
+        """Alert for each Kiro agent an override left unwritten, once the copies that could be removed are gone."""
+        for key, message in plan.refused.items():
+            for entry in self.index.copies.values():
+                if entry["item_key"] != key or entry.get("render_kind") not in ("agent-kiro", "local-agent-kiro"):
+                    continue
+                path = Path(entry["path"])
+                current = read_or_none(path)
+                if current is not None:
+                    why = "it was edited on this computer" if sha256(current) != entry["hash"] else "it could not be removed"
+                    message += f" The earlier copy at {path} is still in place because {why}. Kiro still uses it, and it may allow more than the new source."
+            self.alerts.raise_(f"kiro-refused:{key}", message, "agent-kit-sync status")
+        for alert in self.alerts.open():
+            prefix, _, key = alert.get("key", "").partition(":")
+            if prefix == "kiro-refused" and key not in plan.refused and key.split("/", 1)[0] not in plan.failed:
+                self.alerts.close(alert["key"])
 
     def _write_copies(self, plan: Plan, hooks: Optional[List[dict]] = None) -> None:
         self._tracked.clear()   # A file may have been committed since this run last asked.

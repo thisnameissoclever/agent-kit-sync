@@ -110,8 +110,9 @@ def fail_open(command: str, launcher: Path, event: str, windows: bool) -> str:
     The Kiro editor blocks a tool call or prompt on any exit code but 0, and Python exits 2 for a missing
     launcher, which Kiro CLI blocks on too. The dispatcher answers with exit code 0, so any other code is a
     failure to run it. A compaction is the exception: a hook cancels it with exit code 2, so that code alone
-    is kept, and only while the launcher is there. Kiro CLI 3.8.1 starts a hook in cmd on Windows and in sh
-    elsewhere; `cmd /d /c` also gives the same result from PowerShell.
+    is kept, and only while the launcher is there. Which shell Kiro starts a hook in is not verified in a
+    live session; these forms assume cmd on Windows and sh elsewhere, and `cmd /d /c` also gives the same
+    result from PowerShell.
     """
     if not windows:
         if event != "pre_compact":

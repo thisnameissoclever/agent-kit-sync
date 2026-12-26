@@ -834,10 +834,14 @@ class Planner:
         return wrap_local(kiro_agents.kiro_markdown(source, values), prepend, append)
 
     def _kiro_agent(self, plan: Plan, module: Module, item: Item, source: str, values: render.Values) -> Optional[Tuple[str, str]]:
-        """(Kiro's JSON, its render kind), or None when a local override leaves a header Kiro's copy cannot be made from."""
+        """(Kiro's JSON, its render kind), or None when a local override leaves a header Kiro's copy cannot be made from.
+
+        The module's own file is converted first, so what is wrong in it is the module's error, not the override's.
+        """
+        own = kiro_agents.render_agent_kiro(source, values)
         text = self.kiro_overridden(module.name, item.name, source, values)
         if text is None:
-            return kiro_agents.render_agent_kiro(source, values), "agent-kiro"
+            return own, "agent-kiro"
         try:
             return kiro_agents.render_agent_kiro(text, None), "local-agent-kiro"
         except render.RenderError as error:
