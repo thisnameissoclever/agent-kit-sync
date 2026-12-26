@@ -895,6 +895,55 @@ class RemoteTests(HardCase):
         self.assertEqual(self.checkout_snapshot(repo), before)
         return repo, git(repo, "rev-parse", "refs/remotes/origin/main").strip()
 
+    def test_a_tracking_ref_that_cannot_be_moved_does_not_stop_the_push(self):
+        real, unanswered = gitops.run, []
+
+        def no_answer(repo, *args, **kwargs):
+            if "update-ref" in args and "refs/remotes/origin/main" in args:
+                unanswered.append(args)
+                raise gitops.GitError(args, -1, "timed out")
+            return real(repo, *args, **kwargs)
+
+        machine, repo = self.stale_mirror()
+        behind = self.tracking(repo)
+        lock = repo / ".git" / "refs" / "remotes" / "origin" / "main.lock"
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        for number, (name, patch) in enumerate((("locked", None), ("no answer", mock.patch.object(gitops, "run", no_answer)))):
+            with self.subTest(name):
+                if number:
+                    self.publish({".claude/agents/reviewer.md": agent(extra="model: sonnet\n")})
+                    git(repo, "update-ref", "refs/remotes/origin/main", behind.split()[0])
+                before = self.head()
+                if patch is None:
+                    lock.write_bytes(b"")
+                    engine, _report = self.sync(machine)
+                    lock.unlink()
+                    self.assertEqual(self.tracking(repo), behind, "the update did not fail")
+                else:
+                    with patch:
+                        engine, _report = self.sync(machine)
+                self.clean(engine)
+                self.assertEqual(git(self.bare, "rev-list", "--count", f"{before}..main").strip(), "1")
+        self.assertTrue(unanswered, "the update was not asked for")
+
+    def test_every_pass_after_a_lost_race_moves_the_tracking_branch(self):
+        machine, repo = self.stale_mirror()
+        real, seen = mirrors.push, []
+
+        def race(*args, **kwargs):
+            seen.append((self.tracking(repo), self.head()))
+            if len(seen) == 1:
+                self.publish({"meanwhile.txt": "landed first\n"})
+            return real(*args, **kwargs)
+
+        with mock.patch.object(mirrors, "push", race):
+            engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(len(seen), 2)
+        self.assertNotEqual(seen[0][1], seen[1][1])
+        for tracked, fetched in seen:
+            self.assertEqual(tracked, fetched)
+
     def test_a_fetch_moves_no_ref_fetch_head_or_reflog_of_the_checkout(self):
         repo, tracked = self.sync_without_publishing(mock.patch.object(mirrors, "_still_planned", return_value=False))
         self.assertEqual(tracked, git(repo, "rev-parse", "HEAD").strip(), "a fetch moved the tracking branch")
