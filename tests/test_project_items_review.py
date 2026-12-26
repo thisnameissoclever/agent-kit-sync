@@ -203,6 +203,15 @@ class LinkedMainTests(ReviewCase):
         self.assertFalse(dispatch.copies_changed(self.index(machine)))
 
 
+    def test_a_missing_copy_of_a_linked_main_checkout_itself_starts_no_further_sync(self):
+        machine, repo, _tree = self.linked_main()
+        self.agent(repo).unlink()
+        machine.sync()
+        machine.sync()
+        self.assertIn(str(self.agent(repo)), self.records(machine))
+        self.assertFalse(dispatch.copies_changed(self.index(machine)))
+
+
 class UninstallListTests(ReviewCase):
     def uninstall(self, machine):
         out = io.StringIO()
@@ -258,6 +267,7 @@ class UnansweredIgnoreTests(ReviewCase):
         alert, = self.project_alerts(engine)
         self.assertNotIn("no longer ignores", alert["message"])
         self.assertIn("could not check", alert["message"])
+        self.assertIn(f'git -C "{tree}" check-ignore -v --no-index "{self.agent(tree)}"', alert["message"])
         engine, _report = machine.sync()
         self.clean(engine)
 

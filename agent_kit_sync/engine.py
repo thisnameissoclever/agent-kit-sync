@@ -3651,18 +3651,20 @@ class Engine:
         return found
 
     def _worktree_record(self, entry: dict) -> str:
-        """What to do with the record of a copy in a linked worktree that no plan wants: "drop", "keep", or "judge".
+        """What to do with the record of a copy in a checkout that no plan wants: "drop", "keep", "linked main", or "judge".
 
         A record is dropped only when the repository no longer lists the worktree and the worktree has left its folder.
         A worktree that is listed and away, as on a drive that is not mounted, and anything that cannot be read, keeps it.
         "judge" leaves it to the ordinary rules for retiring a copy.
-        "linked main" keeps it too, because the main checkout is reached through a link.
+        "linked main" keeps it too, because the main checkout is reached through a link; this covers that checkout's own copies.
         """
         root, main = entry.get("project_root"), entry.get("main_root")
-        if not root or not main or main == root:
+        if not root or not main:
             return "judge"
         if project_skills.behind_link(main):
             return "linked main"   # The plan refuses such a main checkout, which says nothing about the item.
+        if main == root:
+            return "judge"
         if main not in self._listed:
             self._listed[main] = project_skills.listed_worktrees(main)
         listed, absent = self._listed[main], project_skills.gone(root)
@@ -3736,7 +3738,7 @@ class Engine:
                 ignored = project_skills.ignored(root, path)
                 if ignored is None:
                     return refuse(f"agent-kit-sync installed {path}, but could not check whether Git still ignores it. The next sync tries again; "
-                                  f"if this stays, run `git -C {root} check-ignore -v --no-index {path}` to see what fails.")
+                                  f"if this stays, run `git -C \"{root}\" check-ignore -v --no-index \"{path}\"` to see what fails.")
                 if not ignored:
                     return refuse(exposed, "unignored")
                 self._checked.add(key)
