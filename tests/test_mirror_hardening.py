@@ -659,6 +659,31 @@ class RemoteTests(HardCase):
         self.publish({".claude/agents/reviewer.md": agent(extra="model: opus\n")})
         with mock.patch.object(gitops, "run", fail):
             self.assertEqual(fail_once_more(), 1, "a landed push starts the count again")
+            mirrors.unblock(machine.layout)
+            self.assertNotIn("push_retry", self.state(machine), "repair starts the count again")
+            self.assertEqual(fail_once_more(), 1)
+            mirrors.start(machine.layout, KEY)
+            self.assertNotIn("push_retry", self.state(machine), "--start starts the count again")
+
+    def test_a_failed_pushs_alert_closes_when_the_change_is_taken_back(self):
+        machine, _repo = self.setup_mirror()
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.publish({".claude/agents/reviewer.md": agent(extra="model: sonnet\n")})
+        timed_out = ("offline", "the push did not finish in time")
+        with mock.patch.object(mirrors, "push", return_value=timed_out), mock.patch.object(mirror_push, "active_hook", return_value=True):
+            engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+        self.publish({".claude/agents/reviewer.md": AGENT})
+        mirrors.change_state(machine.layout, lambda state: state[KEY]["retry"].update(after=0))
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.publish({".claude/agents/reviewer.md": agent(extra="model: haiku\n")})
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"], "a refused push still needs the user")
 
     def test_a_slow_checkout_filter_is_ended_with_git_at_the_time_limit(self):
         machine, repo = self.setup_mirror()

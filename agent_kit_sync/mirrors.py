@@ -1240,6 +1240,8 @@ def _later_push(record: dict, why: str, seen: str) -> None:
     last = record.get("push_retry", {})
     _later(record, why, last["failures"] if last.get("seen") == seen else 0)
     record["push_retry"] = {"failures": record["retry"]["failures"], "seen": seen}
+    # Folders changed back to the last handled state must be read again, so that the alert about this push is closed.
+    record.pop("fingerprint", None)
 
 
 def _refresh(engine, key: str, repository: str, root: Path, record: dict) -> Optional[str]:
@@ -1290,7 +1292,6 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
             continue
         seen = fingerprint(root, base, specs)
         if record.get("fingerprint") == seen:
-            record.pop("push_retry", None)
             return
         result = read_branch(root, base, specs)
         record["skipped"] = result.skipped   # `copies` changes only once the branch holds them.
