@@ -422,6 +422,12 @@ class HookTimeLimits(unittest.TestCase):
         self.assertEqual(self.stop_entry_seconds([{"events": ["stop"], "timeout": 10}]), 120)
         self.assertEqual(self.stop_entry_seconds([{"events": ["stop"], "timeout": 100}]), 160)
 
+    def test_a_kiro_entry_gets_the_same_limits(self):
+        layout, machine = SimpleNamespace(launcher=Path("launcher.py")), SimpleNamespace(python="python3")
+        for hooks, seconds in (([{"events": ["stop"]}], 360), ([{"events": ["stop"], "timeout": 10}], 120)):
+            with self.subTest(seconds=seconds):
+                self.assertEqual(register.kiro_commands(layout, machine, hooks)[0]["stop"]["timeout"], seconds)
+
 
 if __name__ == "__main__":
     unittest.main()

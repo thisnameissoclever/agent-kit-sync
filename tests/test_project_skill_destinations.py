@@ -102,12 +102,14 @@ class Destinations(unittest.TestCase):
         self.assertEqual(found(['antigravity', 'cursor']), {
             'antigravity': '.agents/agents/sample.md', 'cursor': '.cursor/agents/sample.md'})
         self.assertEqual(found(['codex', 'cursor']), {'codex': '.codex/agents/sample.toml'})
+        self.assertEqual(found(['claude', 'cursor', 'kiro']), {
+            'claude': '.claude/agents/sample.md', 'kiro': '.kiro/agents/sample.json'})
 
     def test_only_agent_and_skill_destinations_are_contained(self):
         root = skills.project_scope.resolved_path(self.root)
-        for rel in ('.claude/agents/sample.md', '.codex/agents/sample.toml', '.cursor/agents/sample.md', '.claude/skills/sample/SKILL.md'):
+        for rel in ('.claude/agents/sample.md', '.codex/agents/sample.toml', '.cursor/agents/sample.md', '.kiro/agents/sample.json', '.claude/skills/sample/SKILL.md'):
             self.assertTrue(skills.contained(root, root / rel), rel)
-        for rel in ('.codex/agents/sample.md', '.claude/agents/sample.txt', '.claude/agents/deep/sample.md', '.claude/settings.json', '.codex/skills/sample/SKILL.md'):
+        for rel in ('.codex/agents/sample.md', '.kiro/agents/sample.md', '.kiro/skills/sample/SKILL.md', '.claude/agents/sample.txt', '.claude/agents/deep/sample.md', '.claude/settings.json', '.codex/skills/sample/SKILL.md'):
             self.assertFalse(skills.contained(root, root / rel), rel)
 
     def test_safe_and_exclude_preserves_content(self):

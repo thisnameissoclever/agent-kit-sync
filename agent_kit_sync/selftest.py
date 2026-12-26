@@ -26,7 +26,7 @@ def main() -> int:
         path = Path(tmp) / "f.txt"
         atomic_write(path, b"one")
         assert path.read_bytes() == b"one"
-    from . import antigravity, antigravity_rules, dispatch, engine, keychain, mcp_sync, register, startup_sections, vault  # noqa: F401  (import check)
+    from . import antigravity, antigravity_rules, dispatch, engine, keychain, kiro, kiro_agents, kiro_rules, mcp_sync, register, startup_sections, vault  # noqa: F401  (import check)
     translated = antigravity.to_claude("pre_tool_use", {"conversationId": "c1", "hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "echo hi"}}})
     assert translated["tool_name"] == "Bash" and translated["tool_input"]["command"] == "echo hi", translated
     reply = antigravity.answer("pre_tool_use", {"hookSpecificOutput": {"permissionDecision": "deny", "permissionDecisionReason": "no"}})

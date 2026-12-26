@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from . import kiro
 from .dispatch import APP_EVENTS, DEFAULT_HOOK_SECONDS, WRITE_TOOLS, matcher_for
 from .fsutil import ChangedUnderneath, atomic_write, read_or_none, remove_file, sha256
 from .model import Machine
@@ -338,6 +339,11 @@ def update_antigravity_file(path: Path, layout: Layout, desired: Dict[str, dict]
     raise ValueError(f"{path} kept changing while agent-kit-sync updated it")
 
 
+def entry_seconds(spec: dict) -> int:
+    """The time limit of one app entry. The dispatcher starts each hook in turn, so its entry outlasts all their limits together."""
+    return max(120, spec.get("seconds", 0) + 60)
+
+
 def desired_entries(layout: Layout, machine: Machine, app: str, hooks: List[dict], on_failure_supported: bool) -> Dict[str, dict]:
     result = {}
     # A child agent's startup must deliver the scoped sections that apply to it, and no other hook asks for that event.
@@ -373,14 +379,53 @@ def desired_entries(layout: Layout, machine: Machine, app: str, hooks: List[dict
             # Codex clamps longer SessionEnd timeouts and reports a warning for each workspace.
             handler["timeout"] = 3
         else:
-            # The dispatcher starts each hook in turn, so its entry outlasts all their limits together.
-            handler["timeout"] = max(120, spec.get("seconds", 0) + 60)
+            handler["timeout"] = entry_seconds(spec)
         matcher = spec["matcher"] if event in ("pre_tool_use", "post_tool_use") else ("" if app == "claude" else None)
         result[native] = {"matcher": matcher, "handler": handler}
     return result
 
 
-def register(layout: Layout, machine: Machine, hooks: List[dict]) -> Dict[str, bool]:
+def _kiro_hooks_path(machine: Machine) -> Path:
+    return kiro.hooks_path(machine.app_homes.get("kiro") or default_app_home("kiro"))
+
+
+def kiro_commands(layout: Layout, machine: Machine, hooks: List[dict]) -> Tuple[Dict[str, dict], List[str]]:
+    """(the Kiro hook for each event, the events whose command cannot be written for Windows' shells)."""
+    commands, unwritable = {}, []
+    events = needed(hooks, "kiro")
+    if "stop" in events:
+        # A new prompt is what ends the count of turns a Stop hook asked for.
+        events.setdefault("user_prompt", {"matcher": None, "seconds": 0})
+    for event, spec in events.items():
+        windows = os_name() == "windows"
+        command = kiro.shell_command(command_parts(layout, machine, "kiro", event), windows)
+        if command is None:
+            unwritable.append(event)
+            continue
+        if not spec.get("closed"):
+            command = kiro.fail_open(command, layout.launcher, event, windows)
+        commands[event] = {"trigger": APP_EVENTS["kiro"][event], "matcher": spec["matcher"] if event in ("pre_tool_use", "post_tool_use") else None,
+                           "command": command, "timeout": entry_seconds(spec)}
+    return commands, unwritable
+
+
+def _update_kiro(path: Path, layout: Layout, desired: List[dict], changed: Dict[str, bool], problems: Optional[List[str]]) -> None:
+    """Kiro's hooks file is one the user may also edit. One that cannot be read is reported in `problems`,
+    when the caller gives the list, so the other apps are still handled."""
+    try:
+        changed["kiro"] = kiro.update_hooks_file(path, layout.launcher, desired)
+    except (OSError, ValueError) as error:
+        if problems is None:
+            raise
+        problems.append(str(error))
+
+
+def kiro_unwritable_message(events: List[str]) -> str:
+    return (f"Kiro hooks for {', '.join(events)} are not registered, because the path to Python or to agent-kit-sync holds a space or a shell character "
+            "that cmd and PowerShell cannot both read, and Windows gives no short form of it. Install them under a path without one, then run agent-kit-sync repair.")
+
+
+def register(layout: Layout, machine: Machine, hooks: List[dict], problems: Optional[List[str]] = None) -> Dict[str, bool]:
     """Write the dispatcher entries for each app. Returns which apps' files changed."""
     changed = {}
     version = claude_version() if "claude" in machine.apps else None
@@ -398,10 +443,18 @@ def register(layout: Layout, machine: Machine, hooks: List[dict]) -> Dict[str, b
         _rmdir_if_empty(plugin_dir)
     else:
         _rmdir_if_empty(plugin_dir)
+    kiro_path = _kiro_hooks_path(machine)
+    if "kiro" in machine.apps:
+        commands, unwritable = kiro_commands(layout, machine, hooks)
+        _update_kiro(kiro_path, layout, kiro.entries(commands), changed, problems)
+        if unwritable and problems is not None:
+            problems.append(kiro_unwritable_message(unwritable))
+    elif kiro_path.exists():
+        _update_kiro(kiro_path, layout, [], changed, problems)
     return changed
 
 
-def unregister(layout: Layout, machine: Machine) -> Dict[str, bool]:
+def unregister(layout: Layout, machine: Machine, problems: Optional[List[str]] = None) -> Dict[str, bool]:
     changed = {}
     for app in ("claude", "codex"):
         if app not in machine.apps:
@@ -414,4 +467,7 @@ def unregister(layout: Layout, machine: Machine) -> Dict[str, bool]:
         changed["antigravity"] = update_antigravity_file(ag_path, layout, {})
     if "antigravity" in machine.apps:
         _rmdir_if_empty(plugin_dir)
+    kiro_path = _kiro_hooks_path(machine)
+    if kiro_path.exists():
+        _update_kiro(kiro_path, layout, [], changed, problems)
     return changed
