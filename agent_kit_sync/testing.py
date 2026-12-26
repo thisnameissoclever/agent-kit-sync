@@ -18,7 +18,7 @@ LOAD_WAIT_SECONDS = 300     # The longest a timed-out test waits for the machine
 LOAD_POLL_SECONDS = 5
 TIMED_OUT = "timed-out"     # A test that ran past TEST_SECONDS twice while the load was high or unknown.
 EXIT_TIMED_OUT = 3          # What `agent-kit-sync test` exits with when no test failed and some timed out.
-HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "T3CODE_HOME")
+HOME_VARS = ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "T3CODE_HOME", "KIRO_HOME")
 TEST_DETAIL_LINE_CHARS = 116
 
 

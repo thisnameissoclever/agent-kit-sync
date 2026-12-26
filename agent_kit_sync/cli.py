@@ -155,7 +155,12 @@ def _one_run(args, layout: Layout, engines: Optional[list] = None) -> int:
     report = engine.run(network=network)
     alerts.close("run")
     try:
-        changed = register(layout, engine.machine, engine.index.hooks)
+        kiro_problems: list = []
+        changed = register(layout, engine.machine, engine.index.hooks, kiro_problems)
+        if kiro_problems:
+            alerts.raise_("register-kiro", f"agent-kit-sync could not register its hooks in Kiro: {kiro_problems[0]}", "agent-kit-sync doctor")
+        else:
+            alerts.close("register-kiro")
         from .codex_trust import settle
         settle(layout, engine.machine, engine.index.hooks, alerts, bool(changed.get("codex")))
     except ValueError as error:
@@ -332,6 +337,13 @@ def cmd_status(args, layout: Layout) -> int:
         if plugin_dir.is_dir() or rules_dir.is_dir():
             count = sum(1 for child in rules_dir.iterdir() if child.is_file()) if rules_dir.is_dir() else 0
             say(f"{plugin_dir}: {count} rule file(s)")
+    if "kiro" in engine.machine.apps:
+        steering = engine.machine.app_homes["kiro"] / "steering"
+        if steering.is_dir():
+            say(f"{steering}: {sum(1 for child in steering.glob('agent-kit-sync--*.md'))} steering file(s)")
+    from .commands import unlisted_apps
+    for line in unlisted_apps(engine.machine):
+        say(line)
     held = Held(layout).all()
     alerts = Alerts(layout).open()
     if held:
@@ -366,6 +378,8 @@ def _unsynced(engine) -> List[str]:
         ag_home = machine.app_homes["antigravity"]
         plugin_dir = antigravity_plugin_dir(ag_home)
         folders += [plugin_dir / "skills", plugin_dir / "agents", ag_home / "config" / "skills", ag_home / "config" / "agents"]
+    if "kiro" in machine.apps:
+        folders += [machine.app_homes["kiro"] / "skills", machine.app_homes["kiro"] / "agents"]
     for folder in folders:
         if not folder.is_dir():
             continue

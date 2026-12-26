@@ -66,18 +66,21 @@ class Destinations(unittest.TestCase):
         self.assertEqual({root for _, root, _ in self.discover()}, {skills.project_scope.resolved_path(self.root)})
         self.assertFalse(skills.safe_path(moved, moved / '.agents' / 'skills' / 'sample'))
 
-    def test_worktree_behind_a_link_is_left_out(self):
+    def test_worktree_behind_a_link_is_found_at_its_real_folder(self):
         real = self.base / 'real-trees'
         real.mkdir()
         self.worktree('linked', real)
         link = self.base / 'trees-link'
-        try:
+        if os.name == 'nt':
+            import _winapi
+            _winapi.CreateJunction(str(real), str(link))
+        else:
             link.symlink_to(real, target_is_directory=True)
-        except OSError:
-            self.skipTest('symlink creation unavailable')
         record = self.root / '.git' / 'worktrees' / 'linked' / 'gitdir'
         record.write_text((link / 'linked' / '.git').as_posix() + '\n', encoding='utf-8')
-        self.assertEqual({root for _, root, _ in self.discover()}, {skills.project_scope.resolved_path(self.root)})
+        folder = skills.project_scope.resolved_path(real / 'linked')
+        self.assertIn(folder, {root for _, root, _ in self.discover()})
+        self.assertTrue(skills.safe_path(folder, folder / '.agents' / 'skills' / 'sample'))
 
     def test_tracked_destination_is_refused_in_each_checkout(self):
         path = self.root / '.claude' / 'agents' / 'sample.md'
@@ -99,12 +102,14 @@ class Destinations(unittest.TestCase):
         self.assertEqual(found(['antigravity', 'cursor']), {
             'antigravity': '.agents/agents/sample.md', 'cursor': '.cursor/agents/sample.md'})
         self.assertEqual(found(['codex', 'cursor']), {'codex': '.codex/agents/sample.toml'})
+        self.assertEqual(found(['claude', 'cursor', 'kiro']), {
+            'claude': '.claude/agents/sample.md', 'kiro': '.kiro/agents/sample.json'})
 
     def test_only_agent_and_skill_destinations_are_contained(self):
         root = skills.project_scope.resolved_path(self.root)
-        for rel in ('.claude/agents/sample.md', '.codex/agents/sample.toml', '.cursor/agents/sample.md', '.claude/skills/sample/SKILL.md'):
+        for rel in ('.claude/agents/sample.md', '.codex/agents/sample.toml', '.cursor/agents/sample.md', '.kiro/agents/sample.json', '.claude/skills/sample/SKILL.md'):
             self.assertTrue(skills.contained(root, root / rel), rel)
-        for rel in ('.codex/agents/sample.md', '.claude/agents/sample.txt', '.claude/agents/deep/sample.md', '.claude/settings.json', '.codex/skills/sample/SKILL.md'):
+        for rel in ('.codex/agents/sample.md', '.kiro/agents/sample.md', '.kiro/skills/sample/SKILL.md', '.claude/agents/sample.txt', '.claude/agents/deep/sample.md', '.claude/settings.json', '.codex/skills/sample/SKILL.md'):
             self.assertFalse(skills.contained(root, root / rel), rel)
 
     def test_safe_and_exclude_preserves_content(self):

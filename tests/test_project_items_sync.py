@@ -1,6 +1,8 @@
 """Project subagents, copies in linked worktrees, and placement when Git creates a worktree."""
 
 import io
+import json
+import os
 import shutil
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -111,7 +113,7 @@ class InstallTests(ItemCase):
         with mock.patch.object(project_skills, "tracked_paths", wraps=project_skills.tracked_paths) as tracked:
             machine.sync()
         asked = [Path(call.args[0]) for call in tracked.call_args_list]
-        self.assertEqual(sorted(asked), sorted([repo] + trees))   # Once each, though each checkout got two files.
+        self.assertEqual(sorted(asked), sorted([repo, *trees] * 2))   # To decide, and again just before writing.
         with mock.patch.object(gitops, "run", wraps=gitops.run) as run:
             engine, _report = machine.sync()
         self.clean(engine)
@@ -132,7 +134,8 @@ class InstallTests(ItemCase):
         self.assertEqual(self.agent(tree).read_text(encoding="utf-8"), "committed\n")
         self.assertEqual(self.agent(other).read_text(encoding="utf-8"), "mine\n")
         self.assertEqual(self.records(machine), {})
-        self.assertEqual(len(engine.alerts.open()), 3)
+        alert, = engine.alerts.open()
+        self.assertIn(": 3.", alert["message"])
         with mock.patch.object(project_skills, "tracked_paths", wraps=project_skills.tracked_paths) as tracked:
             machine.sync()
         self.assertEqual(tracked.call_count, 0)   # Nothing changed, so Git is not asked again.
@@ -218,6 +221,119 @@ class InstallTests(ItemCase):
         self.assertIn("not installed on this machine", self.status(machine))
 
 
+class KiroTests(ItemCase):
+    def kiro(self, root):
+        return root / ".kiro" / "agents" / "reviewer.json"
+
+    def test_a_json_agent_goes_to_the_main_checkout_and_each_worktree(self):
+        machine, repo = self.setup_agent(apps=("claude", "kiro"))
+        tree = self.worktree(machine, repo)
+        engine, _report = machine.sync()
+        self.clean(engine)
+        for root in (repo, tree):
+            data = json.loads(self.kiro(root).read_text(encoding="utf-8"))
+            self.assertEqual(data["name"], "reviewer")
+            self.assertIn("Look at the change.", data["prompt"])
+            self.assertEqual(git(root, "status", "--porcelain", "-uall"), "")
+        self.assertFalse(machine.path(".kiro", "agents", "reviewer.json").exists())
+
+    def test_disable_and_uninstall_remove_the_copies(self):
+        machine, repo = self.setup_agent(apps=("kiro",))
+        tree = self.worktree(machine, repo)
+        machine.sync()
+        self.assertIn("linked worktrees with a copy: 1", self.status(machine))
+        self.disable(machine)
+        machine.sync()
+        for root in (repo, tree):
+            self.assertFalse(self.kiro(root).exists())
+        data = machine.machine_data()
+        data["overrides"] = {}
+        machine.write_machine(data)
+        machine.sync()
+        self.assertTrue(self.kiro(tree).is_file())
+        self.assertEqual(self.run_cli(machine, "uninstall", "--yes", "--without-sync"), 0)
+        self.assertFalse(self.kiro(repo).exists())
+        self.assertFalse(self.kiro(tree).exists())
+
+    def test_a_tracked_file_is_left_alone(self):
+        machine, repo = self.setup_agent(apps=("kiro",))
+        self.kiro(repo).parent.mkdir(parents=True)
+        self.kiro(repo).write_text("committed\n", encoding="utf-8")
+        git(repo, "add", "-f", ".kiro/agents/reviewer.json")
+        git(repo, "commit", "-q", "-m", "Add agent")
+        tree = self.worktree(machine, repo)
+        engine, _report = machine.sync()
+        for root in (repo, tree):
+            self.assertEqual(self.kiro(root).read_text(encoding="utf-8"), "committed\n")
+        self.assertEqual(self.records(machine), {})
+        self.assertEqual(len(engine.alerts.open()), 1)
+
+    def test_an_edited_copy_is_kept_and_not_carried_back(self):
+        machine, repo = self.setup_agent(apps=("kiro",))
+        machine.sync()
+        source = machine.layout.config / SOURCE
+        before = source.read_bytes()
+        edited = self.kiro(repo).read_text(encoding="utf-8").replace("Look at the change.", "Look twice.")
+        self.kiro(repo).write_text(edited, encoding="utf-8")
+        engine, _report = machine.sync()
+        self.assertEqual(self.kiro(repo).read_text(encoding="utf-8"), edited)
+        self.assertEqual(source.read_bytes(), before)
+        self.assertEqual(len(engine.alerts.open()), 1)
+
+    def test_a_dropped_tool_is_noted_once_however_many_copies_there_are(self):
+        machine, repo = self.setup_agent(apps=("kiro",))
+        self.change(extra={SOURCE: AGENT.replace("description:", "tools: Read, TodoWrite\ndescription:")})
+        self.worktree(machine, repo)
+        machine.sync()
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            main(["doctor"])
+        self.assertEqual(out.getvalue().count("does not get TodoWrite"), 1)
+
+    def test_apps_decides_whether_kiro_gets_the_project_agent(self):
+        machine, repo = self.setup_agent(apps=("claude", "kiro"), manifest=MANIFEST + 'apps = ["claude"]\n')
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertTrue(self.agent(repo).is_file())
+        self.assertFalse((repo / ".kiro").exists())
+        self.change(MANIFEST + 'apps = ["kiro"]\n')
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertTrue(self.kiro(repo).is_file())
+        self.assertFalse(self.agent(repo).exists())
+
+    def test_a_copy_git_stops_ignoring_is_reported_and_uninstall_names_a_copy_left_in_place(self):
+        machine, repo = self.setup_agent(apps=("kiro",))
+        tree = self.worktree(machine, repo)
+        machine.sync()
+        (tree / ".gitignore").write_text(".kiro/*\n!.kiro/agents/\n!.kiro/agents/*\n", encoding="utf-8")
+        engine, _report = machine.sync()
+        alert, = engine.alerts.open()
+        self.assertIn(str(self.kiro(tree)), alert["message"])
+        self.assertIn("no longer ignores", alert["message"])
+        os.rename(tree, self.tmp / "away")
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            self.assertEqual(main(["uninstall", "--yes", "--without-sync"]), 0)
+        self.assertIn("  " + str(self.kiro(tree)), out.getvalue().splitlines())
+        self.assertNotIn("  " + str(self.kiro(repo)), out.getvalue().splitlines())
+
+    def test_a_project_skill_uses_the_agents_folder(self):
+        manifest = ('[[project_skills]]\nname = "checks"\ndir = "skills/checks"\n'
+                    'repositories = ["example-owner/sample-app"]\n')
+        skill = {"modules/sample-rules/skills/checks/SKILL.md": "---\nname: checks\ndescription: Check\n---\nCheck.\n"}
+        self.start(manifest, extra=skill)
+        for name, apps in (("a", ("kiro",)), ("b", ("kiro", "codex"))):
+            machine = self.machine_with(name, apps=apps)
+            repo = resolved_path(self.repo(machine, "sample-app"))
+            git(repo, "remote", "add", "origin", "https://github.com/example-owner/sample-app.git")
+            engine, _report = machine.sync()
+            self.clean(engine)
+            self.assertTrue((repo / ".agents" / "skills" / "checks" / "SKILL.md").is_file())
+            self.assertFalse((repo / ".kiro").exists())
+            self.assertEqual(git(repo, "status", "--porcelain", "-uall"), "")
+
+
 class HookCase(ItemCase):
     def launcher(self, machine):
         """A kit folder a real Git hook can run, as setup lays it out."""
@@ -293,6 +409,18 @@ class PlaceCommandTests(HookCase):
         machine.sync()
         git(repo, "config", "--unset-all", placement.EVENT_KEY)   # So that creating a worktree places nothing by itself.
         return machine, repo, self.worktree(machine, repo)
+
+    def test_places_a_kiro_agent(self):
+        machine, repo = self.setup_agent(apps=("kiro",))
+        self.launcher(machine)
+        machine.sync()
+        git(repo, "config", "--unset-all", placement.EVENT_KEY)
+        tree = self.worktree(machine, repo)
+        rel = Path(".kiro", "agents", "reviewer.json")
+        self.assertFalse((tree / rel).exists())
+        self.assertEqual(self.place(machine, tree, ZEROS, "abc", "1"), 0)
+        self.assertEqual((tree / rel).read_bytes(), (repo / rel).read_bytes())
+        self.assertEqual(git(tree, "status", "--porcelain", "-uall"), "")
 
     def test_places_installed_bytes_without_touching_either_index(self):
         machine, repo, tree = self.prepared()
@@ -373,10 +501,20 @@ class RealWorktreeTests(HookCase):
         self.launcher(machine)
         machine.sync()
         shutil.rmtree(machine.layout.root / "tool")
-        tree = self.worktree(machine, repo)
-        self.assertFalse(self.agent(tree).exists())
+        self.assertEqual(self.add_quietly(machine, repo, "feature"), b"")
         data = machine.machine_data()
         data["python"] = str(self.tmp / "no-such-python")
         machine.write_machine(data)
         machine.sync()
-        self.worktree(machine, repo, "second")
+        self.assertEqual(self.add_quietly(machine, repo, "second"), b"")
+        machine.layout.launcher.unlink()
+        self.assertEqual(self.add_quietly(machine, repo, "third"), b"")
+
+    def add_quietly(self, machine, repo, name):
+        """Add a worktree and return what Git printed to standard error."""
+        path = machine.path("trees", name)
+        path.parent.mkdir(exist_ok=True)
+        with machine.env():
+            result = gitops.run(repo, "worktree", "add", "-q", "-b", name, str(path))
+        self.assertFalse(self.agent(path).exists())
+        return result.stderr
