@@ -183,8 +183,8 @@ class DispatcherTimeoutTests(unittest.TestCase):
             with mock.patch.object(register, "os_name", return_value=system), mock.patch.object(register, "git_bash", return_value=None):
                 for app, event, expected in (
                     ("codex", "SessionEnd", 3),
-                    ("codex", "Stop", 95),
-                    ("claude", "SessionEnd", 95),
+                    ("codex", "Stop", 150),
+                    ("claude", "SessionEnd", 150),
                 ):
                     with self.subTest(system=system, app=app, event=event):
                         entries = register.desired_entries(layout, machine, app, hooks, False)
@@ -670,7 +670,7 @@ class InstalledToolTests(TwoMachines):
         env.update(extra_env or {})
         launcher = self.a.layout.launcher
         cmd = [sys.executable, "-I", "-S", str(launcher)] if launcher.exists() else [sys.executable, "-I", "-S", str(ROOT / "bootstrap.py")]
-        return processes.run(cmd + list(args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=120)
+        return processes.run(cmd + list(args), input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=900)   # A sync on a busy computer can take minutes.
 
     def install(self):
         result = self.cli("setup", "init", "--tool-url", self.tool_url)
@@ -807,6 +807,7 @@ class InstalledToolTests(TwoMachines):
         self.install()
         path = self.a.path(".claude", "settings.json")
         data = json.loads(path.read_text())
+        written = {event: [h["timeout"] for g in groups for h in g["hooks"] if "launcher.py" in h["command"]] for event, groups in data["hooks"].items()}
         # Another program rewrites the file and keeps two fields of each handler, as DevBar did.
         for groups in data["hooks"].values():
             for group in groups:
@@ -825,7 +826,7 @@ class InstalledToolTests(TwoMachines):
         for event, groups in after["hooks"].items():
             mine = [h for g in groups for h in g["hooks"] if "launcher.py" in h["command"] + " ".join(h.get("args", []))]
             self.assertEqual(len(mine), 1, (event, groups))
-            self.assertEqual(mine[0].get("timeout"), 60, (event, mine[0]))
+            self.assertEqual([mine[0].get("timeout")], written[event], (event, mine[0]))
         result = self.cli("doctor")
         self.assertIn("Claude Code: %d agent-kit-sync hook entries" % len(after["hooks"]), result.stdout.decode())
 

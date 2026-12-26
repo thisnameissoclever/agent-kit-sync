@@ -34,6 +34,7 @@ CONTEXT_MARGIN = 200
 # Kiro CLI 3.8.1 runs Stop once for each prompt, so there the count never passes one; the limit guards an
 # engine that runs Stop again on the continued turn.
 STOP_LIMIT = 5
+VERSION_SECONDS = 120   # The limit on `kiro-cli --version`; only a stalled one reaches it.
 # Claude Code's name for each Kiro tool ID. A tool not listed keeps Kiro's name.
 TOOL_NAMES = {
     "execute_bash": "Bash", "execute_pwsh": "PowerShell", "read_file": "Read", "fs_write": "Write",
@@ -192,7 +193,10 @@ def update_hooks_file(path: Path, launcher: Path, desired: List[dict]) -> bool:
 
 
 def version(run=None) -> Optional[tuple]:
-    """The installed Kiro CLI's version, or None when it cannot be asked."""
+    """The installed Kiro CLI's version, or None when it cannot be asked.
+
+    A command that runs past VERSION_SECONDS raises subprocess.TimeoutExpired, so the caller can say so.
+    """
     import shutil
     import subprocess
     from . import processes
@@ -200,8 +204,8 @@ def version(run=None) -> Optional[tuple]:
     if not program:
         return None
     try:
-        out = (run or processes.run)([program, "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout.decode("utf-8", "replace")
-    except (OSError, subprocess.TimeoutExpired):
+        out = (run or processes.run)([program, "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=VERSION_SECONDS).stdout.decode("utf-8", "replace")
+    except OSError:
         return None
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
     return tuple(int(part) for part in match.groups()) if match else None

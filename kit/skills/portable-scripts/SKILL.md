@@ -41,7 +41,7 @@ Also check that the hook:
 
 - reads its input from standard input as JSON and never waits for a terminal;
 - exits 0 to allow, 2 to block with a reason on standard error, and never another code on purpose;
-- finishes in well under its timeout, and does no network call without a short time limit;
+- finishes in well under its timeout, and does no network call without a time limit, which only catches a stalled call, so set it several times the longest plausible duration;
 - prints nothing to standard output on events where the app treats output as context, unless that is its purpose.
 
 ## Report the verdict

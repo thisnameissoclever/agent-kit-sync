@@ -289,6 +289,10 @@ def _remove_tree(folder: Path) -> None:
 # ---------------------------------------------------------------- lock
 
 
+LOCK_WAIT_SECONDS = 3600   # How long a command a person typed waits for another run to finish.
+STATE_LOCK_SECONDS = 600   # How long to wait to change one small record file that another process is writing.
+
+
 class LockBusy(Exception):
     """Another sync run holds the lock."""
 
@@ -413,7 +417,7 @@ class Alerts:
 
     def raise_(self, key: str, message: str, command: str = "", detail: str = "", waiting: bool = False) -> dict:
         """Raise an alert, or refresh the existing open alert with the same key."""
-        with file_lock(self.lock, 30):
+        with file_lock(self.lock, STATE_LOCK_SECONDS):
             alerts = self.all()
             for alert in alerts:
                 if alert.get("key") == key and not alert.get("closed"):
@@ -433,7 +437,7 @@ class Alerts:
             return alert
 
     def close(self, key: str) -> None:
-        with file_lock(self.lock, 30):
+        with file_lock(self.lock, STATE_LOCK_SECONDS):
             alerts = self.all()
             changed = False
             for alert in alerts:

@@ -15,11 +15,14 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Tuple
 
 from . import VERSION, gitops, sections, toml, tomledit
+from .dispatch import DEFAULT_HOOK_SECONDS
 from .fsutil import atomic_write, inside_without_links, read_or_none, real, sha256
 from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, detect_apps, os_name
 
 SHARED_MEMORY_MODULE = "shared-memory"
 SHARED_MEMORY_SECTION = "entries"
+HOOK_CHECK_SECONDS = 300    # The limit on doctor's run of the installed hook command.
+GUI_PROMPT_SECONDS = 900    # A person types into this prompt.
 
 
 def say(text: str = "") -> None:
@@ -81,7 +84,7 @@ def ensure_tool(layout: Layout, tool_url: Optional[str]) -> str:
         upstream = tool_url
         if upstream is None and gitops.has_remote(here):
             upstream = gitops.remote_url(here)
-        gitops.run(None, "clone", "-q", "--bare", source, str(layout.tool_repo), timeout=gitops.TOOL_CLONE_TIMEOUT)
+        gitops.run(None, "clone", "-q", "--bare", source, str(layout.tool_repo), timeout=gitops.NETWORK_TIMEOUT)
         if upstream:
             gitops.run(layout.tool_repo, "remote", "set-url", "origin", upstream)
     # A failed read raises here, before a version is installed, instead of falling back to HEAD.
@@ -264,7 +267,7 @@ def cmd_add(args, layout: Layout) -> int:
             test_rels.append(test_rel)
         events = [e.strip() for e in (args.events or "pre_tool_use").split(",") if e.strip()]
         runtime = "node" if source.suffix in (".mjs", ".js", ".cjs") else ("bash" if source.suffix == ".sh" else "python")
-        entry = {"name": name, "file": rel, "events": events, "protocol": "native", "runtime": runtime, "timeout": 10, "on_failure": "open"}
+        entry = {"name": name, "file": rel, "events": events, "protocol": "native", "runtime": runtime, "timeout": DEFAULT_HOOK_SECONDS, "on_failure": "open"}
         if test_rels:
             entry["tests"] = test_rels
         text = tomledit.append_entry(text, "hooks", entry)
@@ -287,8 +290,8 @@ def cmd_add(args, layout: Layout) -> int:
         backup = layout.state / "backups" / ("adopted-" + time.strftime("%Y%m%d-%H%M%S") + "-" + source.name)
         atomic_write(backup, original.encode("utf-8"))
         atomic_write(source, sections.adopt(original, start, stop, f"{args.module}/{name}").encode("utf-8"))
-        from .state import Index, run_lock
-        with run_lock(layout, wait=60):
+        from .state import LOCK_WAIT_SECONDS, Index, run_lock
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             index = Index(layout)
             adopted = index.items.setdefault(f"{args.module}/{name}", {})
             adopted.setdefault("adopted", []).append(str(real(source)))
@@ -582,9 +585,13 @@ def kiro_report(layout: Layout, machine, index) -> Tuple[List[str], List[str]]:
     missing = [spec["trigger"] for spec in wanted.values() if spec["trigger"] not in mine]
     if missing:
         problems.append(f"{path} has no agent-kit-sync entry for {', '.join(missing)}. Run agent-kit-sync repair.")
-    found = kiro.version()
+    unread = "The Kiro CLI version could not be read"
+    try:
+        found = kiro.version()
+    except subprocess.TimeoutExpired as error:
+        found, unread = None, f"`{error.cmd[0]} --version` timed out after {kiro.VERSION_SECONDS} seconds"
     if found is None:
-        notes.append("The Kiro CLI version could not be read, so agent-kit-sync cannot say which hook features it has.")
+        notes.append(f"{unread}, so agent-kit-sync cannot say which hook features Kiro CLI has.")
     else:
         for minimum, effect in kiro.VERSION_LIMITS:
             if found < minimum:
@@ -846,8 +853,10 @@ def _dry_dispatch(layout: Layout, app: str, event: str):
             payload.update({"tool_name": "Read", "tool_input": {"file_path": str(Path.home() / "x")}})
     env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1")
     try:
-        result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=env)
-    except (OSError, subprocess.TimeoutExpired) as error:
+        result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=HOOK_CHECK_SECONDS, env=env)
+    except subprocess.TimeoutExpired:
+        return 1, f"timed out after {HOOK_CHECK_SECONDS} seconds"
+    except OSError as error:
         return 1, str(error)
     # A dispatcher that succeeded is judged by its answer alone; a failed one is reported with all it printed.
     said = result.stdout if result.returncode == 0 else result.stderr + result.stdout
@@ -890,7 +899,7 @@ def cmd_repair(args, layout: Layout) -> int:
 
 def cmd_undo(args, layout: Layout) -> int:
     from .model import load_machine
-    from .state import Index, RunRecord, run_lock
+    from .state import LOCK_WAIT_SECONDS, Index, RunRecord, run_lock
     record = RunRecord.latest(layout)
     if record is None:
         say("No run to undo.")
@@ -900,7 +909,7 @@ def cmd_undo(args, layout: Layout) -> int:
         say("Run agent-kit-sync undo --yes to reverse it.")
         return 0
     machine = load_machine(layout)
-    with run_lock(layout, wait=30):
+    with run_lock(layout, wait=LOCK_WAIT_SECONDS):
         own = [c for c in record["commits"] if c]
         if own and (layout.config / ".git").exists():
             if _refused_while_unfinished(layout):
@@ -1017,7 +1026,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
     from .engine import Engine
     from .model import ConfigError, load_machine
     from .register import unregister
-    from .state import LockBusy, run_lock
+    from .state import LOCK_WAIT_SECONDS, LockBusy, run_lock
     skip = getattr(args, "without_sync", False)
     if not args.yes:
         said = "This removes agent-kit-sync's blocks, settings, hook entries, and installed copies from this machine and restores what they replaced."
@@ -1037,7 +1046,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
         say(f"agent-kit-sync cannot read this machine's file, which says what it installed where. Nothing was removed. Correct it, then run this command again: {error}")
         return 1
     try:
-        with run_lock(layout, wait=30):
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             engine = Engine(layout)
             engine.restoring = True
             from .plan import Plan
@@ -1095,7 +1104,9 @@ def _sync_before_uninstall(layout: Layout) -> int:
     from types import SimpleNamespace
     from .cli import cmd_sync
     from .model import ConfigError, load_machine
-    from .state import Held
+    from .state import Alerts, Held
+    from .vault import UNANSWERED
+    started = time.time()
     code = cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False, must_run=True, mirrors=False), layout)
     if _refused_while_unfinished(layout, "removed"):   # The sync could not carry local edits into the checkout.
         say(WITHOUT_SYNC.strip())
@@ -1106,6 +1117,16 @@ def _sync_before_uninstall(layout: Layout) -> int:
         return code
     if Held(layout).all():
         say("Resolve the held changes first (agent-kit-sync held), so no edit is lost. Nothing was removed." + WITHOUT_SYNC)
+        return 1
+    # A sync that leaves something waiting for Git ends like any other, with only its alerts to say so.
+    alerts = Alerts(layout).open()
+    waiting = [alert["message"] for alert in alerts if alert["key"].startswith("carry:")]
+    # Only this sync's: an item that has since left the config repo keeps an old alert, which must not stop every uninstall.
+    unchecked = [alert["message"] for alert in alerts if alert.get("detail") == UNANSWERED and alert["time"] >= started]
+    if waiting or unchecked:
+        say("\n".join(waiting + unchecked))
+        what = "an edit on this machine is not" if waiting else "an edit to a vault file on this machine may not be"
+        say(f"Git did not answer, so {what} in the config repo yet. Nothing was removed. Run agent-kit-sync uninstall --yes again." + WITHOUT_SYNC)
         return 1
     try:
         reason = _not_pushed(layout, load_machine(layout))
@@ -1143,7 +1164,7 @@ def _run_gui_prompt(argv: List[str], *, cancel_code: int, cancel_text: str = "")
     """Run a native GUI prompt helper safely, returning None on cancel, timeout, or launch error."""
     from . import processes
     try:
-        result = processes.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+        result = processes.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GUI_PROMPT_SECONDS)
     except subprocess.TimeoutExpired:
         say("Native password prompt timed out.")
         return None
@@ -1421,7 +1442,7 @@ def _owner_repo_from_url(url: str) -> Optional[str]:
 def _vault_add(args, layout: Layout) -> int:
     from . import keychain, project_scope, project_skills, vault
     from .model import ConfigError, load_machine, load_module
-    from .state import Index, LockBusy, run_lock
+    from .state import LOCK_WAIT_SECONDS, Index, LockBusy, run_lock
     source = Path(args.path).expanduser().resolve()
     if not source.is_file():
         say(f"{source} does not exist or is not a file.")
@@ -1516,7 +1537,7 @@ def _vault_add(args, layout: Layout) -> int:
         say(f"The module no longer loads: {error}")
         return 1
     try:
-        with run_lock(layout, wait=60):
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             index = Index(layout)
             bundle_sha = sha256(bundle_bytes)
             index.vault[f"{args.module}/{name}"] = {
@@ -1591,7 +1612,7 @@ def _vault_rekey(args, layout: Layout) -> int:
     from . import keychain, vault
     from .engine import Engine
     from .model import ConfigError
-    from .state import Alerts, Index, LockBusy, run_lock
+    from .state import LOCK_WAIT_SECONDS, Alerts, Index, LockBusy, run_lock
     if _refused_while_unfinished(layout):
         return 1
     try:
@@ -1618,7 +1639,7 @@ def _vault_rekey(args, layout: Layout) -> int:
         say(f"Invalid new passphrase for vault '{args.vault}': {error}. Nothing was changed.")
         return 1
     try:
-        with run_lock(layout, wait=60):
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             if _refused_while_unfinished(layout):
                 return 1
             engine = Engine(layout)

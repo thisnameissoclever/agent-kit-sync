@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import gitops, project_scope, render
+from .dispatch import DEFAULT_HOOK_SECONDS
 from .render import AGENT_INERT_KEYS, APP_KEY_PREFIX, OTHER_LINE_BREAKS, header_blocks
 from . import kiro_agents
 from .mcp_sync import MCP_APPS, McpSpec
@@ -851,7 +852,7 @@ class Planner:
             tools=list(item.data.get("tools", [])), exclude_tools=list(item.data.get("exclude_tools", [])),
             protocol=item.data.get("protocol", "native"),
             args=self._hook_args(module, item), runtime=runtime,
-            timeout=int(item.data.get("timeout", 10)), on_failure=item.data.get("on_failure", "open"),
+            timeout=int(item.data.get("timeout", DEFAULT_HOOK_SECONDS)), on_failure=item.data.get("on_failure", "open"),
             apps=list(item.data.get("apps", apps)), order=order, fork=item.data.get("fork", False) is True,
             **self._hook_scope(item),
         ))

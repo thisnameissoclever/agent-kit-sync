@@ -31,7 +31,7 @@ def cmd_sync(args, layout: Layout) -> int:
     from .engine import Engine, QUIET_SECONDS
     from .model import ConfigError
     from .notify import notify
-    from .state import LockBusy, allow_hook_work, hook_work_blocked, request_rerun, run_lock, take_rerun, uninstall_mark
+    from .state import LOCK_WAIT_SECONDS, LockBusy, allow_hook_work, hook_work_blocked, request_rerun, run_lock, take_rerun, uninstall_mark
     mark = uninstall_mark(layout)
     if args.background and hook_work_blocked(layout):
         return 0   # A worker asked for by a hook never installs again after an uninstall.
@@ -46,7 +46,7 @@ def cmd_sync(args, layout: Layout) -> int:
     try:
         for round_ in range(2):
             engines: list = []
-            with run_lock(layout, wait=0 if args.background else 30):
+            with run_lock(layout, wait=0 if args.background else LOCK_WAIT_SECONDS):
                 if uninstall_mark(layout) != mark:
                     if not args.background:
                         say("An uninstall of agent-kit-sync was started while this sync waited, so it did nothing.")
@@ -75,15 +75,20 @@ def cmd_sync(args, layout: Layout) -> int:
         import traceback
         from .state import Alerts
         detail = f"{type(error).__name__}: {error}"
+        message = f"An agent-kit-sync sync failed: {detail[:300]}. The full error is in {layout.logs / 'sync-background.log'}."
+        notice, said = f"A sync failed: {detail[:150]}", detail
+        if isinstance(error, gitops.GitError) and error.code == -1:   # Git ran past its time limit; nothing needs repair.
+            message = said = f"An agent-kit-sync sync stopped before finishing: {error}. The next sync tries again."
+            notice = "A sync stopped before finishing, because Git did not answer in time. The next sync tries again."
         try:
-            Alerts(layout).raise_("run", f"An agent-kit-sync sync failed: {detail[:300]}. The full error is in {layout.logs / 'sync-background.log'}.", "agent-kit-sync sync")
+            Alerts(layout).raise_("run", message, "agent-kit-sync sync")
             from .notify import notify
-            notify("agent-kit-sync", f"A sync failed: {detail[:150]}")
+            notify("agent-kit-sync", notice)
         except Exception:
             pass
         sys.stderr.write(traceback.format_exc())
         if not args.background:
-            say(f"agent-kit-sync: {detail}")
+            say(f"agent-kit-sync: {said}")
         return 2
 
 
@@ -235,14 +240,14 @@ def cmd_run_hook(args, layout: Layout) -> int:
     runtime = {"python": [sys.executable], "node": ["node"], "bash": ["bash"]}.get(hook.get("runtime", "python"), [])
     data = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
     try:
-        from .dispatch import caller, hook_args
+        from .dispatch import DEFAULT_HOOK_SECONDS, caller, hook_args
         try:
             payload = json.loads(data.decode("utf-8")) if data else {}
         except (ValueError, UnicodeDecodeError):
             payload = {}
         # Claude Code runs the hook a subagent definition names, and Cursor runs Claude Code's.
         calling = os.environ.get("AGENT_KIT_SYNC_APP") or caller("claude", payload if isinstance(payload, dict) else {})
-        result = processes.run(runtime + [hook["path"]] + hook_args(hook, calling) + list(args.rest), input=data, timeout=hook.get("timeout", 10))
+        result = processes.run(runtime + [hook["path"]] + hook_args(hook, calling) + list(args.rest), input=data, timeout=hook.get("timeout", DEFAULT_HOOK_SECONDS))
     except subprocess.TimeoutExpired:
         sys.stderr.write(f"agent-kit-sync: the {args.hook} hook timed out.\n")
         return 2 if hook.get("on_failure") == "closed" else 1
@@ -482,8 +487,8 @@ def cmd_override(args, layout: Layout) -> int:
     overrides = data.setdefault("overrides", {})
     if args.kind == "remove":
         overrides.pop(args.target, None)
-        from .state import Index, run_lock
-        with run_lock(layout, wait=30):
+        from .state import LOCK_WAIT_SECONDS, Index, run_lock
+        with run_lock(layout, wait=LOCK_WAIT_SECONDS):
             index = Index(layout)
             record = index.modules.get(args.target)
             if record is not None and record.pop("declined", None) is not None:
@@ -709,6 +714,14 @@ def main(argv: Optional[List[str]] = None, launcher: Optional[Path] = None) -> i
         return cmd_run_mcp(args, layout)
     # Hook commands are left out: their standard output is the app's hook protocol.
     tolerate_console_encoding()
+    try:
+        return _typed_command(args, layout, launcher)
+    except gitops.GitUnanswered as error:
+        say(f"agent-kit-sync: {error}. Run the command again.")
+        return 2
+
+
+def _typed_command(args, layout: Layout, launcher: Path) -> int:
     if args.command == "sync":
         return cmd_sync(args, layout)
     if args.command == "mirrors":

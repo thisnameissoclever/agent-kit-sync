@@ -909,7 +909,8 @@ class HooksFileTests(unittest.TestCase):
             self.assertEqual(set(by_trigger), {"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "Stop"})
             self.assertEqual(by_trigger["PreToolUse"]["matcher"], "^(?:code|delete_file|fs_append|semantic_rename|smart_relocate|str_replace)$")
             self.assertNotIn("matcher", by_trigger["Stop"])
-            self.assertEqual(by_trigger["PreToolUse"]["timeout"], 95)
+            self.assertEqual(by_trigger["PreToolUse"]["timeout"], 150)   # The hook's 90 seconds plus 60.
+            self.assertEqual(by_trigger["Stop"]["timeout"], 120)         # The least any entry gets.
             foreign = {"name": "agent-kit-sync-mine", "trigger": "Stop", "action": {"type": "command", "command": "echo mine"}}
             data["hooks"].append(foreign)
             path.write_text(json.dumps(data), encoding="utf-8")
@@ -946,6 +947,21 @@ class HooksFileTests(unittest.TestCase):
             self.assertIn("V3 engine", "\n".join(notes))
             with mock.patch.object(kiro, "version", return_value=(3, 12, 0)):
                 self.assertEqual(commands.kiro_report(layout, machine, Index(layout))[1], [])
+
+    def test_a_slow_version_check_is_read_and_a_stalled_one_is_named(self):
+        def slow(cmd, **kwargs):
+            if kwargs["timeout"] < 90:
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, b"kiro-cli 3.12.0", b"")
+
+        with mock.patch("shutil.which", return_value="kiro-cli"):
+            self.assertEqual(kiro.version(run=slow), (3, 12, 0))
+        with tempfile.TemporaryDirectory(prefix="aks-kiro-slow-") as folder:
+            layout, machine = self._setup(Path(folder))
+            stalled = subprocess.TimeoutExpired(["kiro-cli", "--version"], kiro.VERSION_SECONDS)
+            with mock.patch.object(kiro, "version", side_effect=stalled):
+                notes = commands.kiro_report(layout, machine, Index(layout))[0]
+        self.assertIn(f"`kiro-cli --version` timed out after {kiro.VERSION_SECONDS} seconds", "\n".join(notes))
 
     def test_doctor_says_a_stop_hook_gets_no_reply_text(self):
         with tempfile.TemporaryDirectory(prefix="aks-kiro-stop-") as folder:

@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 from typing import List, Optional, Tuple
 
-TEST_SECONDS = 180
+TEST_SECONDS = 900
 LOAD_WAIT_SECONDS = 300     # The longest a timed-out test waits for the machine's load to fall before it runs again.
 LOAD_POLL_SECONDS = 5
 TIMED_OUT = "timed-out"     # A test that ran past TEST_SECONDS twice while the load was high or unknown.
