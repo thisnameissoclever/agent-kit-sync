@@ -47,7 +47,7 @@ SuggestConnectors SuggestPluginInstall SuggestSkills TaskCreate TaskGet TaskList
 TeamCreate TeamDelete TodoRead TodoWrite ToolSearch WaitForMcpServers Workflow propose_skills""".split())
 # Kiro CLI upgrades older agent files in place when it starts its V3 engine, and takes a tool name such as web_fetch
 # for an old one: it then adds the whole `web` category and a rule that allows reading files. It leaves a file with a
-# permissions block alone. An empty rule list allows and denies nothing.
+# permissions block alone unless a person picks it for a rebuild. An empty rule list allows and denies nothing.
 # See https://kiro.dev/docs/cli/v3/upgrade-agent.md.
 NO_PERMISSION_RULES = {"rules": []}
 # The documented selector for every built-in tool, written when the source names no tools.
