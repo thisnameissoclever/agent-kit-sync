@@ -573,6 +573,7 @@ class Engine:
             module = current.get(name)
             wanted = definition(mine.get(name), item)
             same = spec.key not in trees and wanted == definition(module, item)
+            unread = None
             if same and not module.local and (self.checkout / ".git").exists():
                 try:
                     tracked = gitops.upstream(self.checkout)
@@ -580,9 +581,11 @@ class Engine:
                     if commit:
                         found = self._module_at(module, commit)
                         same = bool(found) and definition(found[0], item) == wanted
-                except gitops.GitError:
-                    same = False
-            if not same:
+                except gitops.GitError as error:
+                    same, unread = False, error
+            if unread is not None:
+                paused[spec.key] = f"waits, because Git could not read the config repo's version of {spec.key}: {unread}{gitops.retry_note(unread)}"
+            elif not same:
                 paused[spec.key] = f"waits, because this computer keeps an earlier version of {spec.key}, or has one the config repo does not"
         return paused
 

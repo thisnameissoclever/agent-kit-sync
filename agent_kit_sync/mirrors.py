@@ -1216,7 +1216,7 @@ def cleanup(layout: Layout) -> None:
     """Remove the private refs and temporary worktrees from every mirrored checkout, before an uninstall."""
     for key, record in load_state(layout).items():
         try:
-            with repository_lock(layout, key, LOCK_WAIT_SECONDS):
+            with repository_lock(layout, key, 5):   # One being pushed is skipped: that push cleans up when it ends.
                 _clean_checkout(layout, key, record)
         except LockBusy:
             pass

@@ -19,6 +19,7 @@ from support import git
 from test_project_mirrors import AGENT, EDITOR, GENERATED, MANIFEST, SKILL, MirrorCase
 from agent_kit_sync import cli, gitops, mirrors, processes, project_skills, toml
 from agent_kit_sync.cli import main
+from agent_kit_sync.engine import Engine
 
 KEY = "example-owner/sample-app"
 CODEX = ".codex/agents/reviewer.toml"
@@ -636,6 +637,35 @@ class RemoteTests(HardCase):
         self.clean(engine)
         self.assertNotIn("blocked", self.state(machine))
         self.assertEqual(self.state(machine)["retry"]["failures"], 1)
+
+    def test_a_mirror_stopped_by_a_time_limit_says_it_is_tried_again_and_no_other_failure(self):
+        machine, _repo = self.setup_mirror()
+        for code, retried in ((-1, True), (128, False)):
+            with self.subTest(code=code), mock.patch.object(mirrors, "_one", side_effect=gitops.GitError(["config"], code, "no answer")):
+                engine, _report = self.sync(machine)
+                message, = [alert["message"] for alert in engine.alerts.open() if alert["key"] == f"mirror:{KEY}"]
+                self.assertEqual(message.endswith(". The next sync tries again."), retried, message)
+
+    def test_a_mirror_whose_definition_git_cannot_read_waits_and_says_so(self):
+        from types import SimpleNamespace
+        module = SimpleNamespace(name="sample-rules", items=[], local=False, requires=None)
+        (self.tmp / ".git").mkdir(exist_ok=True)
+        engine = SimpleNamespace(checkout=self.tmp, _module_at=mock.Mock(side_effect=gitops.GitUnanswered(["show"], -1, "no answer")))
+        with mock.patch.object(gitops, "upstream", return_value="origin/main"), mock.patch.object(gitops, "rev", return_value="0" * 40):
+            paused = Engine._mirror_pauses(engine, SimpleNamespace(mirrors=[SimpleNamespace(key="sample-rules/copies")]), [module], [module], {})
+        why = paused["sample-rules/copies"]
+        self.assertIn("Git could not read the config repo's version", why)
+        self.assertTrue(why.endswith(". The next sync tries again."), why)
+
+    def test_a_slow_answer_from_origin_is_not_cut_off(self):
+        def slow(cmd, **kwargs):
+            if "ls-remote" in cmd or "fetch" in cmd or "push" in cmd:
+                if kwargs["timeout"] < 120:
+                    raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return subprocess.CompletedProcess(cmd, 0, b"answer\n", b"")
+
+        with mock.patch.object(gitops.processes, "run", side_effect=slow):
+            self.assertEqual(mirrors._ask(self.tmp, "--heads", "origin"), ("ok", "answer\n"))
 
     def test_a_push_that_timed_out_but_landed_counts_as_pushed(self):
         machine, _repo = self.setup_mirror()
