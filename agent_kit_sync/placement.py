@@ -205,6 +205,21 @@ def adopt_placed(engine) -> set:
     return recorded
 
 
+def left_behind(layout: Layout, index) -> List[str]:
+    """The project files on record, or noted by the checkout hook, that are still in place or cannot be seen.
+
+    Uninstall prints these after it has removed what it could. A file in a checkout that is away counts as in place.
+    """
+    entries = list(index.copies.values())
+    for note in (layout.state / "placed").glob("*.json"):
+        try:
+            entries.append(json.loads(note.read_text(encoding="utf-8"))["entry"])
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+    return sorted({entry["path"] for entry in entries
+                   if entry.get("project_root") and (os.path.lexists(entry["path"]) or not os.path.isdir(entry["project_root"]))})
+
+
 # ------------------------------------------------------------------------------------ what status says
 
 def report(index, modules) -> List[str]:

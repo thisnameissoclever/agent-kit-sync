@@ -957,11 +957,12 @@ def cmd_uninstall(args, layout: Layout) -> int:
         say("Another agent-kit-sync run is in progress. Nothing was removed; run this command again when it finishes.")
         return 1
     say(f"Removed agent-kit-sync from this machine. The kit folder {layout.root} is left in place; delete it yourself when you no longer need its backups and logs. Codex keeps its approval records for the removed entries until you clear them in /hooks.")
-    left = [message for notes in engine._refusals.values() for _root, _path, message, _cause in notes]
+    from .placement import left_behind
+    left = left_behind(layout, engine.index)
     if left:
         say("Project files left in place:")
-        for message in left:
-            say("  " + message)
+        for path in left:
+            say("  " + path)
     if skip:
         say("The last sync was skipped, so edits not yet synced were not carried back to the config repo. Copies, instruction blocks, "
             "and settings edited since agent-kit-sync last wrote them are left as they are, except an installed copy of a section for named "

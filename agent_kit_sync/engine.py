@@ -3686,7 +3686,7 @@ class Engine:
                                      "through a link or junction. Make it a real folder again and sync, or remove the file by hand.")
             if verdict == "drop":
                 self.index.drop_copy(copy_key)
-            elif verdict == "keep" and not os.path.lexists(entry["path"]):
+            elif verdict in ("keep", "linked main") and not os.path.lexists(entry["path"]):
                 entry["away"] = True   # So the dispatcher does not start a sync for a file it cannot see; see copies_changed.
             else:
                 entry.pop("away", None)
@@ -3734,8 +3734,11 @@ class Engine:
                 if before == "unignored":
                     return refuse(exposed, before)
                 ignored = project_skills.ignored(root, path)
+                if ignored is None:
+                    return refuse(f"agent-kit-sync installed {path}, but could not check whether Git still ignores it. The next sync tries again; "
+                                  f"if this stays, run `git -C {root} check-ignore -v --no-index {path}` to see what fails.")
                 if not ignored:
-                    return refuse(exposed, "unignored" if ignored is False else "")
+                    return refuse(exposed, "unignored")
                 self._checked.add(key)
             self._settled(key)
             return True

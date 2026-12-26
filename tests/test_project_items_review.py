@@ -8,9 +8,11 @@ from unittest import mock
 
 from support import git
 from test_project_items_sync import AGENT, ENOUGH_GIT, MANIFEST, SOURCE, ZEROS, HookCase
-from agent_kit_sync import gitops, placement, project_skills
+from agent_kit_sync import dispatch, gitops, placement, project_skills
+from agent_kit_sync import engine as engine_module
 from agent_kit_sync.cli import main
 from agent_kit_sync.engine import Engine
+from agent_kit_sync.fsutil import ChangedUnderneath
 from agent_kit_sync.project_scope import resolved_path
 
 
@@ -191,6 +193,73 @@ class LinkedMainTests(ReviewCase):
             self.assertEqual(main(["uninstall", "--yes", "--without-sync"]), 0)
         self.assertTrue(self.agent(tree).is_file())
         self.assertIn(str(self.agent(tree)), out.getvalue())
+
+
+    def test_a_missing_copy_under_a_linked_main_checkout_starts_no_further_sync(self):
+        machine, _repo, tree = self.linked_main()
+        self.agent(tree).unlink()
+        machine.sync()
+        machine.sync()
+        self.assertFalse(dispatch.copies_changed(self.index(machine)))
+
+
+class UninstallListTests(ReviewCase):
+    def uninstall(self, machine):
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            self.assertEqual(main(["uninstall", "--yes", "--without-sync"]), 0)
+        return out.getvalue().splitlines()
+
+    def test_a_file_in_an_away_worktree_is_named(self):
+        machine, _repo, tree = self.installed()
+        os.rename(tree, self.tmp / "away")
+        lines = self.uninstall(machine)
+        self.assertIn("  " + str(self.agent(tree)), lines)
+
+    def test_a_file_that_could_not_be_removed_is_named(self):
+        machine, _repo, tree = self.installed()
+        real = engine_module.remove_file
+
+        def busy(path, **kwargs):
+            if Path(path) == self.agent(tree):
+                raise ChangedUnderneath(str(path))
+            return real(path, **kwargs)
+
+        with mock.patch.object(engine_module, "remove_file", busy):
+            lines = self.uninstall(machine)
+        self.assertIn("  " + str(self.agent(tree)), lines)
+
+    def test_a_placed_file_not_yet_on_record_is_named(self):
+        machine, repo = self.setup_agent()
+        self.launcher(machine)
+        machine.sync()
+        git(repo, "config", "--unset-all", placement.EVENT_KEY)
+        tree = self.worktree(machine, repo)
+        with machine.env():
+            placement.place(machine.layout, [ZEROS, "abc", "1"], str(tree))
+        with mock.patch.object(project_skills, "tracked_paths", side_effect=OSError("no answer")):
+            lines = self.uninstall(machine)
+        self.assertIn("  " + str(self.agent(tree)), lines)
+
+
+class UnansweredIgnoreTests(ReviewCase):
+    def test_a_check_git_cannot_answer_is_not_reported_as_exposed(self):
+        machine, _repo, tree = self.installed()
+        (tree / ".gitignore").write_text("*.log\n", encoding="utf-8")
+        real = gitops.run
+
+        def fail(root, *args, **kwargs):
+            if args and args[0] == "check-ignore":
+                raise gitops.GitError(args, -1, "timed out")
+            return real(root, *args, **kwargs)
+
+        with mock.patch.object(gitops, "run", fail):
+            engine, _report = machine.sync()
+        alert, = self.project_alerts(engine)
+        self.assertNotIn("no longer ignores", alert["message"])
+        self.assertIn("could not check", alert["message"])
+        engine, _report = machine.sync()
+        self.clean(engine)
 
 
 class AwayWorktreeTests(ReviewCase):
