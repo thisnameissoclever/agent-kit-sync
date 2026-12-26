@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -76,7 +77,7 @@ class HomeTests(unittest.TestCase):
 class AgentRenderTests(unittest.TestCase):
     def test_claude_tools_map_to_kiro_selectors_and_nothing_is_pre_approved(self):
         agent = _render("claude.tools: Read, Grep, Glob, Write, Edit, Bash, WebFetch, WebSearch, mcp__sample__lookup\nclaude.model: sonnet\n")
-        self.assertEqual(agent["tools"], ["read", "write", "shell", "web", "@sample/lookup"])
+        self.assertEqual(agent["tools"], ["read", "write", "shell", "web_fetch", "remote_web_search", "@sample/lookup"])
         self.assertEqual(sorted(agent), ["description", "name", "prompt", "tools"])
         self.assertEqual(agent["prompt"], "Help.\n")
 
@@ -200,6 +201,69 @@ class RestrictionFormTests(unittest.TestCase):
                 self.assertEqual(json.loads(plain)["tools"], ["read", "web", "subagent"])
         for header in ("permissionMode: default\n", "readonly: false\n"):
             self.assertEqual(_render(header)["tools"], ["@builtin"], header)
+
+
+class ReadOnlyValueTests(unittest.TestCase):
+    NEXT_LINE = ("readonly:\n  true", "permissionMode:\n  plan", "permissionMode: >-\n  plan", "permissionMode: |\n  plan",
+                 "readonly: # c\n  true", 'claude.permissionMode:\n  "plan"')
+    REFUSED = ("readonly: !!bool true", "permissionMode: &a plan", "permissionMode: plam", "readonly: maybe", "readonly: 1",
+               "permissionMode:\n  - plan", "permissionMode: *a")
+
+    def renderers(self, header):
+        yield lambda: _render(header + "\n")["tools"]
+        yield lambda: json.loads(kiro_agents.render_plain_agent_kiro(_agent(header + "\n")))["tools"]
+
+    def test_a_value_on_a_later_line_is_read(self):
+        for header in self.NEXT_LINE:
+            for tools in self.renderers(header):
+                with self.subTest(header=header):
+                    self.assertEqual(tools(), ["read", "web", "subagent"])
+
+    def test_an_unknown_value_refuses_the_copy(self):
+        for header in self.REFUSED:
+            for tools in self.renderers(header):
+                with self.subTest(header=header), self.assertRaisesRegex(render.RenderError, "permissionMode|readonly"):
+                    tools()
+
+    def test_every_real_value_is_accepted(self):
+        for mode in ("default", "manual", "acceptEdits", "auto", "dontAsk", "bypassPermissions", ""):
+            self.assertEqual(_render(f"permissionMode: {mode}\n")["tools"], ["@builtin"], mode)
+        for value in ("false", "False", "no", "off", ""):
+            self.assertEqual(_render(f"readonly: {value}\n")["tools"], ["@builtin"], value)
+
+
+class ToolNameTests(unittest.TestCase):
+    def test_a_denial_that_is_not_understood_refuses_the_copy(self):
+        for name in ("Bahs", "bash", "fs_write", "execute_bash", "Wr*", "Bash*", "@sample/remove"):
+            with self.subTest(name=name), self.assertRaisesRegex(render.RenderError, re.escape(name)):
+                _render(f"disallowedTools: {name}\n")
+
+    def test_a_partial_mcp_wildcard_denial_refuses_the_copy(self):
+        for header in ("tools: mcp__srv__write_file\ndisallowedTools: mcp__srv__write_*\n", "tools: mcp__server\ndisallowedTools: mcp__serv*\n",
+                       "disallowedTools: mcp__srv__wri?e\n", "disallowedTools: mcp__*__write\n"):
+            with self.subTest(header=header), self.assertRaisesRegex(render.RenderError, "mcp__"):
+                _render(header)
+        self.assertEqual(_render("tools: mcp__sample, Read\ndisallowedTools: mcp__sample__*\n")["tools"], ["read"])
+
+    def test_known_names_with_no_selector_can_be_denied(self):
+        names = "AskUserQuestion, ExitPlanMode, Skill, TodoWrite, TaskOutput, Monitor, NotebookRead, SendMessage, mcp__sample__x"
+        for denied in (names, "null"):
+            self.assertEqual(_render(f"tools: Read\ndisallowedTools: {denied}\n")["tools"], ["read"])
+
+    def test_ls_and_the_background_shell_tools_map_to_their_categories(self):
+        for name, category in (("LS", "read"), ("BashOutput", "shell"), ("KillShell", "shell")):
+            with self.subTest(name=name):
+                self.assertEqual(_render(f"tools: {name}\n")["tools"], [category])
+                self.assertNotIn(category, _render(f"disallowedTools: {name}\n")["tools"])
+
+    def test_search_and_web_tools_map_to_kiros_own_tools(self):
+        for name, tool in (("Glob", "file_search"), ("Grep", "grep_search"), ("WebFetch", "web_fetch"), ("WebSearch", "remote_web_search")):
+            category = "web" if name.startswith("Web") else "read"
+            with self.subTest(name=name):
+                self.assertEqual(_render(f"tools: {name}\n")["tools"], [tool])
+                self.assertEqual(_render(f"tools: {name}\ndisallowedTools: {name}\n")["tools"], [])
+                self.assertNotIn(category, _render(f"disallowedTools: {name}\n")["tools"])
+        self.assertEqual(_render("tools: Read, Grep, Glob\n")["tools"], ["read"])
 
 
 class SteeringTests(unittest.TestCase):
@@ -339,13 +403,60 @@ class KiroSyncTests(TwoMachines):
                 self.assertEqual(report.errors, [])
                 copy = json.loads(agent.read_text(encoding="utf-8"))
                 self.assertIn(text.splitlines()[-1], copy["prompt"])
-                self.assertEqual(copy["tools"], ["read"])
+                self.assertEqual(copy["tools"], ["grep_search"] if kind == "replace" else ["read"])
         edited = json.dumps(dict(copy, prompt="Do anything.\n"))
         m1.write(agent, edited)
         m1.sync()
         self.assertEqual(source.read_bytes(), before)
         self.assertEqual(local.read_text(encoding="utf-8"), text)
         self.assertEqual(agent.read_text(encoding="utf-8"), edited)
+
+    def _override(self, machine, kind, text):
+        local = machine.path("local.md")
+        machine.write(local, text)
+        data = machine.machine_data()
+        data["overrides"] = {"writing/helper": {"kind": kind, "file": str(local)}}
+        machine.write_machine(data)
+
+    def test_local_text_is_literal_and_a_refusal_takes_only_the_kiro_copy(self):
+        _config(self)
+        m1 = self.machine("m1", apps=("claude", "kiro"))
+        with m1.env(), contextlib.redirect_stdout(io.StringIO()):
+            commands.write_launcher(m1.layout)
+        m1.sync()
+        agent = m1.path(".kiro", "agents", "helper.json")
+        claude = m1.path(".claude", "agents", "helper.md")
+        template = "Docs: write {{kit.name}} at {{kit.home}}.\n{{kit.only claude}}\n"
+        for kind, text in (("append", template), ("prepend", template), ("replace", "---\nname: helper\ndescription: d\n---\n" + template)):
+            with self.subTest(kind=kind):
+                self._override(m1, kind, text)
+                engine, report = m1.sync()
+                self.assertEqual(report.errors, [])
+                self.assertIn(template.strip(), json.loads(agent.read_text(encoding="utf-8"))["prompt"].replace("\r", ""))
+        refused = "---\nname: helper\ndescription: d\ndisallowedTools: Bahs\n---\nNarrow.\n"
+        self._override(m1, "replace", refused)
+        engine, report = m1.sync()
+        self.assertFalse(agent.exists())
+        self.assertEqual(claude.read_text(encoding="utf-8"), refused)
+        self.assertTrue(m1.path(".kiro", "skills", "review", "SKILL.md").is_file())
+        self.assertEqual([a["key"] for a in Alerts(m1.layout).open()], ["kiro-refused:writing/helper"])
+        self.assertIn("Bahs", Alerts(m1.layout).open()[0]["message"])
+        self._override(m1, "replace", refused.replace("Bahs", "Bash"))
+        m1.sync()
+        self.assertTrue(agent.is_file())
+        self.assertEqual(Alerts(m1.layout).open(), [])
+
+    def test_doctor_reads_the_text_an_overridden_kiro_copy_was_made_from(self):
+        _config(self)
+        m1 = self.machine("m1", apps=("kiro",))
+        with m1.env(), contextlib.redirect_stdout(io.StringIO()):
+            commands.write_launcher(m1.layout)
+        self._override(m1, "replace", "---\nname: helper\ndescription: d\ntools: Read, TodoWrite\n---\nOnly read.\n")
+        m1.sync()
+        out = io.StringIO()
+        with m1.env(), contextlib.redirect_stdout(out):
+            cli.main(["doctor"])
+        self.assertIn("does not get TodoWrite", out.getvalue())
 
     def test_sync_and_uninstall_carry_on_past_a_broken_kiro_hooks_file(self):
         self.standard_config()

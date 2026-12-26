@@ -84,11 +84,12 @@ def _short_path(path: str) -> str:
 
 
 def shell_command(parts: List[str], windows: bool) -> Optional[str]:
-    """The command Kiro's shell runs, or None when it cannot be written safely.
+    """The dispatcher's command for Kiro, before `fail_open` wraps it, or None when it cannot be written safely.
 
-    Kiro's documentation does not say which shell runs a hook on Windows. A command with no
-    quotes and forward slashes reads the same in cmd, PowerShell, and Bash, so each part must
-    need no quoting; a path with spaces is written in its short form.
+    On Windows each part must need no quoting, so it reads the same however the shell around it is
+    written: forward slashes, and the short form of a path that holds a space. Elsewhere each part is
+    quoted for sh. Kiro's documentation does not say which shell runs a hook; see `fail_open` for what
+    the CLI does. No live Kiro session has run either form.
     """
     if not windows:
         return " ".join(shlex.quote(part) for part in parts)

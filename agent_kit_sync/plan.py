@@ -126,6 +126,7 @@ class Plan:
     skipped: Dict[str, str] = field(default_factory=dict)
     errors: List[str] = field(default_factory=list)
     failed: List[str] = field(default_factory=list)   # modules that could not be rendered
+    refused: Dict[str, str] = field(default_factory=dict)   # item key to why one of its copies is not written
     unread: Dict[str, gitops.GitReadError] = field(default_factory=dict)   # failed modules Git could not read a file of
     cursor_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Cursor
     antigravity_blocks: List[Tuple[str, str, str]] = field(default_factory=list)   # (module, item, text) of each section for Antigravity
@@ -148,6 +149,7 @@ class Plan:
         self.antigravity_blocks = [b for b in self.antigravity_blocks if b[0] != name]
         self.kiro_blocks = [b for b in self.kiro_blocks if b[0] != name]
         self.scoped = [d for d in self.scoped if d.module != name]
+        self.refused = {key: why for key, why in self.refused.items() if key.split("/", 1)[0] != name}
         if name not in self.failed:
             self.failed.append(name)
 
@@ -606,6 +608,7 @@ class Planner:
                 # Drop whatever this module planned, so the engine keeps its previous copies. A file of a
                 # pinned or held version that Git could not read fails the module with Git's own error.
                 del plan.copies[before[0]:], plan.sections[before[1]:], plan.settings[before[2]:], plan.hooks[before[3]:], plan.vault_files[before[4]:], plan.mcp_servers[before[5]:], plan.cursor_blocks[before[6]:], plan.antigravity_blocks[before[7]:], plan.scoped[before[8]:], plan.kiro_blocks[before[9]:]
+                plan.refused = {key: why for key, why in plan.refused.items() if key.split("/", 1)[0] != module.name}
                 plan.errors.append(f"module {module.name}: {error}")
                 plan.failed.append(module.name)
                 plan.skipped[module.name] = f"error: {error}"
@@ -802,7 +805,10 @@ class Planner:
             if app == "codex":
                 data, kind = render.render_agent_codex(source, values), "agent-codex"
             elif app == "kiro":
-                data, kind = self._kiro_agent(module, item, source, values)
+                made = self._kiro_agent(plan, module, item, source, values)
+                if made is None:
+                    continue
+                data, kind = made
             else:
                 data, kind = render.render_agent_md(source, app, values).text, "agent-md"
             if app not in ("codex", "kiro"):
@@ -814,17 +820,29 @@ class Planner:
                 project_root=root, main_root=self._main_of(root), path=dest, source_rel=rel, data=data.encode("utf-8"), executable=False, render_kind=kind, code=has_hooks, local=module.local,
             ))
 
-    def _kiro_agent(self, module: Module, item: Item, source: str, values: render.Values) -> Tuple[str, str]:
-        """(Kiro's JSON, its render kind). A local override changes the Markdown first, because the copy is not Markdown."""
-        prepend, append, replace = self._local_text(module.name, item.name)
-        if replace is None and prepend is None and append is None:
-            return kiro_agents.render_agent_kiro(source, values), "agent-kiro"
+    def kiro_overridden(self, module: str, item: str, source: str, values: render.Values) -> Optional[str]:
+        """The Markdown a Kiro subagent is made from when a local override changes it, or None when none does.
+
+        The module's file is rendered first and the local text goes around it as written, as for the other apps.
+        """
+        prepend, append, replace = self._local_text(module, item)
         if replace is not None:
-            source = replace.decode("utf-8")
-        else:
-            from .sections import wrap_local
-            source = wrap_local(source, prepend, append)
-        return kiro_agents.render_agent_kiro(source, values), "local-agent-kiro"
+            return replace.decode("utf-8")
+        if prepend is None and append is None:
+            return None
+        from .sections import wrap_local
+        return wrap_local(kiro_agents.kiro_markdown(source, values), prepend, append)
+
+    def _kiro_agent(self, plan: Plan, module: Module, item: Item, source: str, values: render.Values) -> Optional[Tuple[str, str]]:
+        """(Kiro's JSON, its render kind), or None when a local override leaves a header Kiro's copy cannot be made from."""
+        text = self.kiro_overridden(module.name, item.name, source, values)
+        if text is None:
+            return kiro_agents.render_agent_kiro(source, values), "agent-kiro"
+        try:
+            return kiro_agents.render_agent_kiro(text, None), "local-agent-kiro"
+        except render.RenderError as error:
+            plan.refused[item.key] = f"agent-kit-sync wrote no Kiro copy of {item.key}, because with this machine's override {error}. Fix the override file, then sync again."
+            return None
 
     def _hook_args(self, module: Module, item: Item) -> List[str]:
         """The hook's args with this machine's values; {{kit.app}} is filled in when the hook runs."""

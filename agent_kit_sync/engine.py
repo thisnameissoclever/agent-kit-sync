@@ -3320,6 +3320,12 @@ class Engine:
             name = alert.get("key", "")[len("module:"):] if alert.get("key", "").startswith("module:") else None
             if name and name not in plan.failed and not any(m.name == name for m in effective):
                 self.alerts.close(alert["key"])  # Such as a module kept while it left the config repo, now removed.
+        for key, message in plan.refused.items():
+            self.alerts.raise_(f"kiro-refused:{key}", message, "agent-kit-sync status")
+        for alert in self.alerts.open():
+            prefix, _, key = alert.get("key", "").partition(":")
+            if prefix == "kiro-refused" and key not in plan.refused and key.split("/", 1)[0] not in plan.failed:
+                self.alerts.close(alert["key"])
         previous_hooks = [h for h in self.index.hooks if h["module"] in self.failed_modules]
         hooks = previous_hooks + [
             {"module": h.module, "name": h.name, "path": str(h.path), "events": h.events, "tools": h.tools, "exclude_tools": h.exclude_tools, "protocol": h.protocol,

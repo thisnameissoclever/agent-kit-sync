@@ -600,23 +600,29 @@ def _kiro_dropped_tools(layout: Layout, machine, index) -> List[str]:
     """A line for each installed Kiro agent that lacks a tool its source names."""
     from . import kiro_agents
     from .model import load_inventory, load_local_modules
-    from .plan import values_for
+    from .plan import Planner, values_for
+    from .tree import Tree
     notes: List[str] = []
     try:
         modules = {m.name: m for m in list(load_inventory(layout.config).modules) + list(load_local_modules(layout))}
     except Exception as error:  # noqa: BLE001 - doctor reports the config repo's problems elsewhere.
         return [f"Kiro agents' tools were not checked: {error}"]
+    planner = Planner(layout, machine, list(modules.values()), lambda module, item: Tree(module.root))
     for entry in index.copies.values():
         if entry.get("render_kind") not in ("agent-kiro", "local-agent-kiro"):
             continue
-        module = modules.get(entry["item_key"].split("/", 1)[0])
+        name, _, item = entry["item_key"].partition("/")
+        module = modules.get(name)
         if module is None:
             continue
         source = read_or_none(module.root / entry["source_rel"])
         if source is None:
             continue
         try:
-            dropped = kiro_agents.unmapped_tools(source.decode("utf-8"), values_for(layout, machine, module.name, "kiro", {}))
+            text, values = source.decode("utf-8"), values_for(layout, machine, module.name, "kiro", {})
+            if entry["render_kind"] == "local-agent-kiro":
+                text, values = planner.kiro_overridden(module.name, item, text, values), None
+            dropped = kiro_agents.unmapped_tools(text, values)
         except Exception:  # noqa: BLE001 - such as a hook placeholder, which only a sync can fill in.
             continue
         if dropped:
