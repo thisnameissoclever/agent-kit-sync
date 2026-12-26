@@ -296,10 +296,11 @@ The module's `apps` list picks the target apps. It does not depend on which apps
 | Codex | `.codex/agents/NAME.toml` | `.agents/skills/NAME/` |
 | Antigravity | `.agents/agents/NAME.md` | `.agents/skills/NAME/` |
 | Cursor | `.cursor/agents/NAME.md`, only when `.claude/agents` and `.codex/agents` have none | `.agents/skills/NAME/` |
+| Kiro | `.kiro/agents/NAME.json` | `.agents/skills/NAME/` |
 
 Sources are `.claude/agents/NAME.md` and `.agents/agents/NAME.md` for subagents, and `.claude/skills/NAME/` and `.agents/skills/NAME/` for skills. `.claude` wins when both exist. An app that already has a file written by hand keeps it. A subagent written only as `.codex/agents/NAME.toml` is not copied; `status` says so.
 
-A copy holds the name, the description, and the body. It never holds `model`, because one app's model name means nothing to another. A subagent whose `tools` hold no `Edit` or `Write` gets `sandbox_mode = "read-only"` for Codex and `readonly: true` for Cursor, and otherwise `workspace-write`; a subagent with no `tools` list can edit. `permissionMode: plan` and `readonly: true` also make a copy read-only. Antigravity gets `subagent: true`, `mainAgent: false`, and the Antigravity names of `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `WebFetch`, and `WebSearch`; other tools are left out.
+A copy holds the name, the description, and the body. It never holds `model`, because one app's model name means nothing to another. A subagent whose `tools` hold no `Edit` or `Write` gets `sandbox_mode = "read-only"` for Codex and `readonly: true` for Cursor, and otherwise `workspace-write`; a subagent with no `tools` list can edit. `permissionMode: plan` and `readonly: true` also make a copy read-only. Antigravity gets `subagent: true`, `mainAgent: false`, and the Antigravity names of `Read`, `Grep`, `Glob`, `Bash`, `Edit`, `Write`, `WebFetch`, and `WebSearch`; other tools are left out. Kiro gets a JSON agent file holding the Kiro tools that the source's tool names stand for, written by the same converter that writes your own subagents for Kiro; a tool with no Kiro counterpart is left out, and a source that the converter refuses gets no Kiro copy.
 
 A copy never allows more than its source. When an app cannot express a limit, that app gets no copy, an earlier unedited copy is deleted, and `status` says why:
 
@@ -308,7 +309,7 @@ A copy never allows more than its source. When an app cannot express a limit, th
 - A Claude Code copy is not made from a `.agents` source that names a tool with no Claude Code name.
 - A list or header written in a form the tool does not read means no copy.
 
-Skills are read the same way, from the `SKILL.md` header. `name`, `description`, `license`, `metadata`, `version`, `compatibility`, `when_to_use`, `argument-hint`, `arguments`, `allowed-tools`, `model`, `effort`, `shell`, and `user-invocable` limit nothing. A Claude Code copy also keeps `disable-model-invocation`, `disallowed-tools`, `hooks`, `context`, `agent`, and `paths`. A skill that sets one of those gets no copy in `.agents/skills`, which Codex, Antigravity, and Cursor all read, and a skill with any other field gets no copy at all. An `agents/openai.yaml` that sets `allow_implicit_invocation` to false counts as a limit too.
+Skills are read the same way, from the `SKILL.md` header. `name`, `description`, `license`, `metadata`, `version`, `compatibility`, `when_to_use`, `argument-hint`, `arguments`, `allowed-tools`, `model`, `effort`, `shell`, and `user-invocable` limit nothing. A Claude Code copy also keeps `disable-model-invocation`, `disallowed-tools`, `hooks`, `context`, `agent`, and `paths`. A skill that sets one of those gets no copy in `.agents/skills`, which Codex, Antigravity, Cursor, and Kiro all read, and a skill with any other field gets no copy at all. An `agents/openai.yaml` that sets `allow_implicit_invocation` to false counts as a limit too.
 
 Cursor also reads `.claude/agents` and `.codex/agents`. When it relies on a file there that it would have got no copy of, `status` says so.
 

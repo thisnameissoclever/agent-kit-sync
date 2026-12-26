@@ -14,7 +14,7 @@ from unittest import mock
 
 from support import IDENTITY, git
 from test_project_sections import Case
-from agent_kit_sync import gitops, mirrors, project_skills, toml
+from agent_kit_sync import gitops, kiro_agents, mirrors, project_skills, render, toml
 from agent_kit_sync.cli import main
 from agent_kit_sync.model import ConfigError, load_module
 from agent_kit_sync.project_scope import resolved_path
@@ -100,7 +100,8 @@ class MirrorCase(Case):
         return mirrors.load_state(machine.layout)["example-owner/sample-app"]
 
 
-GENERATED = {".codex/agents/reviewer.toml", ".agents/agents/reviewer.md", ".agents/skills/deploy/SKILL.md", ".agents/skills/deploy/run.sh"}
+GENERATED = {".codex/agents/reviewer.toml", ".agents/agents/reviewer.md", ".kiro/agents/reviewer.json", ".agents/skills/deploy/SKILL.md",
+             ".agents/skills/deploy/run.sh"}
 
 
 class ParsingTests(MirrorCase):
@@ -130,6 +131,63 @@ class ParsingTests(MirrorCase):
                 self.load(text)
 
 
+class KiroTargetTests(MirrorCase):
+    APPS = 'apps = ["claude", "codex", "antigravity", "kiro"]\n'
+    COPY = ".kiro/agents/reviewer.json"
+
+    def blob(self, path):
+        return gitops.run(self.bare, "cat-file", "blob", "main:" + path).stdout
+
+    def test_the_copy_is_the_converters_output_and_the_manifest_matches(self):
+        source = ("---\nname: reviewer\ndescription: Review a change\ntools: Read, Grep, Bash, Edit\ndisallowedTools: Write\n"
+                  "permissionMode: plan\n---\nLook at the change.\n")
+        machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
+        self.publish({".claude/agents/reviewer.md": source})
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertEqual(self.blob(self.COPY), kiro_agents.render_plain_agent_kiro(source).encode("utf-8"))
+        entry = self.manifest()[self.COPY]
+        self.assertEqual(entry["source"], ".claude/agents/reviewer.md")
+        self.assertEqual(entry["source_hash"], mirrors.sha256(self.blob(".claude/agents/reviewer.md")))
+        self.assertEqual(entry["copy_hash"], mirrors.sha256(self.blob(self.COPY)))
+
+    def test_a_refused_definition_loses_only_its_kiro_copy(self):
+        machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
+        machine.sync()
+        others = (".codex/agents/reviewer.toml", ".agents/agents/reviewer.md")
+        before = {path: self.blob(path) for path in others}
+        real = kiro_agents.render_plain_agent_kiro
+
+        def refuse(markdown):
+            if "name: reviewer" in markdown:
+                raise render.RenderError("it sets hooks, which Kiro's copy cannot express")
+            return real(markdown)
+
+        self.publish({".claude/agents/fixer.md": EDITOR})
+        with mock.patch.object(kiro_agents, "render_plain_agent_kiro", refuse):
+            engine, _report = machine.sync()
+            self.clean(engine)
+            out = io.StringIO()
+            with machine.env(), redirect_stdout(out):
+                self.assertEqual(main(["mirrors", "--dry-run"]), 0)
+        self.assertNotIn(self.COPY, self.files())
+        self.assertNotIn(self.COPY, self.manifest())
+        self.assertIn(".kiro/agents/fixer.json", self.files())
+        self.assertEqual({path: self.blob(path) for path in others}, before)
+        self.assertIn("agents/reviewer: no copy for kiro: it sets hooks", out.getvalue())
+
+    def test_removing_kiro_from_the_apps_removes_its_copies(self):
+        machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
+        machine.sync()
+        self.assertIn(self.COPY, self.files())
+        self.change(self.APPS.replace(', "kiro"', "") + MANIFEST)
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertFalse([path for path in self.files() if path.startswith(".kiro/")])
+        self.assertFalse([path for path in self.manifest() if path.startswith(".kiro/")])
+        self.assertIn(".codex/agents/reviewer.toml", self.files())
+
+
 class SyncTests(MirrorCase):
     def test_copies_are_generated_committed_and_pushed(self):
         machine, _repo = self.setup_mirror(MANIFEST + 'commit_trailers = ["Changelog: none"]\n')
@@ -157,7 +215,7 @@ class SyncTests(MirrorCase):
         self.assertNotIn("Co-Authored", message)
         self.assertEqual(git(self.bare, "rev-list", "--count", f"{before}..main").strip(), "1")
         status = self.status(machine)
-        self.assertIn("4 generated file(s) on main", status)
+        self.assertIn("5 generated file(s) on main", status)
         self.assertIn("copy: .codex/agents/reviewer.toml", status)
 
     def test_an_editing_agent_gets_a_writing_sandbox_and_a_folded_description(self):
@@ -252,13 +310,13 @@ class SyncTests(MirrorCase):
         self.assertEqual(self.files(), {"README.md", ".agents/skills/deploy/notes.txt", mirrors.MANIFEST})   # The manifest stays: it says the mirror is started.
 
     def test_files_it_did_not_write_and_excluded_items_are_left_out(self):
-        manifest = MANIFEST + 'exclude = ["codex:agents/reviewer", "skills/deploy"]\n'
+        manifest = MANIFEST + 'exclude = ["codex:agents/reviewer", "kiro:agents/reviewer", "skills/deploy"]\n'
         machine, _repo = self.setup_mirror(manifest)
         self.publish({".agents/agents/reviewer.md": "by hand\n", ".codex/agents/only-toml.toml": 'name = "only-toml"\n'})
         head = self.head()
         engine, _report = machine.sync()
         self.clean(engine)
-        self.assertEqual(self.head(), head)   # Claude has it, Antigravity has a hand-made one, Codex is excluded.
+        self.assertEqual(self.head(), head)   # Claude has it, Antigravity has a hand-made one, Codex and Kiro are excluded.
         self.assertIn("skipped agents/only-toml: it is written only as a Codex TOML file", self.status(machine))
 
     def test_cursor_gets_a_copy_only_when_neither_claude_nor_codex_has_one(self):

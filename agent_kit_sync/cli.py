@@ -49,7 +49,7 @@ def cmd_sync(args, layout: Layout) -> int:
             with run_lock(layout, wait=0 if args.background else 30):
                 if uninstall_mark(layout) != mark:
                     if not args.background:
-                        say("agent-kit-sync was uninstalled while this sync waited, so it did nothing.")
+                        say("An uninstall of agent-kit-sync was started while this sync waited, so it did nothing.")
                     return code
                 if not args.background:
                     allow_hook_work(layout)

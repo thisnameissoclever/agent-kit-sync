@@ -32,7 +32,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
-from . import gitops, mirror_push, project_scope, project_skills, render
+from . import gitops, kiro_agents, mirror_push, project_scope, project_skills, render
 from .fsutil import atomic_write, read_or_none, sha256
 from .mirror_push import folder_of
 from .paths import APPS, Layout
@@ -340,14 +340,23 @@ def _known_tools(agent: Agent) -> Optional[str]:
     return ", ".join(agent.tools)
 
 
-def _claude_copy(agent: Agent) -> str:
+def _claude_fields(agent: Agent) -> List[str]:
+    """The header lines that give a definition the source's limits under Claude Code's names."""
     tools = _known_tools(agent)
     extra = [] if tools is None else [f"claude.tools: {tools}"]
     if agent.disallowed:
         extra.append(f"claude.disallowedTools: {', '.join(agent.disallowed)}")
     if agent.read_only:
         extra.append("claude.permissionMode: plan")
-    return render.render_agent_md(_canonical(agent, extra), "claude", _no_values()).text
+    return extra
+
+
+def _claude_copy(agent: Agent) -> str:
+    return render.render_agent_md(_canonical(agent, _claude_fields(agent)), "claude", _no_values()).text
+
+
+def _kiro_copy(agent: Agent) -> str:
+    return kiro_agents.render_plain_agent_kiro(_canonical(agent, _claude_fields(agent)))   # Kiro's converter reads Claude Code's names.
 
 
 def _shell_keeping(agent: Agent) -> None:
@@ -416,6 +425,7 @@ TARGETS: Dict[str, Target] = {
     "codex": Target(".codex/agents", ".toml", _codex_copy, ".agents/skills"),
     "antigravity": Target(".agents/agents", ".md", _antigravity_copy, ".agents/skills"),
     "cursor": Target(".cursor/agents", ".md", _cursor_copy, ".agents/skills", also_reads=("claude", "codex")),
+    "kiro": Target(".kiro/agents", ".json", _kiro_copy, ".agents/skills"),
 }
 
 

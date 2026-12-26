@@ -182,6 +182,7 @@ class RenderingTests(unittest.TestCase):
             "codex": 'name = "reviewer"\ndescription = "Review a change"\nsandbox_mode = "read-only"\ndeveloper_instructions = \'\'\'\nLook at the change.\n\'\'\'\n',
             "antigravity": "---\nname: reviewer\ndescription: Review a change\nsubagent: true\nmainAgent: false\ntools: [view_file, read_file, grep_search]\n---\nLook at the change.\n",
             "cursor": "---\nname: reviewer\ndescription: Review a change\nreadonly: true\n---\nLook at the change.\n",
+            "kiro": '{\n  "name": "reviewer",\n  "description": "Review a change",\n  "prompt": "Look at the change.\\n",\n  "tools": [\n    "read"\n  ]\n}\n',
         },
     }
 
@@ -785,7 +786,7 @@ class PrePushTests(HardCase):
         self.assertEqual(self.worktrees(repo), before)
 
     def test_a_hook_named_in_the_configuration_runs_in_the_temporary_worktree(self):
-        if mirrors.mirror_push.gitops.out(self.tmp, "version").split()[2].split(".")[:2] < ["2", "54"]:
+        if tuple(map(int, mirrors.mirror_push.gitops.out(self.tmp, "version").split()[2].split(".")[:2])) < (2, 54):
             self.skipTest("Git 2.54 or later reads hook.<name>.command")
         machine, repo = self.setup_mirror()
         git(repo, "config", "hook.check.command", "git rev-parse --show-toplevel >&2; echo refused-by-config >&2; false")
