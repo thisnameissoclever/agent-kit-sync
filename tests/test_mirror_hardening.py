@@ -296,11 +296,15 @@ class SkillHeaderFormTests(HardCase):
             "header indented as a whole": f"---\n{indented}---\nRun.\n",
             "a limit nested under another key": f"---\n{body}metadata:\n  {limit}---\nRun.\n",
             "a header never closed": f"---\n{body}{limit}Run.\n",
+            "a --- inside a block value": f"---\n{body}metadata: |\n  ---\n{limit}---\nRun.\n",
+            "an indented --- line": f"---\n{body}  ---\n{limit}---\nRun.\n",
+            "a --- with a trailing space": f"---\n{body}--- \n{limit}---\nRun.\n",
         }
         for name, text in forms.items():
             with self.subTest(name):
                 self.assertTrue(mirrors.skill_refusal(".agents/skills", text.encode(), None))
         self.assertEqual(mirrors.skill_refusal(".agents/skills", f"---\n{body}disable-model-invocation: false\n---\nRun.\n".encode(), None), "")
+        self.assertEqual(mirrors.skill_refusal(".agents/skills", f"---\n{body}---\nRun.\n\n--- \nMore.\n  ---\n".encode(), None), "")
         self.assertEqual(mirrors.skill_refusal(".agents/skills", b"No header.\n", None), "")
 
     def test_every_form_of_the_codex_setting_counts(self):
@@ -408,7 +412,12 @@ class CurrentPlanTests(HardCase):
         with mock.patch.object(mirrors, "push", push):
             self.sync(machine)
         self.assertNotEqual(git(repo, "for-each-ref", "refs/agent-kit-sync/"), "", "cleaned up as after an uninstall")
-        self.assertIn(KEY, mirrors.load_state(machine.layout))
+        self.assertNotIn("copies", self.state(machine))   # The push landed, and this run stopped before recording it.
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(self.head(), head, "the copies were committed twice")
+        self.assertEqual(sorted(self.manifest()), self.state(machine)["copies"])
 
     def test_a_plan_that_cannot_be_read_is_not_an_uninstall(self):
         self.damaged_during_a_push(lambda path: path.write_bytes(b"\x00 not json"))
@@ -440,6 +449,21 @@ class CurrentPlanTests(HardCase):
         self.finish(machine, waiting)
         self.assertEqual(self.head(), head)
         self.assertEqual(git(repo, "for-each-ref", "refs/agent-kit-sync/"), "")
+
+    def test_an_uninstall_while_the_commit_is_built_stops_the_push(self):
+        machine, _repo = self.setup_mirror()
+        waiting = self.deferred(machine)
+        real, done = mirrors.make_commit, []
+
+        def make_commit(*args):
+            commit = real(*args)
+            done.append(self.command(machine, "uninstall", "--yes", "--without-sync"))
+            return commit
+
+        with mock.patch.object(mirrors, "make_commit", make_commit), mock.patch.object(mirrors, "push", return_value=("pushed", "")) as pushed:
+            self.finish(machine, waiting)
+        self.assertEqual(done[0][0], 0, done[0][1])
+        self.assertEqual(pushed.call_count, 0)
 
     def test_an_older_run_keeps_the_record_of_a_repository_named_since(self):
         machine, _repo = self.setup_mirror()
@@ -938,6 +962,93 @@ class PrePushTests(HardCase):
         self.assertEqual(self.head(), head, "pushed without the hook")
         self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
         self.assertIn("pre-push hook that the temporary worktree would not run", self.messages(engine))
+        self.assertEqual(self.temporary(machine), [])
+
+    MARK = '#!/bin/sh\npwd >> "$(git rev-parse --git-common-dir)/hook-ran"\n'
+
+    def committed_hook(self, repo):
+        """A runnable .githooks/pre-push on the primary branch and in the checkout."""
+        self.publish({".githooks/pre-push": self.MARK})
+        git(self.dev, "update-index", "--chmod=+x", ".githooks/pre-push")
+        git(self.dev, "commit", "-q", "-m", "make the hook runnable")
+        git(self.dev, "push", "-q", "origin", "HEAD:main")
+        git(repo, "pull", "-q")
+        return repo / ".githooks"
+
+    def include(self, repo, condition, folder):
+        extra = self.tmp / "extra.gitconfig"
+        extra.write_bytes(f"[core]\n\thooksPath = {folder}\n".encode("utf-8"))
+        git(repo, "config", f"includeIf.{condition}.path", extra.as_posix())
+
+    def assert_the_hook_runs(self, machine, repo, folder):
+        found = git(repo, "rev-parse", "--git-path", "hooks/pre-push").strip()
+        self.assertTrue(os.path.samefile(os.path.join(repo, found), folder / "pre-push"), "the checkout does not use the hook")
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertLessEqual(GENERATED, self.files())
+        ran, = (repo / ".git" / "hook-ran").read_text().splitlines()
+        self.assertIn("agent-kit-sync-push-", ran)
+
+    def test_a_hooks_path_included_on_a_branch_is_run(self):
+        machine, repo = self.setup_mirror()
+        folder = self.committed_hook(repo)
+        self.include(repo, "onbranch:main", ".githooks")
+        self.assert_the_hook_runs(machine, repo, folder)
+
+    def test_a_hooks_path_included_for_the_checkouts_git_folder_is_run(self):
+        machine, repo = self.setup_mirror()
+        folder = self.committed_hook(repo)
+        self.include(repo, f"gitdir/i:{repo.as_posix()}/.git", ".githooks")
+        self.assert_the_hook_runs(machine, repo, folder)
+
+    def test_an_outside_hooks_path_included_on_a_branch_is_run(self):
+        machine, repo = self.setup_mirror()
+        folder = self.tmp / "shared-hooks"
+        self.local_hook(folder, self.MARK)
+        self.include(repo, "onbranch:main", folder.as_posix())
+        self.assert_the_hook_runs(machine, repo, folder)
+
+    def test_a_plain_hooks_path_setting_is_run(self):
+        machine, repo = self.setup_mirror()
+        folder = self.committed_hook(repo)
+        git(repo, "config", "core.hooksPath", ".githooks")
+        self.assert_the_hook_runs(machine, repo, folder)
+
+    def test_an_included_absolute_hooks_path_into_the_checkout_is_run(self):
+        machine, repo = self.setup_mirror()
+        folder = self.committed_hook(repo)
+        self.include(repo, "onbranch:main", folder.as_posix())
+        self.assert_the_hook_runs(machine, repo, folder)
+
+    def test_a_hooks_path_in_the_checkouts_worktree_configuration_is_run(self):
+        machine, repo = self.setup_mirror()
+        folder = self.committed_hook(repo)
+        git(repo, "config", "extensions.worktreeConfig", "true")
+        git(repo, "config", "--worktree", "core.hooksPath", ".githooks")
+        self.assert_the_hook_runs(machine, repo, folder)
+
+    def test_one_of_two_configured_hooks_missing_from_the_worktree_stops_the_push(self):
+        machine, repo = self.setup_mirror()
+        git(repo, "config", "hook.everywhere.command", "true")
+        git(repo, "config", "hook.everywhere.event", "pre-push")
+        extra = self.tmp / "extra.gitconfig"
+        extra.write_bytes(b'[hook "on main"]\n\tcommand = true\n\tevent = pre-push\n')
+        git(repo, "config", "includeIf.onbranch:main.path", extra.as_posix())
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head, "pushed without the hook")
+        self.assertIn("applies only to the checkout", self.messages(engine))
+
+    def test_a_husky_script_the_new_commit_lacks_stops_the_push(self):
+        machine, repo = self.setup_mirror()
+        self.publish({".husky/pre-push": self.RECORD})
+        git(repo, "pull", "-q")
+        self.husky(repo)
+        self.publish({".husky/pre-push": None})
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.head(), head, "pushed without the check")
+        self.assertIn("the new commit has none", self.messages(engine))
         self.assertEqual(self.temporary(machine), [])
 
 

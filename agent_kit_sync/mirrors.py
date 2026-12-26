@@ -263,7 +263,10 @@ def _skill_header(text: str) -> List[str]:
     lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     if lines[0].strip() != "---":
         return []
-    end = next((number for number in range(1, len(lines)) if lines[number].strip() == "---"), None)
+    end = next((number for number in range(1, len(lines)) if lines[number] == "---"), None)
+    if any(line.strip() == "---" for line in lines[1:end]):
+        # A reader may or may not end the header there, so what follows could be read either way.
+        raise Unrenderable("it has a --- line that is indented or followed by spaces")
     if end is None:
         raise Unrenderable("it is never closed")
     header = [line + "\n" for line in lines[1:end]]
@@ -733,8 +736,9 @@ def _git(root: Path, *args: str, env: Optional[dict] = None, data: Optional[byte
 
 
 def _remote(root: Path, *args: str, timeout: int = FETCH_TIMEOUT):
-    """A command that talks to origin, run as the repository configures Git. This tool's own `-c` settings would reach the
-    repository's hooks through the environment, so none are passed."""
+    """A command that talks to origin, run as the repository configures Git. A `-c` setting reaches the repository's hooks
+    through the environment, so this tool's usual ones are not passed. The one exception is the `core.hooksPath` that
+    `mirror_push.map_hooks` asks a push to carry, which Git commands run by the hook inherit."""
     return gitops.run(root, *args, check=False, timeout=timeout, plain=True)
 
 
@@ -950,7 +954,8 @@ def _tail(text: str) -> str:
 
 
 def push(root: Path, commit: str, primary: str, options=()) -> Tuple[str, str]:
-    """("pushed" | "behind" | "offline" | "refused", the reason). Never forces and never skips a hook.
+    """("pushed" | "behind" | "offline" | "refused", the reason). Never forces and never passes --no-verify. `options`
+    come from `mirror_push.map_hooks`, which has already stopped a push that would leave the checkout's hook out.
 
     After a push that ran out of time, the remote is asked what it holds before anything is decided.
     """
@@ -972,7 +977,7 @@ def push(root: Path, commit: str, primary: str, options=()) -> Tuple[str, str]:
     if any(word in line for line in refused for word in races):
         return "behind", redact(text)
     # A pre-push hook's own output can look like a network failure, so with a hook the remote has the last word.
-    if not refused and _transient(text) and (not mirror_push.active_hook(root) or _ask(root, "--heads", "origin", primary)[0] != "ok"):
+    if not refused and _transient(text) and (not mirror_push.active_hook(root, options) or _ask(root, "--heads", "origin", primary)[0] != "ok"):
         return "offline", redact(text.strip()[-400:])
     return "refused", _tail(text)
 
@@ -1307,7 +1312,7 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
                 record.update(fingerprint=seen, blocked=why, note="nothing was pushed")
                 alerts.raise_(alert, f"agent-kit-sync did not push copies to {repository}: {why}", "agent-kit-sync repair")
                 return
-            hooked = mirror_push.active_hook(where)
+            hooked = mirror_push.active_hook(where, options)
             outcome, reason = push(where, commit, primary, options)
         if outcome == "pushed":
             _pushed(engine, key, repository, specs, root, base, commit, seen, primary, result, record)

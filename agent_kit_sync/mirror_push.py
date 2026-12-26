@@ -6,8 +6,10 @@ commit from before the hook existed, so every push comes from a temporary linked
 kit's state folder, and Git finds the hook there. Making it runs no checkout hook, and this tool places no project items
 in it (`project_skills.TEMPORARY_PREFIX`).
 
-A `core.hooksPath` inside the checkout means the same place inside the worktree, so the hook runs as the new commit has it.
-A folder there that the commit holds no file of was generated in the checkout, as by Husky, and is copied over.
+The push is told the folder the checkout's Git uses (`map_hooks`), since a setting from an `includeIf` or from the
+checkout's own `config.worktree` does not reach the worktree. A folder inside the checkout's files means the same place
+inside the worktree, so the hook runs as the new commit has it. A folder there that the commit holds no file of was
+generated in the checkout, as by Husky, and is copied over.
 
 Only worktrees this tool made are ever removed: their folder is under the kit's folder and has the prefix. Removal deletes
 a link a hook left there as a link, never what it points to, and runs no `git worktree prune`, which would also forget
@@ -50,32 +52,45 @@ def _git(root: Path, layout: Layout, *args: str, check: bool = True, timeout: in
     return gitops.run(root, *quiet, *args, check=check, timeout=timeout, strip_config=True)
 
 
-def _hook_file(root: Path) -> bool:
-    """Whether Git would find a pre-push hook file for a push from `root`."""
-    found = gitops.run(root, "rev-parse", "--git-path", "hooks/pre-push", strip_config=True).stdout.decode("utf-8", "replace").strip()
-    path = Path(found) if os.path.isabs(found) else Path(root) / found
-    return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+def _hook_path(root: Path, options=()) -> Path:
+    """The pre-push file Git would run for a push from `root` with `options`, whether or not it exists. Git is run as
+    the push runs it, and a Git that cannot answer raises, so nothing is pushed."""
+    found = gitops.run(root, *options, "rev-parse", "--git-path", "hooks/pre-push", plain=True).stdout.decode("utf-8", "surrogateescape")
+    found = found.rstrip("\r\n")
+    return Path(found) if os.path.isabs(found) else Path(root) / found
 
 
-def _configured_hook(root: Path) -> bool:
-    """Whether the repository's configuration names a pre-push hook (`hook.<name>.event`)."""
-    listed = gitops.run(root, "config", "--get-regexp", r"^hook\..*\.event$", check=False, strip_config=True).stdout.decode("utf-8", "replace")
-    for line in listed.splitlines():
-        key, _, event = line.partition(" ")
+def _config(root: Path, *args: str) -> str:
+    """What `git config` answers, as a push from `root` would read it. "" when nothing is set; raises when Git cannot say."""
+    done = gitops.run(root, "config", *args, check=False, plain=True)
+    if done.returncode not in (0, 1):
+        raise gitops.GitError(("config", *args), done.returncode, gitops.messages(done))
+    return done.stdout.decode("utf-8", "surrogateescape")
+
+
+def _configured_hooks(root: Path) -> set:
+    """(name, command) of each enabled pre-push hook the configuration names (`hook.<name>.event`)."""
+    found = set()
+    for record in _config(root, "-z", "--get-regexp", r"^hook\..*\.event$").split("\0"):
+        key, _, event = record.partition("\n")
         if event.strip() != "pre-push":
             continue
-        enabled = gitops.run(root, "config", "--type=bool", "--get", key[:-len("event")] + "enabled", check=False, strip_config=True)
-        if enabled.stdout.strip() != b"false":
-            return True
-    return False
+        name = key[:-len("event")]
+        if _config(root, "--type=bool", "--get", name + "enabled").strip() != "false":
+            found.add((name, _config(root, "--get", name + "command")))
+    return found
 
 
-def active_hook(root: Path) -> bool:
-    return _hook_file(root) or _configured_hook(root)
+def active_hook(root: Path, options=()) -> bool:
+    return _runnable(_hook_path(root, options)) or bool(_configured_hooks(root))
 
 
 def _runnable(path: Path) -> bool:
     return path.is_file() and (os.name == "nt" or os.access(path, os.X_OK))
+
+
+def _same(one: Path, other: Path) -> bool:
+    return os.path.normcase(os.path.realpath(one)) == os.path.normcase(os.path.realpath(other))
 
 
 def _inside(root: Path, folder: str):
@@ -97,31 +112,34 @@ def _inside(root: Path, folder: str):
 def map_hooks(layout: Layout, root: Path, where: Path):
     """Arrange for a push from the worktree `where` to run the pre-push hook as the new commit has it.
 
-    Returns (Git options for the push, why the push must not happen or ""). The second is set only when a hook that is
-    active in the checkout `root` would not run.
+    Returns (Git options for the push, why the push must not happen or ""). Git is asked which hook the checkout `root`
+    runs and which one the worktree would run with those options, and the push must not happen when the checkout has a
+    runnable one and the worktree would not run the one meant to take its place.
     """
-    if _configured_hook(root) and not _configured_hook(where):
+    if not _configured_hooks(root) <= _configured_hooks(where):
         return [], "its hook.<name> configuration applies only to the checkout"
-    listed = gitops.run(root, "config", "--path", "--get", "core.hooksPath", check=False, strip_config=True)
-    value = listed.stdout.decode("utf-8", "replace").rstrip("\r\n") if listed.returncode == 0 else ""
-    if not value:
-        return [], "" if not _hook_file(root) or _hook_file(where) else "it is not in the temporary worktree"
-    configured = os.path.join(str(root), value)   # An absolute value stands as it is.
-    rel = _inside(root, configured)
-    if rel is None:
-        if os.path.isabs(value):
-            return [], ""
-        # A relative path out of the checkout would lead elsewhere from the worktree, so say where the checkout means.
-        return ["-c", f"core.hooksPath={Path(os.path.abspath(configured)).as_posix()}"], ""
-    source, mapped = Path(configured), where / rel
-    options = ["-c", f"core.hooksPath={mapped.as_posix()}"] if os.path.isabs(value) else []
-    wanted = _runnable(source / "pre-push")
-    if not _git(where, layout, "ls-files", "-z", "--", f":(literal){rel}").stdout and wanted:
-        why = _copy_hooks(layout, source, where, rel)
-        if why:
-            return options, why
-    if wanted and not _runnable(mapped / "pre-push"):
-        return options, "its pre-push file is not committed, while other files in that folder are"
+    here = _hook_path(root)
+    wanted = _runnable(here)
+    folder = Path(os.path.abspath(here.parent))
+    configured = bool(_config(root, "--get", "core.hooksPath").strip())
+    rel = _inside(root, str(folder)) if configured else None
+    target = folder if rel is None else where / rel
+    options = ["-c", f"core.hooksPath={target.as_posix()}"] if configured else []
+    if rel is not None and wanted:
+        if not _git(where, layout, "ls-files", "-z", "--", f":(literal){rel}").stdout:
+            why = _copy_hooks(layout, folder, where, rel)
+            if why:
+                return options, why
+        if not _runnable(target / "pre-push"):
+            return options, "its pre-push file is not committed, while other files in that folder are"
+    if not wanted:
+        return options, ""
+    meant = target / "pre-push"
+    if not configured and not _same(_hook_path(where), meant):
+        options = ["-c", f"core.hooksPath={target.as_posix()}"]
+    there = _hook_path(where, options)
+    if not (_runnable(there) and _same(there, meant)):
+        return options, "Git in the temporary worktree would not find it"
     return options, ""
 
 
@@ -142,6 +160,9 @@ def _copy_hooks(layout: Layout, source: Path, where: Path, rel: str) -> str:
         return f"the hooks folder is not committed and holds more than {HOOKS_FILES} files"
     if sum(entry.st_size for entry in found.values()) > HOOKS_BYTES:
         return f"the hooks folder is not committed and holds more than {HOOKS_BYTES // (1024 * 1024)} MB"
+    # A generated wrapper, such as Husky's, runs the script beside its folder and passes when there is none.
+    if rel != "." and (source.parent / "pre-push").is_file() and not (where / rel).parent.joinpath("pre-push").is_file():
+        return "the checkout has a pre-push script beside the generated hooks folder and the new commit has none"
 
     def status() -> bytes:
         return _git(where, layout, "status", "--porcelain", "--untracked-files=all").stdout
