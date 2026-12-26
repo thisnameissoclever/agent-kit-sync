@@ -1,9 +1,10 @@
 """Where a mirror commit is pushed from.
 
 A repository's pre-push hook may require that the pushed commit is what is checked out and that nothing is uncommitted,
-and may run the repository's checks on those files. The person's own checkout cannot be used for that, so when a hook is
-active the push comes from a temporary linked worktree at the new commit, under the kit's state folder. Making it runs no
-checkout hook, and this tool places nothing in it (`project_skills.TEMPORARY_PREFIX`).
+and may run the repository's checks on those files. The person's own checkout cannot be used for that, and may sit on a
+commit from before the hook existed, so every push comes from a temporary linked worktree at the new commit, under the
+kit's state folder, and Git finds the hook there. Making it runs no checkout hook, and this tool places nothing in it
+(`project_skills.TEMPORARY_PREFIX`).
 
 Only worktrees this tool made are ever removed: their folder is under the kit's folder and has the prefix. Removal deletes
 a link a hook left there as a link, never what it points to, and runs no `git worktree prune`, which would also forget
@@ -67,22 +68,21 @@ def active_hook(root: Path) -> bool:
     return _hook_file(root) or _configured_hook(root)
 
 
-@contextmanager
-def pushing_from(layout: Layout, key: str, root: Path, commit: str, hooked: bool):
-    """The folder to push `commit` from: `root` itself without a pre-push hook, else a temporary worktree at `commit`.
+def loses_hook(root: Path, where: Path) -> bool:
+    """Whether a pre-push hook that is active in the checkout `root` would not run for a push from `where`, as when
+    `core.hooksPath` names a folder that is not committed."""
+    return (_hook_file(root) and not _hook_file(where)) or (_configured_hook(root) and not _configured_hook(where))
 
-    A hook folder that is not committed (`core.hooksPath` naming an untracked folder) would be missing in the worktree,
-    and the push would then run no hook at all. Such a repository is pushed from `root`, so its hook still runs.
-    """
-    if not hooked:
-        yield root
-        return
+
+@contextmanager
+def pushing_from(layout: Layout, key: str, root: Path, commit: str):
+    """A temporary worktree of `root` at `commit`, to push from."""
     where = _base(layout, key) / (TEMPORARY_PREFIX + secrets.token_hex(4))
     where.parent.mkdir(parents=True, exist_ok=True)
     try:
         _git(root, layout, "worktree", "add", "--quiet", "--detach", "--no-checkout", str(where), commit, timeout=CHECKOUT_TIMEOUT)
         _git(where, layout, "reset", "--quiet", "--hard", commit, timeout=CHECKOUT_TIMEOUT)
-        yield root if _hook_file(root) and not _hook_file(where) else where
+        yield where
     finally:
         _remove(layout, root, where)
 

@@ -282,7 +282,7 @@ skip_marker = "[skip ci]"
 |---|---|
 | `repositories` | GitHub `owner/repository` pairs. Each needs a main checkout in the projects folder |
 | `kinds` | `agents`, `skills`, or both |
-| `exclude` | `agents/NAME`, `skills/NAME`, or `APP:agents/NAME` for one app. Copies it made earlier are deleted |
+| `exclude` | `agents/NAME`, `skills/NAME`, or `APP:agents/NAME` for one app. Copies it made earlier are deleted. Several apps read `.agents/skills`, so excluding a skill for one of them leaves that folder without it |
 | `commit_trailers` | Lines added at the end of each commit message. `Co-Authored-By` is refused |
 | `skip_marker` | A line that asks the server not to run checks; `[skip ci]` by default, and `""` for none |
 
@@ -306,7 +306,11 @@ A copy never allows more than its source. When an app cannot express a limit, th
 - A Claude Code copy is not made from a `.agents` source that names a tool with no Claude Code name.
 - A list or header written in a form the tool does not read means no copy.
 
-Codex and Cursor cannot take away web access, MCP tools, or starting other agents, so a read-only or shell-only `tools` list does not remove those there. Skill files are copied as they are, including fields such as `allowed-tools` that another app may ignore. A source that holds a `{{kit}}` placeholder is not copied, because its value differs between computers. A skill that holds a symbolic link, a submodule, a Git LFS file, or a file over 1 MB is not copied, and `status` says why.
+Skills are read the same way, from the `SKILL.md` header. `name`, `description`, `license`, `metadata`, `version`, `compatibility`, `when_to_use`, `argument-hint`, `arguments`, `allowed-tools`, `model`, `effort`, `shell`, and `user-invocable` limit nothing. A Claude Code copy also keeps `disable-model-invocation`, `disallowed-tools`, `hooks`, `context`, `agent`, and `paths`. A skill that sets one of those gets no copy in `.agents/skills`, which Codex, Antigravity, and Cursor all read, and a skill with any other field gets no copy at all. An `agents/openai.yaml` that sets `allow_implicit_invocation` to false counts as a limit too.
+
+Cursor also reads `.claude/agents` and `.codex/agents`. When it relies on a file there that it would have got no copy of, `status` says so.
+
+Codex and Cursor cannot take away web access, MCP tools, or starting other agents, so a read-only or shell-only `tools` list does not remove those there. A source that holds a `{{kit}}` placeholder is not copied, because its value differs between computers. A skill that holds a symbolic link, a submodule, a Git LFS file, or a file over 1 MB is not copied, and `status` says why.
 
 ### Starting a repository
 
@@ -325,7 +329,7 @@ Each sync asks `origin` for its primary branch and fetches it into `refs/agent-k
 
 The push happens after the sync has let go of its lock, so a slow push holds up no other work. Each repository has its own lock, and a second sync skips a repository that is being worked on. A push may take 10 minutes; then the whole process tree of the command is ended and the remote is asked what it holds.
 
-The repository's `pre-push` hooks run. When there is one (in the hooks folder, `core.hooksPath`, or `hook.<name>.event`), the push comes from a temporary linked worktree checked out at the new commit, under the kit folder, so the hook sees that commit checked out and clean. No checkout hook runs when it is made, nothing is installed in it, and it is removed afterwards, also after a crash at the next sync. Dependencies are not installed there, so a hook that needs them refuses the push. A hooks folder that is not committed does not exist in that worktree, so such a repository is pushed from your checkout, where the hook sees your files as they are.
+Every push comes from a temporary linked worktree checked out at the new commit, under the kit folder, so the repository's `pre-push` hooks run as that commit has them, and see it checked out and clean. That holds even when your own checkout is on a commit from before the hook existed. No checkout hook runs when the worktree is made, nothing is installed in it, and it is removed afterwards, also after a crash at the next sync. Dependencies are not installed there, so a hook that needs them refuses the push. When your checkout has an active `pre-push` hook that would not run there, such as one in a `core.hooksPath` folder that is not committed, nothing is pushed and an alert says why.
 
 If another push landed first, it fetches and builds again, at most three times. A network or server error is tried again with a growing delay, up to six hours, without an alert. If the server or a hook refuses, the branch is gone, or your credentials are rejected, an alert gives the reason, including the last lines the hook printed; a refused push is tried again when the folders change or after `agent-kit-sync repair`. The author is the `user.name` and `user.email` set in that repository's own Git configuration, else `[git_identity]` in `machine.toml`. With neither, an alert asks for one.
 

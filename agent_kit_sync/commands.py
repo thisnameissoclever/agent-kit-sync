@@ -952,6 +952,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
             from . import mcp_sync, placement
             placement.remove_git_hooks(engine)
             from . import mirrors
+            mirrors.forget_plan(layout)   # A push still running sees this and cleans up after itself.
             mirrors.cleanup(layout)
             mcp_sync.sync_mcp_servers(layout, machine, [], engine.index, engine.alerts, removing=True)
             engine.index.save()

@@ -351,6 +351,7 @@ class Engine:
         self.throttle_fetch = False             # set for runs started after a file write
         self.run_mirrors = True                 # off for the sync that precedes an uninstall
         self._mirror_plan = ([], {})            # the last install's mirrors, and why any of them waits
+        self._mirror_inputs = None              # what that is decided from, once the run has pushed the config repo
         self.mirrors_due = False                # set by a run that has mirrors to push
         self.defer_mirrors = False              # the command line pushes them after letting go of the sync lock
         self.approve_new: Set[str] = set()      # item keys approved during setup
@@ -513,6 +514,7 @@ class Engine:
         self.install(modules, incoming=True)
         if remote and not self.machine.cloud and not self._checkout_deferred:
             self.push()   # A merge that waited on a file being written would only be refused as behind.
+        self._record_mirrors(config_current)   # After the push: a definition this run published is not one only this computer has.
         self.mirrors_due = bool(network and config_current and self.run_mirrors and not self.machine.cloud and not self._checkout_deferred
                                 and (self._mirror_plan[0] or (self.layout.state / "mirrors.json").exists()))
         if not self._history_failed:
@@ -522,12 +524,22 @@ class Engine:
             self.run_pending_mirrors()
         return report
 
+    def _record_mirrors(self, config_current: bool) -> None:
+        """Decide which mirrors wait, and write the plan the pushes go by, while the sync lock is still held."""
+        from . import mirrors
+        if self._mirror_inputs is not None:
+            plan, modules, effective, trees = self._mirror_inputs
+            paused = (self._mirror_pauses(plan, modules, effective, trees) if config_current
+                      else {spec.key: "waits, because the config repo could not be read" for spec in plan.mirrors})
+            self._mirror_plan = (plan.mirrors, paused)
+            mirrors.write_plan(self.layout, *self._mirror_plan)
+
     def run_pending_mirrors(self) -> None:
         """Push the copies of this run's mirrors. Each repository has its own lock, so this needs no sync lock."""
         if self.mirrors_due:
             from . import mirrors
             self.mirrors_due = False
-            mirrors.run(self, *self._mirror_plan)
+            mirrors.run(self)
 
     def _mirror_pauses(self, plan: Plan, modules: List[Module], effective: List[Module], trees) -> Dict[str, str]:
         """Which mirrors wait, and why: this computer runs a definition that differs from the config repo's, for whatever
@@ -3353,7 +3365,7 @@ class Engine:
              **({"project": True, "repositories": h.repositories, "checkouts": h.checkouts} if h.project else {})}
             for h in plan.hooks]
         # A mirror planned from an older version here (held or pinned) would undo what other computers push, so it waits.
-        self._mirror_plan = (plan.mirrors, self._mirror_pauses(plan, modules, effective, trees))
+        self._mirror_inputs = (plan, modules, effective, trees)
         self._write_copies(plan, hooks)
         self._write_sections(plan)
         self.index.save()

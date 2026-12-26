@@ -28,7 +28,7 @@ import json
 import os
 import re
 import time
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
@@ -208,6 +208,46 @@ def _one_line(key: str, lines: List[str]) -> str:
     return f"{key}: {render.yaml_quote(value)}"
 
 
+def _header_fields(lines: List[str], start: int, end: int) -> Dict[str, List[str]]:
+    """{field: its lines} of a header block, refusing one that could hide a field from this reader."""
+    for line in lines[start + 1:end]:
+        if line.strip() and line[0] not in " \t#-" and not render.FRONT_KEY.match(line):
+            raise Unrenderable("its header has a line this tool does not read")
+    entries = render.front_entries(lines, start, end)
+    fields = {key: lines[first:after] for key, first, after in entries}
+    if len(fields) != len(entries):
+        raise Unrenderable("its header sets a field twice")
+    return fields
+
+
+# SKILL.md header fields that limit nothing an app may do with the skill.
+SKILL_HARMLESS = frozenset(("name", "description", "license", "metadata", "version", "compatibility", "when_to_use", "argument-hint",
+                            "arguments", "allowed-tools", "model", "effort", "shell", "user-invocable"))
+# Limits Claude Code reads from that header. Its copy keeps them; no other folder's readers all do.
+SKILL_CLAUDE_LIMITS = frozenset(("disable-model-invocation", "disallowed-tools", "hooks", "context", "agent", "paths"))
+_IMPLICIT = re.compile(r"allow_implicit_invocation[\"']?\s*:\s*([^\s,}#]+)")
+
+
+def skill_refusal(folder: str, skill: bytes, openai: Optional[bytes]) -> str:
+    """Why the skill gets no copy in `folder`, or "". `skill` is its SKILL.md and `openai` its agents/openai.yaml, which
+    is where Codex reads that the model may not start it."""
+    try:
+        lines, start, end = render.split_frontmatter(skill.decode("utf-8-sig").replace("\r\n", "\n"))
+        fields = _header_fields(lines, start, end) if start >= 0 else {}
+        if "disable-model-invocation" in fields and _word(fields["disable-model-invocation"]).lower() == "false":
+            del fields["disable-model-invocation"]
+    except (UnicodeDecodeError, render.RenderError, Unrenderable) as error:
+        return f"its SKILL.md header cannot be read ({error})"
+    claude = folder == TARGETS["claude"].skills
+    lost = sorted(set(fields) - SKILL_HARMLESS - (SKILL_CLAUDE_LIMITS if claude else frozenset()))
+    if lost:
+        return f"its header sets {', '.join(lost)}, which an app reading that folder would not apply"
+    found = _IMPLICIT.search(openai.decode("utf-8", "replace")) if openai else None
+    if found and found.group(1).strip("\"'").lower() != "true" and not (claude and "disable-model-invocation" in fields):
+        return "its agents/openai.yaml says the model may not start it, which an app reading that folder would not apply"
+    return ""
+
+
 def parse_agent(data: bytes) -> Agent:
     try:
         text = data.decode("utf-8-sig").replace("\r\n", "\n")
@@ -221,13 +261,7 @@ def parse_agent(data: bytes) -> Agent:
         raise Unrenderable(str(error)) from None
     if start < 0:
         raise Unrenderable("it has no --- header block")
-    for line in lines[start + 1:end]:
-        if line.strip() and line[0] not in " \t#-" and not render.FRONT_KEY.match(line):
-            raise Unrenderable("its header has a line this tool does not read")
-    entries = render.front_entries(lines, start, end)
-    fields = {key: lines[first:after] for key, first, after in entries}
-    if len(fields) != len(entries):
-        raise Unrenderable("its header sets a field twice")
+    fields = _header_fields(lines, start, end)
     if "name" not in fields or "description" not in fields:
         raise Unrenderable("its header needs both name and description")
     tools, unknown = None, []
@@ -576,6 +610,26 @@ def _agents(specs, files, blob, hand, others, desired, keep, want, skip) -> None
                 skip(item, f"no copy for {app}: {error}")
                 continue
             want(spec, path, "100644", "", data, source, sha256(blob(files[source][1])), sha256(data))
+        if "cursor" in wanted:
+            _report_cursor(name, agent, broken, hand, desired, others, skip)
+
+
+def _report_cursor(name, agent, broken, hand, desired, others, skip) -> None:
+    """Say when Cursor reads another app's file for a subagent it would have got no copy of."""
+    target = TARGETS["cursor"]
+    for app in target.also_reads:
+        path = f"{TARGETS[app].agents}/{name}{TARGETS[app].suffix}"
+        if path not in hand and path not in desired and path not in others:
+            continue
+        why = broken
+        if agent is not None:
+            try:
+                target.copy(agent)
+            except (Unrenderable, render.RenderError) as error:
+                why = str(error)
+        if why:
+            skip(f"agents/{name}", f"Cursor reads {path} itself, and a copy of its own would have been refused: {why}")
+        return
 
 
 def _skills(specs, files, blob, hand, owned, entries, result, keep, want, skip) -> None:
@@ -599,11 +653,21 @@ def _skills(specs, files, blob, hand, owned, entries, result, keep, want, skip) 
         if source is None:
             continue
         wanted: Dict[str, Spec] = {}
+        included: set = set()
+        left_out: set = set()
         for spec in specs:
             if "skills" in spec.kinds:
                 for app in spec.apps:
-                    if not spec.excluded(app, "skills", name):
+                    if spec.excluded(app, "skills", name):
+                        left_out.add(app)
+                    else:
+                        included.add(app)
                         wanted.setdefault(TARGETS[app].skills, spec)
+        for app in sorted(left_out - included):
+            folder = TARGETS[app].skills
+            if folder in wanted and folder not in by_hand:
+                del wanted[folder]     # One folder serves several apps, so a copy there would reach the excluded one.
+                skip(f"skills/{name}", f"it is excluded for {app}, which reads {folder} with other apps")
         paths = sorted(by_folder[source])
         broken = ""
         if any(not _regular(files[path][0]) for path in paths):
@@ -618,6 +682,11 @@ def _skills(specs, files, blob, hand, owned, entries, result, keep, want, skip) 
             if broken:
                 skip(f"skills/{name}", broken)
                 keep.update(path for path in owned if path.startswith(f"{folder}/{name}/"))
+                continue
+            openai = f"{source}/{name}/agents/openai.yaml"
+            refusal = skill_refusal(folder, blob(files[f"{source}/{name}/SKILL.md"][1]), blob(files[openai][1]) if openai in paths else None)
+            if refusal:
+                skip(f"skills/{name}", f"no copy in {folder}: {refusal}")   # An earlier copy goes too.
                 continue
             for path in paths:
                 mode, ident = files[path]
@@ -953,20 +1022,60 @@ def checkout_of(machine, repository: str, origins: dict) -> Tuple[Optional[Path]
 
 # ------------------------------------------------------------------------------------ a sync
 
-def run(engine, specs: List[Spec], paused: Dict[str, str]) -> None:
+def _plan_path(layout: Layout) -> Path:
+    return layout.state / "mirror-plan.json"
+
+
+def write_plan(layout: Layout, specs: List[Spec], paused: Dict[str, str]) -> None:
+    """Record what the last sync decided, under the sync lock. The pushes, which run without it, go by this record."""
+    if specs or _plan_path(layout).exists() or _state_path(layout).exists():
+        data = {"specs": [asdict(spec) for spec in specs], "paused": paused}
+        atomic_write(_plan_path(layout), (json.dumps(data, indent=1, sort_keys=True) + "\n").encode("utf-8"))
+
+
+def read_plan(layout: Layout) -> Optional[Tuple[List[Spec], Dict[str, str]]]:
+    """(the mirrors, why any of them waits) as the last sync left them; None after an uninstall."""
+    try:
+        data = json.loads((read_or_none(_plan_path(layout)) or b"").decode("utf-8"))
+        specs = [Spec(**{key: tuple(value) if isinstance(value, list) else value for key, value in entry.items()}) for entry in data["specs"]]
+        return specs, dict(data["paused"])
+    except (ValueError, KeyError, TypeError, UnicodeDecodeError):
+        return None
+
+
+def forget_plan(layout: Layout) -> None:
+    try:
+        _plan_path(layout).unlink()
+    except FileNotFoundError:
+        pass
+
+
+def _named_now(layout: Layout) -> Optional[Dict[str, Tuple[str, List[Spec]]]]:
+    plan = read_plan(layout)
+    return None if plan is None else by_repository(plan[0])
+
+
+def run(engine) -> None:
     """Bring every mirrored repository up to date. A failure in one is reported and leaves the others to run.
 
-    A repository another run is working on is skipped.
+    A repository another run is working on is skipped. Another sync may change the configuration, or an uninstall may
+    run, while this one pushes, so the plan is read again before each repository.
     """
     layout, alerts = engine.layout, engine.alerts
     for alert in alerts.open():
         if alert.get("key", "").startswith("mirror-edited:") and time.time() - alert.get("since", alert.get("time", 0)) > NOTICE_SECONDS:
             alerts.close(alert["key"])
-    repositories = by_repository(specs)
     origins: dict = {}
-    for key, (repository, mine) in repositories.items():
+    for key in list(_named_now(layout) or ()):
         try:
             with repository_lock(layout, key):
+                plan = read_plan(layout)
+                if plan is None:
+                    return
+                named = by_repository(plan[0])
+                if key not in named:
+                    continue
+                (repository, mine), paused = named[key], plan[1]
                 record = load_state(layout).get(key, {})
                 record.update(repository=repository, mirrors=[spec.key for spec in mine])
                 record.pop("waiting", None)   # Why the last run could not finish; this run says so again if it still cannot.
@@ -979,11 +1088,16 @@ def run(engine, specs: List[Spec], paused: Dict[str, str]) -> None:
                     except Exception as error:  # noqa: BLE001 -- one repository's failure must never fail the sync.
                         record["waiting"] = redact(str(error))[:600]
                         alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not update the copies in {repository}: {record['waiting']}", "agent-kit-sync status")
+                after = _named_now(layout)
+                if after is None:
+                    _clean_checkout(layout, key, record)   # Uninstalled during the push.
+                    return
                 change_state(layout, lambda state: state.__setitem__(key, record))
         except LockBusy:
             continue
     for key in load_state(layout):
-        if key not in repositories:
+        named = _named_now(layout)
+        if named is not None and key not in named:
             _drop(engine, key)
 
 
@@ -991,6 +1105,9 @@ def _drop(engine, key: str) -> None:
     """No mirror runs for this repository any more. The committed files stay; what this tool added to the checkout goes."""
     try:
         with repository_lock(engine.layout, key):
+            named = _named_now(engine.layout)
+            if named is None or key in named:
+                return
             record = load_state(engine.layout).get(key, {})
             _clean_checkout(engine.layout, key, record)
             _close(engine.alerts, key)
@@ -1128,8 +1245,14 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
         if commit is None:
             record.update(copies=result.copies, fingerprint=seen)
             return
-        hooked = mirror_push.active_hook(root)
-        with mirror_push.pushing_from(layout, key, root, commit, hooked) as where:
+        with mirror_push.pushing_from(layout, key, root, commit) as where:
+            if mirror_push.loses_hook(root, where):
+                why = ("this checkout has a pre-push hook that the temporary worktree would not run, such as one in a folder that is not committed. "
+                       "Commit the hook's folder, or remove core.hooksPath, then run agent-kit-sync repair.")
+                record.update(fingerprint=seen, blocked=why, note="nothing was pushed")
+                alerts.raise_(alert, f"agent-kit-sync did not push copies to {repository}: {why}", "agent-kit-sync repair")
+                return
+            hooked = mirror_push.active_hook(where)
             outcome, reason = push(where, commit, primary)
         if outcome == "pushed":
             _pushed(engine, key, repository, specs, root, base, commit, seen, primary, result, record)

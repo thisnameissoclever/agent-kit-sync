@@ -111,7 +111,9 @@ def _push_mirrors(args, engine) -> None:
             say(f"Alert: {alert['message']}")
 
 
-def _one_run(args, layout: Layout, engines: list) -> int:
+def _one_run(args, layout: Layout, engines: Optional[list] = None) -> int:
+    """One sync. With `engines`, the caller holds the sync lock: the engine is added to it and the caller pushes its mirrors after
+    letting go of the lock. Without it, the run pushes its own mirrors."""
     from .dispatch import waits_for_user
     from .engine import Engine
     from .model import load_machine
@@ -137,8 +139,9 @@ def _one_run(args, layout: Layout, engines: list) -> int:
     engine = Engine(layout)
     engine.throttle_fetch = bool(getattr(args, "quiet_wait", False))
     engine.run_mirrors = bool(getattr(args, "mirrors", True))
-    engine.defer_mirrors = True
-    engines.append(engine)
+    engine.defer_mirrors = engines is not None
+    if engines is not None:
+        engines.append(engine)
     report = engine.run(network=network)
     alerts.close("run")
     try:
