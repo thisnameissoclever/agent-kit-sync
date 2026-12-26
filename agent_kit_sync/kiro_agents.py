@@ -1,9 +1,10 @@
 """Kiro's copy of a subagent definition: a JSON agent file, and carrying an edit of it back.
 
 Kiro accepts Markdown and JSON agent files, but Kiro CLI 3.8.1 lists only JSON ones, so
-agent-kit-sync writes JSON with name, description, prompt, tools, and, only when the source
-sets kiro.model, model. It never writes permissions or anything else that approves a tool
-ahead of time. See https://kiro.dev/docs/custom-agents/configuration-reference.md.
+agent-kit-sync writes JSON with name, description, prompt, tools, an empty list of permission
+rules, and, only when the source sets kiro.model, model. It never writes a permission rule or
+anything else that approves a tool ahead of time.
+See https://kiro.dev/docs/custom-agents/configuration-reference.md.
 
 Kiro agents keep Kiro's default resources (steering files, skills, and AGENTS.md), so no
 `resources` entry is written; declaring `file://` resources would replace the parent's
@@ -44,6 +45,11 @@ RemoteTrigger ReportFindings ScheduleWakeup SearchMcpRegistry SearchPlugins Sear
 SendUserFile SendUserMessage ShareOnboardingGuide Skill SlashCommand StructuredOutput SubagentHandback
 SuggestConnectors SuggestPluginInstall SuggestSkills TaskCreate TaskGet TaskList TaskOutput TaskStop TaskUpdate
 TeamCreate TeamDelete TodoRead TodoWrite ToolSearch WaitForMcpServers Workflow propose_skills""".split())
+# Kiro CLI upgrades older agent files in place when it starts its V3 engine, and takes a tool name such as web_fetch
+# for an old one: it then adds the whole `web` category and a rule that allows reading files. It leaves a file with a
+# permissions block alone unless a person picks it for a rebuild. An empty rule list allows and denies nothing.
+# See https://kiro.dev/docs/cli/v3/upgrade-agent.md.
+NO_PERMISSION_RULES = {"rules": []}
 # The documented selector for every built-in tool, written when the source names no tools.
 ALL_BUILTIN = "@builtin"
 CATEGORIES = ("read", "write", "shell", "web", "subagent")
@@ -361,6 +367,7 @@ def render_agent_kiro(source: str, values: Optional[Values]) -> str:
     agent["tools"] = _tools(fields)
     if not agent["tools"]:
         raise KiroRefused("no tool is left for the Kiro agent, and what Kiro does with an empty tools list is not documented")
+    agent["permissions"] = NO_PERMISSION_RULES
     if "kiro.model" in fields:
         agent["model"] = str(fields["kiro.model"])
     return json.dumps(agent, indent=2, ensure_ascii=False) + "\n"

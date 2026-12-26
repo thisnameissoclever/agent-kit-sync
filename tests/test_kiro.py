@@ -79,8 +79,24 @@ class AgentRenderTests(unittest.TestCase):
     def test_claude_tools_map_to_kiro_selectors_and_nothing_is_pre_approved(self):
         agent = _render("claude.tools: Read, Grep, Glob, Write, Edit, Bash, WebFetch, WebSearch, mcp__sample__lookup\nclaude.model: sonnet\n")
         self.assertEqual(agent["tools"], ["read", "write", "shell", "web_fetch", "remote_web_search", "@sample/lookup"])
-        self.assertEqual(sorted(agent), ["description", "name", "prompt", "tools"])
+        self.assertEqual(sorted(agent), ["description", "name", "permissions", "prompt", "tools"])
         self.assertEqual(agent["prompt"], "Help.\n")
+
+    def test_every_copy_has_an_empty_rule_list_so_kiro_does_not_upgrade_it(self):
+        # Without a permissions block Kiro takes web_fetch for an old name and adds web and an allow rule.
+        for header in ("", "tools: WebFetch\n", "kiro.tools: [fs_read, web_search]\n", "readonly: true\n"):
+            with self.subTest(header=header):
+                self.assertEqual(_render(header)["permissions"], {"rules": []})
+                plain = json.loads(kiro_agents.render_plain_agent_kiro(_agent(header)))
+                self.assertEqual(plain["permissions"], {"rules": []})
+
+    def test_a_permission_rule_added_to_a_copy_is_not_carried_back(self):
+        source = _agent("tools: Read\n")
+        old = kiro_agents.render_agent_kiro(source, _values())
+        rules = {"rules": [{"capability": "fs_read", "match": ["./**"], "effect": "allow"}]}
+        for edited in (dict(json.loads(old), permissions=rules), {k: v for k, v in json.loads(old).items() if k != "permissions"}):
+            with self.assertRaisesRegex(render.RenderError, "permissions"):
+                kiro_agents.carry_back_agent_kiro(source, old, json.dumps(edited), _values())
 
     def test_no_tools_field_gives_the_built_in_tools(self):
         self.assertEqual(_render("")["tools"], ["@builtin"])
@@ -507,6 +523,18 @@ def _config(case: TwoMachines) -> None:
 
 
 class KiroSyncTests(TwoMachines):
+    def test_status_does_not_list_kiros_backup_of_a_copy(self):
+        _config(self)
+        m1 = self.machine("m1", apps=("claude", "kiro"))
+        with m1.env(), contextlib.redirect_stdout(io.StringIO()):
+            commands.write_launcher(m1.layout)
+        engine, _report = m1.sync()
+        agents = m1.path(".kiro", "agents")
+        for name in ("helper.json.bak", "helper.json.bak.1", "mine.json.bak", "mine.json"):
+            m1.write(agents / name, "{}")
+        listed = sorted(Path(path).name for path in cli._unsynced(engine) if Path(path).parent.name == "agents")
+        self.assertEqual(listed, ["mine.json", "mine.json.bak"])
+
     def test_sync_installs_each_kind_carries_agent_edits_back_and_uninstalls(self):
         _config(self)
         m1 = self.machine("m1", apps=("claude", "kiro"))
@@ -548,11 +576,11 @@ class KiroSyncTests(TwoMachines):
         self.assertIn("kiro-steering-edited", [a["key"] for a in Alerts(m1.layout).open()])
 
         data = json.loads(agent.read_text(encoding="utf-8"))
-        data["permissions"] = {"rules": []}
+        data["permissions"] = {"rules": [{"capability": "shell", "effect": "allow"}]}
         m1.write(agent, json.dumps(data))
         m1.sync()
         self.assertTrue(Held(m1.layout).all())
-        self.assertIn("permissions", agent.read_text(encoding="utf-8"))
+        self.assertIn("shell", agent.read_text(encoding="utf-8"))
 
         output = io.StringIO()
         with m1.env(), contextlib.redirect_stdout(output):
@@ -1308,7 +1336,7 @@ class PlainRenderTests(unittest.TestCase):
     def test_plain_markdown_needs_no_kiro_header(self):
         text = ("---\nname: reader\ndescription: Read only\n"
                 "claude.tools: Read, Grep, Bash\nclaude.disallowedTools: Bash\n---\nRead it.\n")
-        expected = {"name": "reader", "description": "Read only", "prompt": "Read it.\n", "tools": ["read"]}
+        expected = {"name": "reader", "description": "Read only", "prompt": "Read it.\n", "tools": ["read"], "permissions": {"rules": []}}
         for source in (text, text.replace("claude.", "")):
             with self.subTest(source=source):
                 self.assertEqual(json.loads(kiro_agents.render_plain_agent_kiro(source)), expected)
