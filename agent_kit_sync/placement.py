@@ -31,7 +31,7 @@ COMMAND_KEY = "hook.agent-kit-sync.command"
 EVENT_KEY = "hook.agent-kit-sync.event"
 EVENT = "post-checkout"
 FIRST_GIT = (2, 54)
-TIME_LIMIT = 20   # Seconds before the command gives up, so it never holds up `git worktree add`.
+TIME_LIMIT = 900   # Seconds before the command gives up, so a stalled run never holds `git worktree add` for good.
 
 
 def hook_command(layout: Layout, python: Optional[str]) -> str:
@@ -135,7 +135,7 @@ def _each(engine, root: str, action, *args) -> None:
     try:
         action(engine, root, *args)
     except (gitops.GitError, OSError) as error:
-        engine.alerts.raise_(f"project-hook:{root}", f"agent-kit-sync could not update the checkout hook in {root}: {error}", "agent-kit-sync status")
+        engine.alerts.raise_(f"project-hook:{root}", f"agent-kit-sync could not update the checkout hook in {root}: {error}{gitops.retry_note(error)}", "agent-kit-sync status")
 
 
 def update_git_hooks(engine, wanted: set, failed: set) -> None:

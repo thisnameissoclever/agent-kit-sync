@@ -20,6 +20,7 @@ ENV_BACKEND = "AGENT_KIT_SYNC_KEYCHAIN_BACKEND"
 ENV_FILE = "AGENT_KIT_SYNC_KEYCHAIN_FILE"
 SERVICE_PREFIX = "agent-kit-sync:vault:"
 ACCOUNT_NAME = "agent-kit-sync"
+KEYCHAIN_SECONDS = 120   # The limit on a keychain command; only a stalled one reaches it.
 
 
 class KeychainError(Exception):
@@ -207,7 +208,7 @@ def _decode_secret_b64(raw: str) -> str:
 def _macos_read(target: str) -> Optional[str]:
     result = processes.run(
         ["security", "find-generic-password", "-s", target, "-a", ACCOUNT_NAME, "-w"],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
     )
     if result.returncode == 0:
         text = result.stdout.decode("utf-8", "replace").rstrip("\r\n")
@@ -226,7 +227,7 @@ def _macos_write(target: str, passphrase: str) -> None:
     cmd = f"add-generic-password -U -s {target} -a {ACCOUNT_NAME} -w {encoded}\n"
     result = processes.run(
         ["security", "-i"],
-        input=cmd.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+        input=cmd.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
     )
     if result.returncode != 0:
         err = result.stderr.decode("utf-8", "replace").strip()
@@ -236,7 +237,7 @@ def _macos_write(target: str, passphrase: str) -> None:
 def _macos_delete(target: str) -> bool:
     result = processes.run(
         ["security", "delete-generic-password", "-s", target, "-a", ACCOUNT_NAME],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
     )
     if result.returncode == 0:
         return True
@@ -253,7 +254,7 @@ def _linux_read(layout: Layout, target: str, vault: str) -> Optional[str]:
     if shutil.which("secret-tool"):
         result = processes.run(
             ["secret-tool", "lookup", "service", target, "account", ACCOUNT_NAME],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
         )
         if result.returncode == 0:
             val = result.stdout.decode("utf-8", "replace").rstrip("\r\n")
@@ -265,7 +266,7 @@ def _linux_write(layout: Layout, target: str, vault: str, passphrase: str) -> st
     if shutil.which("secret-tool"):
         result = processes.run(
             ["secret-tool", "store", f"--label=agent-kit-sync vault ({vault})", "service", target, "account", ACCOUNT_NAME],
-            input=passphrase.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+            input=passphrase.encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
         )
         if result.returncode == 0:
             return "linux-secret-service"
@@ -278,7 +279,7 @@ def _linux_delete(layout: Layout, target: str, vault: str) -> bool:
     if shutil.which("secret-tool"):
         result = processes.run(
             ["secret-tool", "clear", "service", target, "account", ACCOUNT_NAME],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=KEYCHAIN_SECONDS,
         )
         if result.returncode == 0:
             deleted = True

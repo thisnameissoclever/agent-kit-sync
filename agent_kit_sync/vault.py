@@ -28,6 +28,7 @@ SCRYPT_KEYLEN = 32
 SCRYPT_MAXMEM = 256 * 1024 * 1024
 ENVELOPE_KEYS = frozenset({"v", "cipher", "kdf", "N", "r", "p", "salt", "iv", "tag", "data"})
 MAX_DOTENV_PARSE = 1024 * 1024
+NODE_SECONDS = 300   # The limit on a Node crypto call; only a stalled one reaches it.
 
 _NODE_CRYPTO_SCRIPT = r"""
 const { constants, createCipheriv, createDecipheriv, generateKeyPairSync, privateDecrypt, publicEncrypt, randomBytes, scryptSync } = require('node:crypto');
@@ -179,7 +180,7 @@ def _run_node_crypto(payload: dict) -> dict:
             input=json.dumps(payload).encode("utf-8"),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            timeout=30,
+            timeout=NODE_SECONDS,
         )
     except subprocess.TimeoutExpired:
         raise VaultError("Vault cryptographic helper timed out.") from None

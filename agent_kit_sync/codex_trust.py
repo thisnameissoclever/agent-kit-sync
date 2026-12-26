@@ -31,7 +31,8 @@ from .paths import Layout
 from .register import desired_entries
 
 TRUSTED = ("trusted", "managed")
-DEADLINE_SECONDS = 30
+DEADLINE_SECONDS = 300
+CLOSE_SECONDS = 60   # How long the app server has to leave once its input is closed, and again once killed.
 
 
 class TrustResult:
@@ -158,10 +159,10 @@ class _Server:
         except OSError:
             pass
         try:
-            self.process.wait(timeout=3)
+            self.process.wait(timeout=CLOSE_SECONDS)
         except processes.subprocess.TimeoutExpired:
             self.process.kill()
-            self.process.wait(timeout=3)
+            self.process.wait(timeout=CLOSE_SECONDS)
         # Close standard output only after the reader has reached its end. A child process that
         # outlived the server can hold the pipe open, and closing it under a blocked reader blocks.
         self.reader.join(timeout=1)

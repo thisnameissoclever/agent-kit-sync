@@ -13,6 +13,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import gitops, project_scope, render
+from .dispatch import DEFAULT_HOOK_SECONDS
 from .mcp_sync import MCP_APPS, McpSpec
 from .model import Inventory, Item, Machine, Module, module_applies
 from .paths import Layout, antigravity_plugin_dir, os_name
@@ -827,7 +828,7 @@ class Planner:
             tools=list(item.data.get("tools", [])), exclude_tools=list(item.data.get("exclude_tools", [])),
             protocol=item.data.get("protocol", "native"),
             args=self._hook_args(module, item), runtime=runtime,
-            timeout=int(item.data.get("timeout", 10)), on_failure=item.data.get("on_failure", "open"),
+            timeout=int(item.data.get("timeout", DEFAULT_HOOK_SECONDS)), on_failure=item.data.get("on_failure", "open"),
             apps=list(item.data.get("apps", apps)), order=order, fork=item.data.get("fork", False) is True,
         ))
         for test in item.data.get("tests", []):

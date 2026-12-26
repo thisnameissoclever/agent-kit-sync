@@ -8,8 +8,9 @@ import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
-NETWORK_TIMEOUT = 60
-LOCAL_TIMEOUT = 30
+# A time limit only catches a command that has stalled. Each is far above what a busy computer needs.
+NETWORK_TIMEOUT = 900
+LOCAL_TIMEOUT = 600
 
 
 class GitError(Exception):
@@ -24,6 +25,16 @@ class GitReadError(GitError):
     could not start, stopped with an error, printed output that cannot be parsed, or the repository is
     damaged. Unlike a path or revision the repository lacks, this says nothing about whether it is there,
     so a caller must never treat it as missing or deleted."""
+
+
+class GitUnanswered(GitError):
+    """Git gave no answer, because it ran past its time limit or is not installed. The output is
+    agent-kit-sync's own text, so it holds nothing Git or a repository printed."""
+
+
+def retry_note(error: Exception) -> str:
+    """What an alert adds after `error`: a command that ran past its time limit needs no repair, only another try."""
+    return ". The next sync tries again." if isinstance(error, GitError) and error.code == -1 else ""
 
 
 _REPO_OVERRIDE_VARS = (
@@ -89,6 +100,16 @@ def messages(result: subprocess.CompletedProcess) -> str:
     return ((result.stderr or b"") + (result.stdout or b"")).decode("utf-8", "replace")
 
 
+def _launch(repo: Optional[Path], args: Sequence[str], cmd: List[str], timeout: int, **options) -> subprocess.CompletedProcess:
+    try:
+        return processes.run(cmd, timeout=timeout, **options)
+    except subprocess.TimeoutExpired:
+        where = "" if repo is None else f" in {repo}"
+        raise GitUnanswered(args, -1, f"timed out after {timeout} seconds{where}") from None
+    except FileNotFoundError:
+        raise GitUnanswered(args, -2, "git is not installed") from None
+
+
 def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None, strip_config: bool = False) -> subprocess.CompletedProcess:
     """Run Git. The result's stdout holds only Git's answer; warnings, progress, and trace lines go to
     its stderr, so they never become part of a name, a listing, or a file's contents."""
@@ -100,15 +121,11 @@ def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: b
     if args and args[0] in ("fetch", "push", "clone", "ls-remote", "pull") and not any(_env_norm(key) == "GIT_SSH_COMMAND" for key in run_env):
         configured = None
         if repo is not None:
-            found = processes.run(["git", "-C", str(repo), "config", "--get", "core.sshCommand"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=LOCAL_TIMEOUT, env=run_env)
+            lookup = ["config", "--get", "core.sshCommand"]
+            found = _launch(repo, lookup, ["git", "-C", str(repo), *lookup], LOCAL_TIMEOUT, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, env=run_env)
             configured = found.stdout.decode().strip() or None
         run_env["GIT_SSH_COMMAND"] = (configured or "ssh") + " -o BatchMode=yes"
-    try:
-        result = processes.run(cmd, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout, env=run_env, stdin=None if input_bytes is not None else subprocess.DEVNULL)
-    except subprocess.TimeoutExpired:
-        raise GitError(args, -1, f"timed out after {timeout} seconds") from None
-    except FileNotFoundError:
-        raise GitError(args, -2, "git is not installed") from None
+    result = _launch(repo, args, cmd, timeout, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, stdin=None if input_bytes is not None else subprocess.DEVNULL)
     if check and result.returncode != 0:
         raise GitError(args, result.returncode, messages(result))
     return result

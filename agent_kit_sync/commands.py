@@ -15,11 +15,14 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional
 
 from . import VERSION, gitops, sections, toml, tomledit
+from .dispatch import DEFAULT_HOOK_SECONDS
 from .fsutil import atomic_write, inside_without_links, read_or_none, real, sha256
 from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, detect_apps, os_name
 
 SHARED_MEMORY_MODULE = "shared-memory"
 SHARED_MEMORY_SECTION = "entries"
+HOOK_CHECK_SECONDS = 300    # The limit on doctor's run of the installed hook command.
+GUI_PROMPT_SECONDS = 900    # A person types into this prompt.
 
 
 def say(text: str = "") -> None:
@@ -264,7 +267,7 @@ def cmd_add(args, layout: Layout) -> int:
             test_rels.append(test_rel)
         events = [e.strip() for e in (args.events or "pre_tool_use").split(",") if e.strip()]
         runtime = "node" if source.suffix in (".mjs", ".js", ".cjs") else ("bash" if source.suffix == ".sh" else "python")
-        entry = {"name": name, "file": rel, "events": events, "protocol": "native", "runtime": runtime, "timeout": 10, "on_failure": "open"}
+        entry = {"name": name, "file": rel, "events": events, "protocol": "native", "runtime": runtime, "timeout": DEFAULT_HOOK_SECONDS, "on_failure": "open"}
         if test_rels:
             entry["tests"] = test_rels
         text = tomledit.append_entry(text, "hooks", entry)
@@ -750,7 +753,7 @@ def _dry_dispatch(layout: Layout, app: str, event: str):
             payload.update({"tool_name": "Read", "tool_input": {"file_path": str(Path.home() / "x")}})
     env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1")
     try:
-        result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=env)
+        result = processes.run([sys.executable, "-I", "-S", str(layout.launcher), "hook", app, event], input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=HOOK_CHECK_SECONDS, env=env)
     except (OSError, subprocess.TimeoutExpired) as error:
         return 1, str(error)
     # A dispatcher that succeeded is judged by its answer alone; a failed one is reported with all it printed.
@@ -1025,7 +1028,7 @@ def _run_gui_prompt(argv: List[str], *, cancel_code: int, cancel_text: str = "")
     """Run a native GUI prompt helper safely, returning None on cancel, timeout, or launch error."""
     from . import processes
     try:
-        result = processes.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=180)
+        result = processes.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=GUI_PROMPT_SECONDS)
     except subprocess.TimeoutExpired:
         say("Native password prompt timed out.")
         return None

@@ -17,7 +17,7 @@ from .fsutil import atomic_write
 from .paths import Layout
 
 KEEP = 3
-SELF_TEST_SECONDS = 20
+SELF_TEST_SECONDS = 300
 
 
 def current_name(layout: Layout) -> Optional[str]:
@@ -62,7 +62,7 @@ def self_test(layout: Layout, version: Path) -> Tuple[bool, str]:
             code = "import sys; sys.path.insert(0, sys.argv[1]); from agent_kit_sync.selftest import main; sys.exit(main())"
             result = processes.run([sys.executable, "-I", "-S", "-c", code, str(version)], cwd=home, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=SELF_TEST_SECONDS)
         except subprocess.TimeoutExpired:
-            return False, "the self-test took longer than 20 seconds"
+            return False, f"the self-test took longer than {SELF_TEST_SECONDS} seconds"
         return result.returncode == 0, result.stdout.decode("utf-8", "replace")[-800:]
 
 

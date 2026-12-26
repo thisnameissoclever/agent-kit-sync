@@ -9,14 +9,12 @@ register  registers the dispatcher in each app
 """
 
 from __future__ import annotations
-from . import processes
 
 import difflib
 import json
 import os
 import re
 import shutil
-import subprocess
 import sys
 from pathlib import Path
 from typing import Dict, List
@@ -47,9 +45,12 @@ def check(args, layout: Layout) -> int:
         if found and found not in pythons:
             pythons.append(found)
     git = shutil.which("git")
-    git_version = None
+    git_version, git_problem = None, None
     if git:
-        git_version = processes.run([git, "--version"], stdout=subprocess.PIPE, timeout=10).stdout.decode().strip()
+        try:
+            git_version = gitops.out(None, "--version")
+        except gitops.GitError as error:
+            git_problem = str(error)
     install = {
         "macos": {"git": "xcode-select --install", "python": "brew install python (or xcode-select --install)"},
         "windows": {"git": "winget install --id Git.Git -e", "python": "winget install --id Python.Python.3.13 -e"},
@@ -58,7 +59,7 @@ def check(args, layout: Layout) -> int:
     out({
         "os": os_name(),
         "python": {"running": sys.executable, "version": sys.version.split()[0], "found": pythons, "ok": sys.version_info >= (3, 9)},
-        "git": {"path": git, "version": git_version, "ok": git is not None},
+        "git": {"path": git, "version": git_version, "ok": git is not None, **({"error": git_problem} if git_problem else {})},
         "gh": shutil.which("gh"),
         "apps": {app: str(home) for app, home in detect_apps().items()},
         "kit_folder": str(layout.root),
@@ -118,7 +119,7 @@ def public_check(url: str) -> bool:
     if not https.startswith(("http://", "https://")):
         return False
     env = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never", "GIT_SSH_COMMAND": "false"}
-    result = gitops.run(None, "-c", "credential.helper=", "ls-remote", "--heads", https, check=False, timeout=30, env=env)
+    result = gitops.run(None, "-c", "credential.helper=", "ls-remote", "--heads", https, check=False, timeout=gitops.NETWORK_TIMEOUT, env=env)
     return result.returncode == 0
 
 

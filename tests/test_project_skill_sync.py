@@ -1,9 +1,12 @@
 """Project skill copies remain local output and preserve user-owned files."""
 
+import subprocess
 from pathlib import Path
+from unittest import mock
 
 from support import git
 from test_project_sections import Case
+from agent_kit_sync import gitops, processes
 from agent_kit_sync.engine import Engine
 from agent_kit_sync.fsutil import sha256
 
@@ -20,6 +23,76 @@ class ProjectSkillSyncTests(Case):
         repo = self.repo(machine, "sample-app")
         git(repo, "remote", "add", "origin", "https://github.com/example-owner/sample-app.git")
         return machine, repo, repo / ".agents" / "skills" / "example" / "SKILL.md"
+
+    def stalled(self, *words):
+        """The project checks Git runs with one of these words never answer; every other command does."""
+        real = processes.run
+
+        def run(cmd, *args, **kwargs):
+            if cmd[0] == "git" and any(word in cmd for word in words) and (":(literal).agents" in cmd or "check-ignore" in cmd):
+                raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+            return real(cmd, *args, **kwargs)
+
+        return mock.patch.object(gitops.processes, "run", run)
+
+    def unchecked(self, engine, path):
+        """The message of the one open alert, which says Git could not check `path`."""
+        messages = [a["message"] for a in engine.alerts.open()]
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn(f"agent-kit-sync left {path} alone because Git could not check it: ", messages[0])
+        self.assertIn(f"timed out after {gitops.LOCAL_TIMEOUT} seconds in ", messages[0])
+        self.assertIn("The next sync tries again.", messages[0])
+        self.assertNotIn("Fix the destination", messages[0])
+        self.assertNotIn("Check the destination", messages[0])
+
+    def test_git_that_cannot_list_tracked_files_is_reported_and_tried_again(self):
+        for words in (("ls-files",), ("ls-tree",)):
+            with self.subTest(words=words):
+                machine, _repo, path = self.setup_skill() if words == ("ls-files",) else (machine, _repo, path)
+                if path.exists():
+                    path.unlink()
+                with self.stalled(*words):
+                    engine, _report = machine.sync()
+                self.assertFalse(path.exists())
+                self.unchecked(engine, path)
+                engine, _report = machine.sync()
+                self.assertEqual(path.read_text(encoding="utf-8"), "source\n")
+                self.assertEqual(engine.alerts.open(), [])
+
+    def test_git_that_cannot_check_ignore_rules_is_reported_and_tried_again(self):
+        machine, repo, path = self.setup_skill()
+        with self.stalled("check-ignore"):
+            engine, _report = machine.sync()
+        self.assertFalse(path.exists())
+        self.unchecked(engine, path)
+        engine, _report = machine.sync()
+        self.assertEqual(path.read_text(encoding="utf-8"), "source\n")
+        self.assertEqual(engine.alerts.open(), [])
+        # An installed copy is checked again when what decides Git's ignore rules changed.
+        with (repo / ".git" / "info" / "exclude").open("ab") as exclude:
+            exclude.write(b"# changed\n")
+        with self.stalled("check-ignore"):
+            engine, _report = machine.sync()
+        messages = [a["message"] for a in engine.alerts.open()]
+        self.assertEqual(len(messages), 1, messages)
+        self.assertIn("could not check whether Git still ignores it: ", messages[0])
+        self.assertIn(f"timed out after {gitops.LOCAL_TIMEOUT} seconds in ", messages[0])
+        engine, _report = machine.sync()
+        self.assertEqual(engine.alerts.open(), [])
+
+    def test_git_that_cannot_check_a_retired_copy_keeps_it_until_it_can(self):
+        machine, _repo, path = self.setup_skill()
+        machine.sync()
+        data = machine.machine_data()
+        data["overrides"] = {"sample-rules/example": {"kind": "disable"}}
+        machine.write_machine(data)
+        with self.stalled("ls-files"):
+            engine, _report = machine.sync()
+        self.assertTrue(path.exists())
+        self.unchecked(engine, path)
+        engine, _report = machine.sync()
+        self.assertFalse(path.exists())
+        self.assertEqual(engine.alerts.open(), [])
 
     def test_sync_succeeds_with_ambient_git_config_env(self):
         import os

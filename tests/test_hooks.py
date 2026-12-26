@@ -807,6 +807,7 @@ class InstalledToolTests(TwoMachines):
         self.install()
         path = self.a.path(".claude", "settings.json")
         data = json.loads(path.read_text())
+        written = {event: [h["timeout"] for g in groups for h in g["hooks"] if "launcher.py" in h["command"]] for event, groups in data["hooks"].items()}
         # Another program rewrites the file and keeps two fields of each handler, as DevBar did.
         for groups in data["hooks"].values():
             for group in groups:
@@ -825,7 +826,7 @@ class InstalledToolTests(TwoMachines):
         for event, groups in after["hooks"].items():
             mine = [h for g in groups for h in g["hooks"] if "launcher.py" in h["command"] + " ".join(h.get("args", []))]
             self.assertEqual(len(mine), 1, (event, groups))
-            self.assertEqual(mine[0].get("timeout"), 60, (event, mine[0]))
+            self.assertEqual([mine[0].get("timeout")], written[event], (event, mine[0]))
         result = self.cli("doctor")
         self.assertIn("Claude Code: %d agent-kit-sync hook entries" % len(after["hooks"]), result.stdout.decode())
 

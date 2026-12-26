@@ -74,6 +74,11 @@ def same_line_breaks(edited: bytes, written: Optional[bytes]) -> bytes:
     return edited.replace(b"\r\n", b"\n")
 
 
+def _not_checked(path, reason) -> str:
+    """The message for a destination left alone because Git did not answer; there is nothing there to fix."""
+    return f"agent-kit-sync left {path} alone because Git could not check it: {reason}. The next sync tries again."
+
+
 def _tables_of(table: str) -> Tuple[str, ...]:
     """Tables that share an item identity across global and project-scoped versions."""
     if table in ("sections", SCOPED_TABLE):
@@ -367,7 +372,7 @@ class Engine:
         self._earlier_own_alerts: Set[str] = set()  # own-version alerts open when the run started
         self._scoped_keys: Set[str] = set()     # keys of the sections the config repo scopes and this machine has accepted as scoped
         self._project_keys: Set[str] = set()
-        self._tracked: Dict[Path, Optional[set]] = {}   # Each checkout's tracked paths, asked of Git at most once a sync.
+        self._tracked: Dict[object, object] = {}   # Each checkout's tracked paths, asked of Git at most once a sync, and why Git failed.
         self._recovered: Set[str] = set()               # Alerts crash recovery raised, which this run leaves open.
         self._refusals: Dict[Tuple[str, str], list] = {}   # What the last write of copies left alone in checkouts.
         self._checked: Set[str] = set()                 # Copies Git confirmed it ignores, to record what decides that.
@@ -2163,7 +2168,7 @@ class Engine:
                 gitops.fetch(self.checkout)
                 self.index.last_fetch = time.time()
             except gitops.GitError as error:
-                self.alerts.raise_("fetch", f"agent-kit-sync could not fetch the config repo: {error}", "agent-kit-sync status")
+                self.alerts.raise_("fetch", f"agent-kit-sync could not fetch the config repo: {error}{gitops.retry_note(error)}", "agent-kit-sync status")
                 self.report.errors.append(str(error))
                 return False
             self.alerts.close("fetch")
@@ -2461,7 +2466,7 @@ class Engine:
                 self._history_unread(error, "nothing was pushed this time")
                 return
             except gitops.GitError as error:
-                self.alerts.raise_("push", f"agent-kit-sync could not push to the config repo: {error}", "agent-kit-sync status")
+                self.alerts.raise_("push", f"agent-kit-sync could not push to the config repo: {error}{gitops.retry_note(error)}", "agent-kit-sync status")
                 return
             if attempt == 0:
                 if not self.merge_remote():
@@ -3590,6 +3595,8 @@ class Engine:
         held = project_skills.tracked(root, path, cache)
         if held is False:
             return False
+        if held is None:
+            message = _not_checked(path, project_skills.failure(cache, root, path))
         self._refuse_project(item_key, root, main, path, message, cause="tracked" if held else "")
         return True
 
@@ -3735,9 +3742,10 @@ class Engine:
                 before = self._refused_before(item_key, root, copy.main_root, path)
                 if before == "unignored":
                     return refuse(exposed, before)
-                ignored = project_skills.ignored(root, path)
+                ignored = project_skills.ignored(root, path, self._tracked)
                 if ignored is None:
-                    return refuse(f"agent-kit-sync installed {path}, but could not check whether Git still ignores it. The next sync tries again; "
+                    reason = project_skills.failure(self._tracked, root, path)
+                    return refuse(f"agent-kit-sync installed {path}, but could not check whether Git still ignores it: {reason}. The next sync tries again; "
                                   f"if this stays, run `git -C \"{root}\" check-ignore -v --no-index \"{path}\"` to see what fails.")
                 if not ignored:
                     return refuse(exposed, "unignored")
@@ -3749,10 +3757,15 @@ class Engine:
         if before:
             return refuse(unsafe if before == "tracked" else unprotected, before)
         held = project_skills.tracked(root, path, self._tracked)
-        if held is not False:
-            return refuse(unsafe, "tracked" if held else "")
+        if held is None:
+            return refuse(_not_checked(path, project_skills.failure(self._tracked, root, path)))
+        if held:
+            return refuse(unsafe, "tracked")
         ignored = project_skills.ensure_excluded(root, path, self._tracked)
         if not ignored:
+            reason = project_skills.failure(self._tracked, root, path)
+            if ignored is None and reason:
+                return refuse(_not_checked(path, reason))
             return refuse(unprotected, "unignored" if ignored is False else "")
         self._checked.add(key)
         if planned and entry is not None:

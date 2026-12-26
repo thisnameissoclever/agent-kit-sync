@@ -16,20 +16,21 @@ import sys
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
-from .dispatch import APP_EVENTS, WRITE_TOOLS, matcher_for
+from .dispatch import APP_EVENTS, DEFAULT_HOOK_SECONDS, WRITE_TOOLS, matcher_for
 from .fsutil import ChangedUnderneath, atomic_write, read_or_none, remove_file, sha256
 from .model import Machine
 from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, default_app_home, os_name
 
 TOOL_EVENTS = ("session_start", "post_tool_use", "stop")
 ANTIGRAVITY_GROUPED_EVENTS = ("PreToolUse", "PostToolUse")
+CLAUDE_VERSION_SECONDS = 120
 # PowerShell reads each of these as a single quote, so an argument holding one cannot go in single quotes.
 POWERSHELL_QUOTES = "'\u2018\u2019\u201a\u201b"
 
 
 def claude_version() -> Optional[Tuple[int, ...]]:
     try:
-        out = processes.run(["claude", "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout.decode()
+        out = processes.run(["claude", "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=CLAUDE_VERSION_SECONDS).stdout.decode()
     except (OSError, subprocess.TimeoutExpired):
         return None
     import re
@@ -56,7 +57,7 @@ def needed(hooks: List[dict], app: str, child_start: bool = False) -> Dict[str, 
             if event not in APP_EVENTS.get(app, {}):
                 continue
             entry = events.setdefault(event, {"matcher": None, "closed": False, "names": set()})
-            entry["seconds"] = entry.get("seconds", 0) + hook.get("timeout", 10)
+            entry["seconds"] = entry.get("seconds", 0) + hook.get("timeout", DEFAULT_HOOK_SECONDS)
             if event in ("pre_tool_use", "post_tool_use"):
                 match = matcher_for(app, hook.get("tools"))
                 if match == "*" or entry["matcher"] == "*":
