@@ -63,6 +63,8 @@ MAPPED = TOOL_FIELDS + MODE_FIELDS + READONLY_FIELDS + OWN_FIELDS + (SANDBOX_FIE
 OTHER_APP_FIELDS = ("antigravity.tools", "antigravity.subagent", "antigravity.mainAgent")
 # Claude Code's prompt cache lifetime, the one child of `experimental` that changes nothing a subagent may do.
 EXPERIMENTAL_FIELDS = ("experimental", "claude.experimental")
+# More fields that change nothing about the tools a subagent has, under exactly these names.
+KIRO_INERT_FIELDS = ("autoCompactWindow", "claude.autoCompactWindow", "codex.model_reasoning_effort")
 # Every value those fields may hold, in lower case, with "" for an empty one. Anything else refuses the copy.
 MODE_VALUES = ("", "default", "manual", "acceptedits", "auto", "bypasspermissions", "plan")
 READONLY_VALUES = ("", "true", "yes", "on", "false", "no", "off")
@@ -79,7 +81,7 @@ def _header_line(line: str, values: Optional[Values]) -> str:
 
 
 def _inert(key: str) -> bool:
-    if key in AGENT_INERT_KEYS:
+    if key in AGENT_INERT_KEYS + KIRO_INERT_FIELDS:
         return True
     bare = APP_KEY_PREFIX.sub("", key)
     return bare != key and not key.startswith("kiro.") and bare in AGENT_INERT_KEYS[2:]   # model, effort, color

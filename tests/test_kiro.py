@@ -358,7 +358,7 @@ class HeaderTableTests(unittest.TestCase):
         ("tools", "Read", "mapped"), ("disallowedTools", "Write", "mapped"), ("permissionMode", "plan", "mapped"),
         ("model", "sonnet", "inert"), ("effort", "high", "inert"), ("color", "red", "inert"),
         ("experimental", "\n  cacheTtl: 1h", "inert"), ("experimental", "\n  cacheTtl: 1h\n  other: true", "refused"),
-        ("experimental", "{cacheTtl: 1h}", "refused"), ("maxTurns", "3", "refused"), ("autoCompactWindow", "200000", "refused"),
+        ("experimental", "{cacheTtl: 1h}", "refused"), ("maxTurns", "3", "refused"), ("autoCompactWindow", "200000", "inert"),
         ("skills", "[sample]", "refused"), ("mcpServers", "[sample]", "refused"), ("hooks", "{}", "refused"),
         ("memory", "user", "refused"), ("background", "true", "refused"), ("omitClaudeMd", "true", "refused"),
         ("isolation", "worktree", "refused"), ("initialPrompt", "Start.", "refused"),
@@ -380,6 +380,20 @@ class HeaderTableTests(unittest.TestCase):
                         self.assertEqual(_render(header), plain)
         # name and description are converted, and an app name in front of them is not a documented form.
         self.assertEqual((plain["name"], plain["description"]), ("helper", "Helps"))
+
+    def test_the_codex_reasoning_effort_is_inert_and_other_codex_fields_are_refused(self):
+        self.assertEqual(_render("tools: Read\ncodex.model_reasoning_effort: high\n"), _render("tools: Read\n"))
+        self.assertEqual(_render("codex.model_reasoning_effort: high\n"), _render(""))
+        for key in ("cursor.autoCompactWindow", "model_reasoning_effort", "codex.sample"):
+            with self.subTest(key=key), self.assertRaisesRegex(kiro_agents.KiroRefused, re.escape(key)):
+                _render(f"tools: Read\n{key}: high\n")
+
+    def test_a_repeated_inert_field_and_a_kit_only_line_are_refused(self):
+        for header, words in (("model: sonnet\nmodel: opus\n", "more than once"),
+                              ("claude.effort: high\nclaude.effort: low\n", "more than once"),
+                              ("{{kit.only claude}}\ntools: Bash\n{{kit.end}}\n", "kit.only")):
+            with self.subTest(header=header), self.assertRaisesRegex(kiro_agents.KiroRefused, words):
+                _render(header)
 
     def test_other_apps_own_fields_need_a_tool_list(self):
         for line in ("antigravity.tools: [run_command]", "antigravity.subagent: true", "antigravity.mainAgent: false",
