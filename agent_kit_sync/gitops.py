@@ -114,7 +114,7 @@ def _launch(repo: Optional[Path], args: Sequence[str], cmd: List[str], timeout: 
         raise GitUnanswered(args, -2, "git is not installed") from None
 
 
-def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None, strip_config: bool = False, plain: bool = False) -> subprocess.CompletedProcess:
+def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: bool = True, input_bytes: Optional[bytes] = None, env: Optional[Dict[str, str]] = None, strip_config: bool = False, plain: bool = False, kill_tree: bool = False) -> subprocess.CompletedProcess:
     """Run Git. The result's stdout holds only Git's answer; warnings, progress, and trace lines go to
     its stderr, so they never become part of a name, a listing, or a file's contents."""
     cmd = ["git"]
@@ -134,7 +134,7 @@ def run(repo: Optional[Path], *args: str, timeout: int = LOCAL_TIMEOUT, check: b
             configured = found.stdout.decode().strip() or None
         run_env["GIT_SSH_COMMAND"] = (configured or "ssh") + " -o BatchMode=yes"
     result = _launch(repo, args, cmd, timeout, input=input_bytes, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env, stdin=None if input_bytes is not None else subprocess.DEVNULL,
-                     **({"kill_tree": True} if network or plain else {}))
+                     **({"kill_tree": True} if network or plain or kill_tree else {}))
     if check and result.returncode != 0:
         raise GitError(args, result.returncode, messages(result))
     return result

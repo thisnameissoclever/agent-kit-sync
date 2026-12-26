@@ -1036,8 +1036,8 @@ def unblock(layout: Layout) -> None:
     """Let every stopped or refused repository try again; `repair` calls this."""
     def change(state):
         for record in state.values():
-            if any(word in record for word in ("blocked", "stopped", "retry", "commits", "corrected")):
-                for word in ("blocked", "stopped", "retry", "commits", "corrected", "fingerprint"):
+            if any(word in record for word in ("blocked", "stopped", "retry", "push_retry", "commits", "corrected")):
+                for word in ("blocked", "stopped", "retry", "push_retry", "commits", "corrected", "fingerprint"):
                     record.pop(word, None)
     change_state(layout, change)
 
@@ -1047,7 +1047,7 @@ def start(layout: Layout, key: str) -> None:
     def change(state):
         record = state.setdefault(key, {})
         record["start"] = True
-        for word in ("fingerprint", "retry", "blocked"):
+        for word in ("fingerprint", "retry", "push_retry", "blocked"):
             record.pop(word, None)
     with repository_lock(layout, key, LOCK_WAIT_SECONDS):
         change_state(layout, change)
@@ -1227,11 +1227,19 @@ def _close(alerts, key: str) -> None:
         alerts.close(f"{kind}:{key}")
 
 
-def _later(record: dict, why: str) -> None:
-    """Try again, after a delay that doubles with each failure in a row."""
-    failures = record.get("retry", {}).get("failures", 0) + 1
+def _later(record: dict, why: str, before: Optional[int] = None) -> None:
+    """Try again, after a delay that doubles with each failure in a row. `before` counts the earlier ones."""
+    failures = (record.get("retry", {}).get("failures", 0) if before is None else before) + 1
     record["retry"] = {"failures": failures, "after": time.time() + min(FIRST_DELAY * 2 ** (failures - 1), MAX_DELAY), "why": why}
     record["waiting"] = why
+
+
+def _later_push(record: dict, why: str, seen: str) -> None:
+    """`_later` for a failed push. A successful fetch ends the wait, so pushes are counted apart from it, until one
+    lands, nothing is left to push, or the folders change (`seen`)."""
+    last = record.get("push_retry", {})
+    _later(record, why, last["failures"] if last.get("seen") == seen else 0)
+    record["push_retry"] = {"failures": record["retry"]["failures"], "seen": seen}
 
 
 def _refresh(engine, key: str, repository: str, root: Path, record: dict) -> Optional[str]:
@@ -1282,6 +1290,7 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
             continue
         seen = fingerprint(root, base, specs)
         if record.get("fingerprint") == seen:
+            record.pop("push_retry", None)
             return
         result = read_branch(root, base, specs)
         record["skipped"] = result.skipped   # `copies` changes only once the branch holds them.
@@ -1308,6 +1317,7 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
             if not result.again:
                 record["fingerprint"] = seen
             record.pop("stopped", None)
+            record.pop("push_retry", None)
             _close(alerts, key)
             return
         if not fresh:
@@ -1324,6 +1334,7 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
         commit = make_commit(layout, root, base, result, commit_message(result, specs), author)
         if commit is None:
             record.update(copies=result.copies, fingerprint=seen)
+            record.pop("push_retry", None)
             return
         if not _still_planned(layout, key):
             return    # Uninstalled or removed from the config while this ran.
@@ -1341,7 +1352,7 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
             _pushed(engine, key, repository, specs, root, base, commit, seen, primary, result, record)
             return
         if outcome == "offline":
-            _later(record, "could not push, as when offline: " + reason)
+            _later_push(record, "could not push, as when offline: " + reason, seen)
             if hooked and "did not finish" in reason:
                 alerts.raise_(alert, f"agent-kit-sync: the push to {repository} did not finish within {PUSH_TIMEOUT // 60} minutes, which its pre-push hook "
                                      "may be taking. It tries again later.", "agent-kit-sync repair")
@@ -1400,6 +1411,7 @@ def _pushed(engine, key, repository, specs, root, base, commit, seen, primary, r
     record["written"] = sorted(set(record.get("written", ())) | set(result.added) | set(result.updated) | set(result.removed))
     record["commits"] = record.get("commits", []) + [time.time()]
     record.pop("retry", None)
+    record.pop("push_retry", None)
     if result.again:
         record.pop("fingerprint", None)
     else:

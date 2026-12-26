@@ -17,7 +17,7 @@ from unittest import mock
 
 from support import git
 from test_project_mirrors import AGENT, EDITOR, GENERATED, MANIFEST, SKILL, MirrorCase
-from agent_kit_sync import cli, gitops, mirrors, processes, project_skills, toml
+from agent_kit_sync import cli, gitops, mirror_push, mirrors, processes, project_skills, toml
 from agent_kit_sync.cli import main
 from agent_kit_sync.engine import Engine
 
@@ -621,6 +621,86 @@ class RemoteTests(HardCase):
         with mock.patch.object(mirrors, "fetch_primary", side_effect=AssertionError("too soon")):
             engine, _report = self.sync(machine)
         self.clean(engine)
+
+    def test_a_push_that_keeps_failing_waits_longer_each_time_while_fetching_works(self):
+        machine, _repo = self.setup_mirror()
+        answer = subprocess.CompletedProcess([], 1, stdout=b"", stderr=b"fatal: unable to access 'x': The requested URL returned error: 503\n")
+        real = gitops.run
+
+        def fail(repo, *args, **kwargs):
+            if "push" in args:
+                return answer
+            return real(repo, *args, **kwargs)
+
+        def fail_once_more():
+            """Let the wait run out, sync, and answer with the failures counted and the new delay."""
+            mirrors.change_state(machine.layout, lambda state: state[KEY].get("retry", {}).update(after=0))
+            before = time.time()
+            engine, _report = self.sync(machine)
+            after = time.time()
+            self.clean(engine)
+            retry = self.state(machine)["retry"]
+            delay = mirrors.FIRST_DELAY * 2 ** (retry["failures"] - 1)
+            self.assertTrue(before + delay <= retry["after"] <= after + delay, retry)
+            return retry["failures"]
+
+        with mock.patch.object(gitops, "run", fail):
+            self.assertEqual([fail_once_more() for _ in range(3)], [1, 2, 3])
+        # Publishing pushes too, so it happens while pushes work.
+        self.publish({".claude/agents/reviewer.md": agent(extra="model: sonnet\n")})
+        with mock.patch.object(gitops, "run", fail):
+            self.assertEqual(fail_once_more(), 1, "a changed folder starts the count again")
+            self.assertEqual(fail_once_more(), 2)
+        mirrors.change_state(machine.layout, lambda state: state[KEY]["retry"].update(after=0))
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertNotIn("retry", self.state(machine))
+        self.assertNotIn("push_retry", self.state(machine))
+        self.publish({".claude/agents/reviewer.md": agent(extra="model: opus\n")})
+        with mock.patch.object(gitops, "run", fail):
+            self.assertEqual(fail_once_more(), 1, "a landed push starts the count again")
+
+    def test_a_slow_checkout_filter_is_ended_with_git_at_the_time_limit(self):
+        machine, repo = self.setup_mirror()
+        started_file, late, script = self.tmp / "started.txt", self.tmp / "late.txt", self.tmp / "slow.py"
+        script.write_text(
+            "import pathlib, sys, time\n"
+            f"pathlib.Path({started_file.as_posix()!r}).write_text('x')\n"
+            "time.sleep(25)\n"
+            f"pathlib.Path({late.as_posix()!r}).write_text('x')\n"
+            "sys.stdout.buffer.write(sys.stdin.buffer.read())\n", encoding="utf-8")
+        (repo / "slow.bin").write_bytes(b"data\n")
+        (repo / ".gitattributes").write_bytes(b"slow.bin filter=slow\n")
+        git(repo, "add", "slow.bin", ".gitattributes")
+        git(repo, "commit", "-q", "-m", "A filtered file")
+        git(repo, "config", "filter.slow.smudge", f'"{Path(sys.executable).as_posix()}" "{script.as_posix()}"')
+        commit = gitops.out(repo, "rev-parse", "HEAD")
+        with machine.env():
+            layout = machine.layout
+            with mock.patch.object(mirror_push, "CHECKOUT_TIMEOUT", 8):   # limit-is-subject: the timeout under test.
+                started = time.monotonic()
+                with self.assertRaises(gitops.GitError) as caught:
+                    with mirror_push.pushing_from(layout, KEY, repo, commit):
+                        pass
+        self.assertEqual(caught.exception.code, -1)
+        self.assertTrue(started_file.exists(), "the filter never ran")
+        self.assertLess(time.monotonic() - started, 22)
+        time.sleep(max(0, 30 - (time.monotonic() - started)))
+        self.assertFalse(late.exists(), "the filter outlived the timeout")
+
+    def test_a_locked_record_of_a_temporary_worktree_is_removed(self):
+        machine, repo = self.setup_mirror()
+        with machine.env():
+            layout = machine.layout
+            where = mirror_push._base(layout, KEY) / (mirror_push.TEMPORARY_PREFIX + "locked")
+            where.parent.mkdir(parents=True, exist_ok=True)
+            git(repo, "worktree", "add", "-q", "--detach", "--no-checkout", str(where), "HEAD")
+            git(repo, "worktree", "lock", "--reason", "initializing", str(where))
+            record = repo / ".git" / "worktrees" / where.name
+            self.assertTrue((record / "locked").is_file())
+            mirror_push.remove_stale(layout, KEY, repo)
+        self.assertFalse(record.exists())
+        self.assertFalse(where.exists())
 
     def test_a_server_error_on_push_is_retried_not_refused(self):
         machine, _repo = self.setup_mirror()

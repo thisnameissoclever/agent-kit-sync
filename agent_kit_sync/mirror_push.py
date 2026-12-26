@@ -47,9 +47,9 @@ def _base(layout: Layout, key: str) -> Path:
     return layout.state / "mirror-worktrees" / folder_of(key)
 
 
-def _git(root: Path, layout: Layout, *args: str, check: bool = True, timeout: int = gitops.LOCAL_TIMEOUT):
+def _git(root: Path, layout: Layout, *args: str, check: bool = True, timeout: int = gitops.LOCAL_TIMEOUT, kill_tree: bool = False):
     quiet = ("-c", f"core.hooksPath={layout.state / 'no-hooks'}", "-c", "core.fsmonitor=false")
-    return gitops.run(root, *quiet, *args, check=check, timeout=timeout, strip_config=True)
+    return gitops.run(root, *quiet, *args, check=check, timeout=timeout, strip_config=True, kill_tree=kill_tree)
 
 
 def _windows() -> bool:
@@ -175,7 +175,7 @@ def _copy_hooks(layout: Layout, source: Path, where: Path, rel: str) -> str:
         return "the checkout has a pre-push script beside the generated hooks folder and the new commit has none"
 
     def status() -> bytes:
-        return _git(where, layout, "status", "--porcelain", "--untracked-files=all").stdout
+        return _git(where, layout, "status", "--porcelain", "--untracked-files=all", kill_tree=True).stdout   # May run filters.
 
     before, target = status(), where / rel
     target.mkdir(parents=True, exist_ok=True)
@@ -195,7 +195,8 @@ def pushing_from(layout: Layout, key: str, root: Path, commit: str):
     where.parent.mkdir(parents=True, exist_ok=True)
     try:
         _git(root, layout, "worktree", "add", "--quiet", "--detach", "--no-checkout", str(where), commit, timeout=CHECKOUT_TIMEOUT)
-        _git(where, layout, "reset", "--quiet", "--hard", commit, timeout=CHECKOUT_TIMEOUT)
+        # A filter, such as Git LFS, may run here: the time limit ends it too, or its open pipes keep the sync waiting.
+        _git(where, layout, "reset", "--quiet", "--hard", commit, timeout=CHECKOUT_TIMEOUT, kill_tree=True)
         yield where
     finally:
         _remove(layout, root, where)
@@ -226,7 +227,8 @@ def _remove(layout: Layout, root: Path, where: Path) -> None:
     except OSError:
         return
     try:
-        _git(root, layout, "worktree", "remove", "--force", str(where), check=False)   # Its folder is gone: only its record goes.
+        # Its folder is gone: only its record goes. Twice, because a killed `worktree add` leaves it locked.
+        _git(root, layout, "worktree", "remove", "--force", "--force", str(where), check=False)
     except gitops.GitError:
         pass
 
