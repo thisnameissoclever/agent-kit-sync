@@ -14,7 +14,7 @@ from unittest import mock
 
 from support import IDENTITY, git
 from test_project_sections import Case
-from agent_kit_sync import gitops, kiro_agents, mirrors, project_skills, render, toml
+from agent_kit_sync import gitops, kiro_agents, mirrors, project_skills, toml
 from agent_kit_sync.cli import main
 from agent_kit_sync.model import ConfigError, load_module
 from agent_kit_sync.project_scope import resolved_path
@@ -151,30 +151,36 @@ class KiroTargetTests(MirrorCase):
         self.assertEqual(entry["source_hash"], mirrors.sha256(self.blob(".claude/agents/reviewer.md")))
         self.assertEqual(entry["copy_hash"], mirrors.sha256(self.blob(self.COPY)))
 
-    def test_a_refused_definition_loses_only_its_kiro_copy(self):
+    def dry_run(self, machine):
+        out = io.StringIO()
+        with machine.env(), redirect_stdout(out):
+            self.assertEqual(main(["mirrors", "--dry-run"]), 0)
+        return out.getvalue()
+
+    def test_a_definition_kiro_refuses_loses_only_its_kiro_copy(self):
         machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
         machine.sync()
-        others = (".codex/agents/reviewer.toml", ".agents/agents/reviewer.md")
-        before = {path: self.blob(path) for path in others}
-        real = kiro_agents.render_plain_agent_kiro
-
-        def refuse(markdown):
-            if "name: reviewer" in markdown:
-                raise render.RenderError("it sets hooks, which Kiro's copy cannot express")
-            return real(markdown)
-
-        self.publish({".claude/agents/fixer.md": EDITOR})
-        with mock.patch.object(kiro_agents, "render_plain_agent_kiro", refuse):
-            engine, _report = machine.sync()
-            self.clean(engine)
-            out = io.StringIO()
-            with machine.env(), redirect_stdout(out):
-                self.assertEqual(main(["mirrors", "--dry-run"]), 0)
+        self.assertIn(self.COPY, self.files())
+        antigravity = self.blob(".agents/agents/reviewer.md")
+        refused = AGENT.replace("model: opus\n", "disallowedTools: Frobnicate\n")
+        self.publish({".claude/agents/reviewer.md": refused, ".claude/agents/fixer.md": EDITOR})
+        engine, _report = machine.sync()
+        self.clean(engine)
         self.assertNotIn(self.COPY, self.files())
         self.assertNotIn(self.COPY, self.manifest())
         self.assertIn(".kiro/agents/fixer.json", self.files())
-        self.assertEqual({path: self.blob(path) for path in others}, before)
-        self.assertIn("agents/reviewer: no copy for kiro: it sets hooks", out.getvalue())
+        self.assertEqual(self.blob(".agents/agents/reviewer.md"), antigravity)
+        self.assertIn("agents/reviewer: no copy for kiro: disallowedTools holds 'Frobnicate', which is not a tool name",
+                      self.dry_run(machine))
+
+    def test_a_definition_with_hooks_gets_no_copy_for_any_app(self):
+        machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
+        machine.sync()
+        self.publish({".claude/agents/reviewer.md": AGENT.replace("model: opus\n", "hooks:\n  PreToolUse: []\n")})
+        engine, _report = machine.sync()
+        self.clean(engine)
+        self.assertFalse([path for path in self.files() if "/agents/reviewer." in path and not path.startswith(".claude/")])
+        self.assertIn("agents/reviewer: no copy for kiro: its header sets hooks", self.dry_run(machine))
 
     def test_removing_kiro_from_the_apps_removes_its_copies(self):
         machine, _repo = self.setup_mirror(self.APPS + MANIFEST)
