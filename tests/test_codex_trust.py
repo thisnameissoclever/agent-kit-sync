@@ -193,7 +193,7 @@ class CodexTrustTests(unittest.TestCase):
         self.assertIn("exited before answering initialize", result.error)
 
     def test_a_server_that_hangs_is_stopped_at_the_deadline(self):
-        with mock.patch.object(codex_trust, "DEADLINE_SECONDS", 1):
+        with mock.patch.object(codex_trust, "DEADLINE_SECONDS", 1), mock.patch.object(codex_trust, "CLOSE_SECONDS", 1):
             result = codex_trust.trust_own_hooks(self.layout, self.machine, self.hooks, self.command("hang"))
         self.assertIn("did not answer initialize", result.error)
 

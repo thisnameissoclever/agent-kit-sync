@@ -51,6 +51,7 @@ WRITE_TOOLS = {
     "kiro": ["fs_write", "fs_append", "str_replace", "delete_file", "semantic_rename", "smart_relocate"],
 }
 CLAUDE_MIN_ON_FAILURE = (2, 1, 295)
+DEFAULT_HOOK_SECONDS = 300   # The time limit of a synced hook that declares none.
 
 
 def tool_kind(app: str, name: str) -> str:
@@ -198,11 +199,11 @@ def run_one(hook: dict, app: str, event: str, raw: bytes, payload: dict, env: di
             # A forked copy of this process skips the interpreter start; a failed fork, or a missing
             # folder (whose error text the subprocess path words), takes the subprocess path below.
             try:
-                result = forkrun.run(path, args, data, env, cwd, hook.get("timeout", 10))
+                result = forkrun.run(path, args, data, env, cwd, hook.get("timeout", DEFAULT_HOOK_SECONDS))
             except forkrun.ForkUnavailable:
                 result = None
         if result is None:
-            result = processes.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=hook.get("timeout", 10), env=env, cwd=cwd)
+            result = processes.run(cmd, input=data, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=hook.get("timeout", DEFAULT_HOOK_SECONDS), env=env, cwd=cwd)
         return {"hook": hook, "code": result.returncode, "stdout": result.stdout, "stderr": result.stderr, "seconds": time.monotonic() - started}
     except subprocess.TimeoutExpired:
         return {"hook": hook, "code": None, "stdout": b"", "stderr": b"timed out", "timeout": True, "seconds": time.monotonic() - started}

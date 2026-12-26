@@ -441,7 +441,7 @@ class RegistrationTests(Startup):
         needs = hook("watcher", ["subagent_start"], timeout=40)
         found = self.registered(a, [needs])
         self.assertEqual(len(self.ours(found["SubagentStart"], a.layout)), 1)
-        self.assertEqual(found["SubagentStart"][0]["hooks"][0]["timeout"], 60)
+        self.assertEqual(found["SubagentStart"][0]["hooks"][0]["timeout"], 120)
         remove_tree(a.path("Projects", "sample-app"))
         a.sync()
         self.assertEqual(len(self.ours(self.registered(a, [needs])["SubagentStart"], a.layout)), 1)

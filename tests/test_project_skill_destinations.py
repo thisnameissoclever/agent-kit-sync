@@ -376,8 +376,9 @@ class Destinations(unittest.TestCase):
 
     def test_invalid_origin_encoding_reports_no_remote(self):
         with mock.patch.object(skills, '_git', return_value=b'private-token-\xff'):
-            with self.assertRaisesRegex(ValueError, '^cannot read project origin$'):
+            with self.assertRaisesRegex(ValueError, '^cannot read project origin of .*The next sync tries again\\.$') as caught:
                 self.discover()
+        self.assertNotIn('private-token', str(caught.exception))
 
     def test_unknown_checkout_identity_fails_closed(self):
         with mock.patch.object(skills.project_scope, 'identify_at', return_value=skills.project_scope.Lookup(skills.project_scope.UNKNOWN)):

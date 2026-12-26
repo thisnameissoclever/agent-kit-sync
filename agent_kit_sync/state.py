@@ -289,6 +289,9 @@ def _remove_tree(folder: Path) -> None:
 # ---------------------------------------------------------------- lock
 
 
+LOCK_WAIT_SECONDS = 3600   # How long a command a person typed waits for another run to finish.
+
+
 class LockBusy(Exception):
     """Another sync run holds the lock."""
 

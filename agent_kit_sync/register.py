@@ -17,20 +17,21 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from . import kiro
-from .dispatch import APP_EVENTS, WRITE_TOOLS, matcher_for
+from .dispatch import APP_EVENTS, DEFAULT_HOOK_SECONDS, WRITE_TOOLS, matcher_for
 from .fsutil import ChangedUnderneath, atomic_write, read_or_none, remove_file, sha256
 from .model import Machine
 from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, default_app_home, os_name
 
 TOOL_EVENTS = ("session_start", "post_tool_use", "stop")
 ANTIGRAVITY_GROUPED_EVENTS = ("PreToolUse", "PostToolUse")
+CLAUDE_VERSION_SECONDS = 120
 # PowerShell reads each of these as a single quote, so an argument holding one cannot go in single quotes.
 POWERSHELL_QUOTES = "'\u2018\u2019\u201a\u201b"
 
 
 def claude_version() -> Optional[Tuple[int, ...]]:
     try:
-        out = processes.run(["claude", "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout.decode()
+        out = processes.run(["claude", "--version"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=CLAUDE_VERSION_SECONDS).stdout.decode()
     except (OSError, subprocess.TimeoutExpired):
         return None
     import re
@@ -57,7 +58,7 @@ def needed(hooks: List[dict], app: str, child_start: bool = False) -> Dict[str, 
             if event not in APP_EVENTS.get(app, {}):
                 continue
             entry = events.setdefault(event, {"matcher": None, "closed": False, "names": set()})
-            entry["seconds"] = entry.get("seconds", 0) + hook.get("timeout", 10)
+            entry["seconds"] = entry.get("seconds", 0) + hook.get("timeout", DEFAULT_HOOK_SECONDS)
             if event in ("pre_tool_use", "post_tool_use"):
                 match = matcher_for(app, hook.get("tools"))
                 if match == "*" or entry["matcher"] == "*":
@@ -338,6 +339,11 @@ def update_antigravity_file(path: Path, layout: Layout, desired: Dict[str, dict]
     raise ValueError(f"{path} kept changing while agent-kit-sync updated it")
 
 
+def entry_seconds(spec: dict) -> int:
+    """The time limit of one app entry. The dispatcher starts each hook in turn, so its entry outlasts all their limits together."""
+    return max(120, spec.get("seconds", 0) + 60)
+
+
 def desired_entries(layout: Layout, machine: Machine, app: str, hooks: List[dict], on_failure_supported: bool) -> Dict[str, dict]:
     result = {}
     # A child agent's startup must deliver the scoped sections that apply to it, and no other hook asks for that event.
@@ -373,7 +379,7 @@ def desired_entries(layout: Layout, machine: Machine, app: str, hooks: List[dict
             # Codex clamps longer SessionEnd timeouts and reports a warning for each workspace.
             handler["timeout"] = 3
         else:
-            handler["timeout"] = max(60, spec.get("seconds", 0) + 5)
+            handler["timeout"] = entry_seconds(spec)
         matcher = spec["matcher"] if event in ("pre_tool_use", "post_tool_use") else ("" if app == "claude" else None)
         result[native] = {"matcher": matcher, "handler": handler}
     return result
@@ -399,7 +405,7 @@ def kiro_commands(layout: Layout, machine: Machine, hooks: List[dict]) -> Tuple[
         if not spec.get("closed"):
             command = kiro.fail_open(command, layout.launcher, event, windows)
         commands[event] = {"trigger": APP_EVENTS["kiro"][event], "matcher": spec["matcher"] if event in ("pre_tool_use", "post_tool_use") else None,
-                           "command": command, "timeout": max(60, spec.get("seconds", 0) + 5)}
+                           "command": command, "timeout": entry_seconds(spec)}
     return commands, unwritable
 
 

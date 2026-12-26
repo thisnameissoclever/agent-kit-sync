@@ -38,8 +38,8 @@ def resolve(layout: Layout, held_id: str, choice: str) -> int:
     if approving and machine.policy.get("approval") == "terminal" and not _confirm_in_terminal(entry["summary"]):
         print("This machine requires approval typed in an interactive terminal outside any agent session. Run the same command there.")
         return 3
-    from .state import run_lock
-    with run_lock(layout, wait=60):
+    from .state import LOCK_WAIT_SECONDS, run_lock
+    with run_lock(layout, wait=LOCK_WAIT_SECONDS):
         return _resolve_locked(layout, machine, held, entry, choice)
 
 
@@ -93,6 +93,8 @@ def _resolve_locked(layout, machine, held, entry, choice) -> int:
     except ConfigError as error:
         print(f"agent-kit-sync cannot read the config repo, so this held change stays as it is until the config repo is corrected: {error}")
         return 1
+    except gitops.GitUnanswered:
+        raise   # It may be another repository that did not answer; the command entry point says to run it again.
     except gitops.GitReadError as error:
         print(f"Git could not read the config repo, so this held change stays as it is: {error}")
         return 1
@@ -180,6 +182,10 @@ def _edit(layout, machine, index, entry, choice):
             except gitops.GitError as error:
                 if pin_key:
                     warning = f" agent-kit-sync could not record the version of {item_key} with this edit ({error}). " + own_failure_text(item_key, pin_key, recorded=False)
+                elif error.code == -1:   # Git ran past its time limit.
+                    warning = (f" agent-kit-sync could not record the version of {item_key} with this edit ({error}). Nothing needs repair: the next "
+                               "sync tries again to install the config repo's version, which holds the edit. Until it installs here, a change from "
+                               "another machine to it is judged together with the edit.")
                 else:
                     warning = (f" agent-kit-sync could not record the version of {item_key} with this edit ({error}), so until the config repo's version "
                                "installs here, a change from another machine to it is judged together with the edit.")

@@ -65,12 +65,13 @@ def _origin(root):
     """The `owner/repository` of the one GitHub URL origin names, or None."""
     try:
         urls = _git(root, "remote", "get-url", "--all", "origin").decode("utf-8").splitlines()
-    except gitops.GitReadError as error:
-        if error.code == 2:
+    except (gitops.GitError, UnicodeError, OSError) as error:
+        if isinstance(error, gitops.GitReadError) and error.code == 2:
             return None
-        raise ValueError("cannot read project origin") from None
-    except (gitops.GitError, UnicodeError, OSError):
-        raise ValueError("cannot read project origin") from None
+        reason = str(error)
+        if isinstance(error, gitops.GitError) and not isinstance(error, gitops.GitUnanswered):
+            reason = f"git remote get-url failed with exit code {error.code}"   # Git's own output can quote the remote's address.
+        raise ValueError(f"cannot read project origin of {root}. {reason}. The next sync tries again.") from None
     if len(urls) != 1:
         return None
     match = _ORIGIN.fullmatch(urls[0])
@@ -316,20 +317,30 @@ def tracked_paths(root: Path) -> set:
 def tracked(root: Path, path: Path, cache: dict):
     """Whether Git tracks a destination that `contained` accepts. None when Git cannot say.
 
-    `cache` holds each checkout's tracked paths, so Git is asked about a checkout once per cache.
+    `cache` holds each checkout's tracked paths, so Git is asked about a checkout once per cache. It also
+    holds why Git could not answer; see `failure`.
     """
     root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
     if root not in cache:
         try:
             cache[root] = tracked_paths(root)
-        except (gitops.GitError, OSError, UnicodeError):
+            cache.pop(("failure", root), None)
+        except (gitops.GitError, OSError, UnicodeError) as error:
             cache[root] = None
+            cache[("failure", root)] = str(error)
     if cache[root] is None:
         return None
     unit = "/".join(_unit(path.relative_to(root).parts))
     if os.name == "nt":
         unit = unit.casefold()
     return any(held == unit or held.startswith(unit + "/") or unit.startswith(held + "/") for held in cache[root])
+
+
+def failure(cache: dict, root: Path, path: Path):
+    """Why Git could not answer about `path` in the checkout at `root`, or None when it did not fail."""
+    root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
+    listing = cache.get(("failure", root)) if root in cache and cache[root] is None else None
+    return cache.get(("failure", path)) or listing
 
 
 def safe_path(root: Path, path: Path, cache=None) -> bool:
@@ -399,18 +410,26 @@ def ensure_excluded(root: Path, path: Path, cache=None):
     rule, and None when the destination is unsafe or something failed.
     """
     root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
+    cache = {} if cache is None else cache
+    cache.pop(("failure", path), None)
     if not safe_path(root, path, cache) or not add_exclude_rule(root, path):
         return None
-    return ignored(root, path)
+    return ignored(root, path, cache)
 
 
-def ignored(root: Path, path: Path):
-    """Whether Git ignores a destination: True, False when Git says it does not, and None when Git cannot say."""
+def ignored(root: Path, path: Path, cache=None):
+    """Whether Git ignores a destination: True, False when Git says it does not, and None when Git cannot say.
+
+    `cache`, when given, holds why Git could not say; see `failure`.
+    """
     root, path = Path(os.path.abspath(root)), Path(os.path.abspath(path))
+    cache = {} if cache is None else cache
+    cache.pop(("failure", path), None)
     try:
         _git(root, "check-ignore", "--no-index", "-q", "--", "/".join(path.relative_to(root).parts))
         return True
-    except gitops.GitReadError as error:
-        return False if error.code == 1 else None
-    except (OSError, UnicodeError, gitops.GitError):
+    except (OSError, UnicodeError, gitops.GitError) as error:
+        if isinstance(error, gitops.GitReadError) and error.code == 1:
+            return False
+        cache[("failure", path)] = str(error)
         return None
