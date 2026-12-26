@@ -369,6 +369,38 @@ class UninstallWithAnEditWaiting(unittest.TestCase):
                     self.assertIn("not in the config repo yet. Nothing was removed. Run agent-kit-sync uninstall --yes again.", said.getvalue())
 
 
+    def test_uninstall_refuses_after_a_sync_that_could_not_check_a_vault_item(self):
+        item = SimpleNamespace(key="creds/sample", data={"target": ".env"})
+        error = gitops.GitUnanswered(["ls-files"], -1, "timed out after 600 seconds in somewhere")
+        leave = lambda layout: vault._leave_unanswered(Alerts(layout), vault.VaultSyncResult(), item, error)
+        blocked = lambda layout: Alerts(layout).raise_("vault-unsafe:creds/sample", "target .env is blocked (git-tracked).", "agent-kit-sync status")
+        for name, before, during, code in (("this sync could not check it", None, leave, 1),
+                                           ("blocked for another reason", None, blocked, 0),
+                                           ("an alert left from an earlier sync", leave, None, 0)):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as folder:
+                layout = Layout(Path(folder) / ".agent-kit-sync")
+                if before:
+                    with mock.patch("time.time", return_value=1.0):
+                        before(layout)
+                said = io.StringIO()
+
+                def synced(_args, _layout):
+                    if during:
+                        during(layout)
+                    return 0
+
+                with mock.patch.object(cli, "cmd_sync", side_effect=synced), \
+                        mock.patch.object(commands, "_refused_while_unfinished", return_value=False), \
+                        mock.patch.object(commands, "_not_pushed", return_value=None), mock.patch("agent_kit_sync.model.load_machine"), \
+                        contextlib.redirect_stdout(said):
+                    self.assertEqual(commands._sync_before_uninstall(layout), code, said.getvalue())
+                if code:
+                    self.assertIn("Skipped vault item creds/sample: Git did not answer about it", said.getvalue())
+                    self.assertIn("so an edit to a vault file on this machine may not be in the config repo yet. Nothing was removed. "
+                                  "Run agent-kit-sync uninstall --yes again.", said.getvalue())
+                    self.assertIn("--without-sync", said.getvalue())
+
+
 class LockWaits(unittest.TestCase):
     def test_every_wait_for_the_sync_lock_is_the_shared_one(self):
         waits = [wait for source in Path(cli.__file__).parent.glob("*.py")

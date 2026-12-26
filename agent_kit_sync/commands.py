@@ -983,6 +983,8 @@ def _sync_before_uninstall(layout: Layout) -> int:
     from .cli import cmd_sync
     from .model import ConfigError, load_machine
     from .state import Alerts, Held
+    from .vault import UNANSWERED
+    started = time.time()
     code = cmd_sync(SimpleNamespace(background=False, quiet_wait=False, now=True, offline=False, must_run=True), layout)
     if _refused_while_unfinished(layout, "removed"):   # The sync could not carry local edits into the checkout.
         say(WITHOUT_SYNC.strip())
@@ -994,11 +996,15 @@ def _sync_before_uninstall(layout: Layout) -> int:
     if Held(layout).all():
         say("Resolve the held changes first (agent-kit-sync held), so no edit is lost. Nothing was removed." + WITHOUT_SYNC)
         return 1
-    waiting = [alert["message"] for alert in Alerts(layout).open() if alert["key"].startswith("carry:")]
-    if waiting:   # A sync that leaves an edit waiting for Git ends like any other, with only the alert to say so.
-        say("\n".join(waiting))
-        say("Git did not answer, so an edit on this machine is not in the config repo yet. Nothing was removed. "
-            "Run agent-kit-sync uninstall --yes again." + WITHOUT_SYNC)
+    # A sync that leaves something waiting for Git ends like any other, with only its alerts to say so.
+    alerts = Alerts(layout).open()
+    waiting = [alert["message"] for alert in alerts if alert["key"].startswith("carry:")]
+    # Only this sync's: an item that has since left the config repo keeps an old alert, which must not stop every uninstall.
+    unchecked = [alert["message"] for alert in alerts if alert.get("detail") == UNANSWERED and alert["time"] >= started]
+    if waiting or unchecked:
+        say("\n".join(waiting + unchecked))
+        what = "an edit on this machine is not" if waiting else "an edit to a vault file on this machine may not be"
+        say(f"Git did not answer, so {what} in the config repo yet. Nothing was removed. Run agent-kit-sync uninstall --yes again." + WITHOUT_SYNC)
         return 1
     try:
         reason = _not_pushed(layout, load_machine(layout))

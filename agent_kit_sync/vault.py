@@ -589,12 +589,15 @@ def _active_vault_items(layout: Layout, machine: Machine, modules: List[Module],
     return out
 
 
+UNANSWERED = "git-unanswered"   # the detail of an alert about an item Git did not answer about
+
+
 def _leave_unanswered(alerts, result: VaultSyncResult, item: Item, error: gitops.GitUnanswered) -> None:
     """Skip an item Git did not answer about: nothing is known about it, so it is neither judged nor cleared."""
-    result.skipped[item.key] = "git-unanswered"
+    result.skipped[item.key] = UNANSWERED
     result.unanswered.add(item.key)
     alerts.raise_(f"vault-unsafe:{item.key}", f"Skipped vault item {item.key}: Git did not answer about it: {error}. The next sync tries again.",
-                  "agent-kit-sync status")
+                  "agent-kit-sync status", UNANSWERED)
 
 
 def carry_back_vault(layout: Layout, machine: Machine, modules: List[Module], index, held, alerts) -> VaultSyncResult:
@@ -697,7 +700,7 @@ def apply_vault(
     auth_failed = False
     for module, item in items:
         if unchecked and item.key in unchecked:
-            result.skipped[item.key] = "git-unanswered"
+            result.skipped[item.key] = UNANSWERED
             result.unanswered.add(item.key)   # The carry-back's alert says why.
             continue
         usable = False   # its target can be written, so an earlier alert about it may no longer apply
