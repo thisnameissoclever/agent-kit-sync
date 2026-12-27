@@ -341,7 +341,7 @@ def apply(args, layout: Layout) -> int:
         out({"error": "give the answers file with --answers"})
         return 2
     answers = toml.load_file(Path(args.answers))
-    machine = {key: answers[key] for key in ("name", "apps", "app_homes", "tags", "python", "projects", "worktrees", "git_identity", "policy", "overrides", "cloud") if key in answers}
+    machine = {key: answers[key] for key in ("name", "apps", "skip_apps", "app_homes", "tags", "python", "projects", "worktrees", "git_identity", "policy", "overrides", "cloud") if key in answers}
     machine.setdefault("python", sys.executable)
     machine.setdefault("apps", sorted(detect_apps()))
     for folder in ("projects", "worktrees"):

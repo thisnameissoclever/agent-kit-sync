@@ -42,10 +42,13 @@ POLICY_VALUES = {
     "outgoing": ("push", "ask-code", "ask"),
     "tool_updates": ("apply", "ask", "pin"),
     "approval": ("agent", "terminal"),
+    # Whether a sync adds an app this computer has to machine.toml's apps. Unset means "ask".
+    "new_apps": ("apply", "ask"),
     "repository_policy": ("follow", "ignore"),
 }
 # The rows the config repo's kit.toml [policy] table may set for every machine that follows it.
-# `outgoing`, `approval`, and `repository_policy` stay with each machine.
+# `outgoing`, `approval`, and `repository_policy` stay with each machine. `new_apps` is shared through
+# `defaults.new_apps` instead, because a version without it refuses a whole table with an unknown row.
 REPOSITORY_POLICY_KEYS = ("skills", "new_items", "code_changes", "other_changes", "tool_updates")
 OVERRIDE_KINDS = ("disable", "replace", "prepend", "append", "pin")
 
@@ -388,6 +391,8 @@ def load_inventory(root: Path) -> Inventory:
         raise ConfigError(f"{path}: defaults must be a table")
     if defaults.get("skills") is not None and defaults["skills"] not in POLICY_VALUES["skills"]:
         raise ConfigError(f"{path}: defaults.skills must be one of {', '.join(POLICY_VALUES['skills'])}")
+    if defaults.get("new_apps") is not None and defaults["new_apps"] not in POLICY_VALUES["new_apps"]:
+        raise ConfigError(f"{path}: defaults.new_apps must be one of {', '.join(POLICY_VALUES['new_apps'])}")
     problems = repository_policy_problems(data.get("policy"))
     if problems:
         raise ConfigError(f"{path}: " + "; ".join(problems))
@@ -423,6 +428,8 @@ class Machine:
     policy: dict
     overrides: dict
     cloud: bool = False
+    # Apps this machine deliberately leaves out, which a sync never adds.
+    skip_apps: List[str] = field(default_factory=list)
     # Folders the machine file leaves out and that therefore come from the defaults, such as in a cloud session.
     defaulted: List[str] = field(default_factory=list)
     # Where each policy row's value came from, and what `status` and `doctor` should say about the policy.
@@ -485,6 +492,8 @@ def repository_row_problem(key, value) -> Optional[str]:
     """Why kit.toml's [policy] table cannot set `key` to `value`, or None when it can."""
     if key in ("outgoing", "approval", "repository_policy"):
         return f"policy.{key} cannot be set in the config repo; each machine sets it in its own machine.toml"
+    if key == "new_apps":
+        return "policy.new_apps cannot be set in the [policy] table; write new_apps under [defaults] instead"
     if key not in REPOSITORY_POLICY_KEYS:
         return f"policy.{key} is not a row the config repo can set; it can set {', '.join(REPOSITORY_POLICY_KEYS)}"
     if value not in POLICY_VALUES[key]:
@@ -547,6 +556,13 @@ def load_machine(layout: Layout) -> Machine:
         if app not in homes:
             from .paths import default_app_home
             homes[app] = default_app_home(app)
+    skip_apps = list(data.get("skip_apps", []))
+    for app in skip_apps:
+        if app not in APPS:
+            raise ConfigError(f"{path}: unknown app {app!r} in skip_apps")
+    both = [app for app in skip_apps if app in apps]
+    if both:
+        problems.append(f"{path} lists {', '.join(both)} in both apps and skip_apps, so apps wins and agent-kit-sync syncs to it.")
     defaulted = [folder for folder in ("projects", "worktrees") if not data.get(folder)]
     fallback = default_folders(layout, Path(data["projects"]) if data.get("projects") else None) if defaulted else {}
     return Machine(
@@ -561,6 +577,7 @@ def load_machine(layout: Layout) -> Machine:
         policy=policy,
         overrides=overrides,
         cloud=bool(data.get("cloud", False)),
+        skip_apps=skip_apps,
         defaulted=defaulted,
         policy_sources=sources,
         policy_notes=notes,
@@ -571,8 +588,8 @@ def load_machine(layout: Layout) -> Machine:
 def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
     """Each policy row's value and where it came from, in order of precedence.
 
-    The built-in defaults come first, then `defaults.skills` in kit.toml, then the machine file's
-    own rows, then kit.toml's [policy] rows unless the machine sets `repository_policy = "ignore"`.
+    The built-in defaults come first, then `defaults.skills` and `defaults.new_apps` in kit.toml, then
+    the machine file's own rows, then kit.toml's [policy] rows unless the machine sets `repository_policy = "ignore"`.
     When any repository row is not valid, the whole table is left out here and reported, so the
     machine keeps its own rows and can still fetch the correction; `load_inventory` refuses to
     install from such a config repo.
@@ -586,12 +603,14 @@ def _effective_policy(layout: Layout, path: Path, rows) -> tuple:
     unreadable = kit_problem(layout)
     if unreadable:
         problems.append(unreadable)
-    repository_skills = kit_defaults(layout).get("skills")
-    if repository_skills in POLICY_VALUES["skills"]:
-        policy["skills"] = repository_skills
-        sources["skills"] = "config repo kit.toml defaults.skills"
-    elif repository_skills is not None:
-        problems.append(f"kit.toml sets defaults.skills to {repository_skills!r}, which is not one of {', '.join(POLICY_VALUES['skills'])}, so it is ignored.")
+    shared = kit_defaults(layout)
+    for key in ("skills", "new_apps"):
+        value = shared.get(key)
+        if value in POLICY_VALUES[key]:
+            policy[key] = value
+            sources[key] = f"config repo kit.toml defaults.{key}"
+        elif value is not None:
+            problems.append(f"kit.toml sets defaults.{key} to {value!r}, which is not one of {', '.join(POLICY_VALUES[key])}, so it is ignored.")
     for key, value in rows.items():
         if key in POLICY_VALUES and value not in POLICY_VALUES[key]:
             raise ConfigError(f"{path}: policy {key} must be one of {', '.join(POLICY_VALUES[key])}")
