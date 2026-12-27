@@ -351,7 +351,7 @@ A new mirror, and a change to one, is approved like any item, and counts as code
 
 ## Cursor subagents
 
-Each subagent for Cursor is installed as `~/.cursor/agents/NAME.md`. That is the copy to edit: a change in it syncs like any other. Programs that embed the Cursor SDK and the `cursor-agent` command-line app do not read that folder, but they do load the agents of a local plugin, so agent-kit-sync writes a second copy with the same bytes to `~/.cursor/plugins/local/agent-kit-sync/agents/NAME.md`. Project subagents in a repository need no plugin copy.
+Each subagent for Cursor is installed as `~/.cursor/agents/NAME.md`. That is the copy to edit: a change in it syncs like any other. Programs that embed the Cursor SDK and the `cursor-agent` command-line app do not read that folder, but they can load the agents of a local plugin, so agent-kit-sync writes a second copy with the same bytes to `~/.cursor/plugins/local/agent-kit-sync/agents/NAME.md`. A program that embeds the SDK loads it only when its `local.settingSources` includes `"plugins"` or `"all"`; the SDK's default loads no plugins. Project subagents in a repository need no plugin copy.
 
 Cursor ignores `model` and `tools` in a plugin's agents, so a subagent loaded that way uses the model of the session that starts it (read in the code of the desktop app, the command-line app, and the SDK). The desktop app reads both folders and uses the `~/.cursor/agents` copy of a name first.
 

@@ -10,6 +10,7 @@ from unittest import mock
 
 from support import TwoMachines
 from agent_kit_sync import cursor_plugin
+from agent_kit_sync.fsutil import ChangedUnderneath
 from agent_kit_sync.paths import cursor_plugin_dir
 from agent_kit_sync.state import Alerts
 
@@ -213,14 +214,45 @@ class CursorPluginTests(TwoMachines):
         self.assertTrue(self.copy.is_file() and self.manifest.is_file())
         self.assertNotIn("cursor-plugin", self.alerts())
 
+    def test_a_copy_that_cannot_be_replaced_raises_an_alert_until_it_can(self):
+        self.sync()
+        original = self.copy.read_bytes()
+        self.a.write(self.real, original.decode("utf-8").replace("Help with the task.", "Help more."))
+        blocked = ChangedUnderneath("open in another program")
+        real_write = cursor_plugin.atomic_write
+
+        def write(path, data, **options):
+            if Path(path) == self.copy:
+                raise blocked
+            return real_write(path, data, **options)
+
+        with mock.patch.object(cursor_plugin, "atomic_write", side_effect=write):
+            self.sync()
+        self.assertEqual(self.copy.read_bytes(), original)
+        self.assertIn("helper.md is read-only, open in another program", self.alerts()["cursor-plugin"])
+        self.sync()
+        self.assertIn(b"Help more.", self.copy.read_bytes())
+        self.assertNotIn("cursor-plugin", self.alerts())
+
+    def test_add_names_the_file_in_a_cursor_folder_that_was_moved(self):
+        self.sync()
+        moved = self.a.path("elsewhere", ".cursor")
+        data = self.a.machine_data()
+        data["app_homes"] = {**data.get("app_homes", {}), "cursor": str(moved)}
+        self.a.write_machine(data)
+        self.assertIn(str(moved / "agents" / "helper.md"), self.add_message())
+
     def test_add_on_a_plugin_copy_names_the_file_to_use(self):
         self.sync()
+        self.assertIn(str(self.real), self.add_message())
+
+    def add_message(self):
         from agent_kit_sync import commands
         said = []
         with self.a.env(), mock.patch.object(commands, "say", said.append):
             code = commands.cmd_add(SimpleNamespace(path=str(self.copy), local=False, module="writing", kind=None, name=None), self.a.layout)
         self.assertEqual(code, 2)
-        self.assertIn(str(self.real), " ".join(said))
+        return " ".join(said)
 
 
 if __name__ == "__main__":

@@ -201,7 +201,12 @@ def cmd_add(args, layout: Layout) -> int:
         return 2
     plugin = cursor_plugin_dir().resolve()
     if plugin == source or plugin in source.parents:
-        real_file = default_app_home("cursor") / "agents" / source.name
+        from .model import ConfigError, load_machine
+        try:
+            home = load_machine(layout).app_homes.get("cursor")
+        except ConfigError:
+            home = None
+        real_file = (home or default_app_home("cursor")) / "agents" / source.name
         if source.name in read_record(plugin):
             say(f"agent-kit-sync writes {source} and never reads it back. The file to edit or add is {real_file}.")
         else:

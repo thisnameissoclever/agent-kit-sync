@@ -1,7 +1,8 @@
 """A copy of the global Cursor subagents in a local Cursor plugin, written as output only.
 
-The Cursor SDK and the cursor-agent command-line app do not read ~/.cursor/agents. They do load the
-agents of a local plugin, a folder in ~/.cursor/plugins/local, so each global subagent agent-kit-sync
+The Cursor SDK and the cursor-agent command-line app do not read ~/.cursor/agents. They can load the
+agents of a local plugin, a folder in ~/.cursor/plugins/local; an SDK program does when its
+`local.settingSources` has "plugins" or "all". So each global subagent agent-kit-sync
 installs for Cursor is also written here, with the same bytes. Nothing here is carried back: the copy
 in ~/.cursor/agents is the one to edit. Cursor ignores `model` and `tools` in a plugin's agents, and
 its desktop app uses the ~/.cursor/agents copy of a name first (read in Cursor 3.36.4 and
@@ -125,7 +126,9 @@ def write(plugin_dir: Path, wanted: Dict[str, Tuple[str, bytes]], keep: Callable
             _save_record(plugin_dir, record)
             atomic_write(path, data, expect=sha256(raw) if state == "file" else None)
         except ChangedUnderneath:
-            continue  # Changed while this ran; the next run sees the change.
+            # Reported, because a read-only file ends here on every run and would go out of date unseen.
+            outcome.errors.append(f"{path} is read-only, open in another program, or changed during the sync")
+            continue
         except OSError as error:
             outcome.errors.append(f"{path}: {error}")
             continue
