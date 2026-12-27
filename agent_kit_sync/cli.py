@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from . import VERSION, gitops, toml
+from .fsutil import ChangedUnderneath
 from .paths import Layout, antigravity_plugin_dir, kit_dir
 
 
@@ -152,6 +153,7 @@ def _one_run(args, layout: Layout, engines: Optional[list] = None) -> int:
         if outcome == "offline" and network and _offline_count(layout) >= 20:
             alerts.raise_("tool-update", f"agent-kit-sync could not check its own repository in 20 runs, so it is not updating. {detail[-200:]}", "agent-kit-sync doctor")
     before = {alert["id"] for alert in alerts.open()}
+    added_notes = _add_new_apps(layout, alerts)   # Before the engine reads the machine file, so this run installs for them.
     engine = Engine(layout)
     engine.throttle_fetch = bool(getattr(args, "quiet_wait", False))
     engine.run_mirrors = bool(getattr(args, "mirrors", True))
@@ -159,6 +161,7 @@ def _one_run(args, layout: Layout, engines: Optional[list] = None) -> int:
     if engines is not None:
         engines.append(engine)
     report = engine.run(network=network)
+    report.notes[:0] = added_notes
     alerts.close("run")
     try:
         kiro_problems: list = []
@@ -178,7 +181,25 @@ def _one_run(args, layout: Layout, engines: Optional[list] = None) -> int:
         _print_report(report)
         for alert in alerts.open():
             say(f"Alert: {alert['message']}")
+    else:
+        for note in added_notes:
+            say(note)   # A background run's output goes to its log.
     return 1 if report.errors else 0
+
+
+def _add_new_apps(layout: Layout, alerts) -> List[str]:
+    """Add newly installed apps to the machine file and return a note for each; a failure is an alert, never a stopped sync."""
+    from .commands import add_new_apps, new_app_note, record_added_apps
+    try:
+        added = add_new_apps(layout)
+    except (OSError, ValueError, ChangedUnderneath) as error:
+        alerts.raise_("new-apps", f"agent-kit-sync could not add newly installed apps to {layout.machine_file}: {type(error).__name__}: {error}", "agent-kit-sync doctor")
+        return []
+    alerts.close("new-apps")
+    if not added:
+        return []   # Nothing to remember, so the record is neither created nor rewritten.
+    record_added_apps(layout, added)
+    return [new_app_note(layout, name) for name in added]
 
 
 def _offline_count(layout: Layout, reset: bool = False) -> int:
@@ -347,8 +368,8 @@ def cmd_status(args, layout: Layout) -> int:
         steering = engine.machine.app_homes["kiro"] / "steering"
         if steering.is_dir():
             say(f"{steering}: {sum(1 for child in steering.glob('agent-kit-sync--*.md'))} steering file(s)")
-    from .commands import unlisted_apps
-    for line in unlisted_apps(engine.machine):
+    from .commands import added_app_lines, unlisted_apps
+    for line in added_app_lines(layout, engine.machine) + unlisted_apps(engine.machine):
         say(line)
     held = Held(layout).all()
     alerts = Alerts(layout).open()

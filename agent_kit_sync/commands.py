@@ -16,7 +16,7 @@ from typing import Dict, List, Optional, Tuple
 
 from . import VERSION, gitops, sections, toml, tomledit
 from .dispatch import DEFAULT_HOOK_SECONDS
-from .fsutil import atomic_write, inside_without_links, read_or_none, real, sha256
+from .fsutil import ChangedUnderneath, atomic_write, inside_without_links, read_or_none, real, sha256
 from .cursor_plugin import read_record
 from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, cursor_plugin_dir, default_app_home, detect_apps, os_name
 
@@ -579,8 +579,63 @@ def cmd_doctor(args, layout: Layout) -> int:
 
 def unlisted_apps(machine) -> List[str]:
     """One line for each supported app this computer has and machine.toml does not list, so nothing is synced to it."""
-    return [f"{name} is installed, but machine.toml's apps list leaves out \"{name}\", so agent-kit-sync installs nothing for it. Add it to apps, then run agent-kit-sync sync and agent-kit-sync repair."
-            for name in sorted(detect_apps()) if name not in machine.apps]
+    skipped = getattr(machine, "skip_apps", [])
+    return [f"{name} is installed, but machine.toml's apps list leaves out \"{name}\", so agent-kit-sync installs nothing for it. "
+            "Add it to apps, then run agent-kit-sync sync and agent-kit-sync repair, or list it in skip_apps to stop this message."
+            for name in sorted(detect_apps()) if name not in machine.apps and name not in skipped]
+
+
+def add_new_apps(layout: Layout) -> List[str]:
+    """When `new_apps` is "apply" here, add every app this computer has that machine.toml neither lists
+    nor skips to its `apps`, and return the added names. A cloud machine is left as it is.
+
+    Every attempt decides from the bytes it just read, and the write is refused if the file changed
+    since, so an edit made meanwhile (a new skip_apps entry, say) is never overwritten. The file is
+    written back without its comments, as every writer of the machine file does. Raises OSError,
+    ValueError, or ChangedUnderneath when the file cannot be read or written.
+    """
+    from .model import kit_defaults
+    for attempt in range(3):
+        raw = layout.machine_file.read_bytes()
+        data = toml.loads(raw.decode("utf-8"))
+        setting = data.get("policy", {}).get("new_apps", kit_defaults(layout).get("new_apps"))
+        if setting != "apply" or data.get("cloud"):
+            return []
+        apps = list(data.get("apps", []))
+        added = [name for name in sorted(detect_apps()) if name not in apps and name not in data.get("skip_apps", [])]
+        if not added:
+            return []
+        data["apps"] = apps + added
+        try:
+            atomic_write(layout.machine_file, toml.dumps(data).encode("utf-8"), expect=sha256(raw))
+            return added
+        except ChangedUnderneath:
+            if attempt == 2:
+                raise
+    return []
+
+
+def new_app_note(layout: Layout, name: str) -> str:
+    return (f"Added {name} to apps in {layout.machine_file}, because it is installed here and new_apps is \"apply\". "
+            f"To leave it out, put \"{name}\" in skip_apps and remove it from apps there.")
+
+
+def record_added_apps(layout: Layout, names: List[str]) -> None:
+    """Remember what a sync added, so `status` can still say so after a background run."""
+    path = layout.state / "added-apps.json"
+    try:
+        known = _json(path)
+        known.update({name: time.strftime("%Y-%m-%d") for name in names})
+        layout.state.mkdir(parents=True, exist_ok=True)
+        atomic_write(path, json.dumps(known, indent=1, sort_keys=True).encode("utf-8"))
+    except OSError:
+        pass  # Only the reminder is lost; the sync report and the machine file still show the change.
+
+
+def added_app_lines(layout: Layout, machine) -> List[str]:
+    """One line for each app a sync added that machine.toml still lists."""
+    return [f"A sync added {name} to this machine's apps on {day}. To leave it out, put \"{name}\" in skip_apps and remove it from apps in {layout.machine_file}."
+            for name, day in sorted(_json(layout.state / "added-apps.json").items()) if name in machine.apps]
 
 
 def kiro_report(layout: Layout, machine, index) -> Tuple[List[str], List[str]]:
