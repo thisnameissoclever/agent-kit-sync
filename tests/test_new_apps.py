@@ -85,6 +85,15 @@ class AddingTests(NewAppsTestCase):
         self.assertNotIn("Added ", result.out)
         result.detect.assert_not_called()
 
+    def test_a_sync_with_nothing_to_add_leaves_no_record(self):
+        a = self.machine("a", apps=("claude",))
+        self.run_once(a)
+        self.share("apply")
+        b = self.machine("b", apps=("claude",))
+        self.run_once(b, detected=("claude",))
+        for machine in (a, b):
+            self.assertFalse((machine.layout.state / "added-apps.json").exists(), machine.name)
+
     def test_the_shared_setting_adds_installs_and_registers_every_app_in_one_run(self):
         self.share("apply")
         a = self.machine("a", apps=("claude",), policy=ASK_POLICY)

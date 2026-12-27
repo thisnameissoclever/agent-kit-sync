@@ -196,6 +196,8 @@ def _add_new_apps(layout: Layout, alerts) -> List[str]:
         alerts.raise_("new-apps", f"agent-kit-sync could not add newly installed apps to {layout.machine_file}: {type(error).__name__}: {error}", "agent-kit-sync doctor")
         return []
     alerts.close("new-apps")
+    if not added:
+        return []   # Nothing to remember, so the record is neither created nor rewritten.
     record_added_apps(layout, added)
     return [new_app_note(layout, name) for name in added]
 
