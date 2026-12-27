@@ -17,7 +17,8 @@ from typing import Dict, List, Optional, Tuple
 from . import VERSION, gitops, sections, toml, tomledit
 from .dispatch import DEFAULT_HOOK_SECONDS
 from .fsutil import atomic_write, inside_without_links, read_or_none, real, sha256
-from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, detect_apps, os_name
+from .cursor_plugin import read_record
+from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, cursor_plugin_dir, default_app_home, detect_apps, os_name
 
 SHARED_MEMORY_MODULE = "shared-memory"
 SHARED_MEMORY_SECTION = "entries"
@@ -197,6 +198,19 @@ def cmd_add(args, layout: Layout) -> int:
     source = Path(args.path).expanduser().resolve()
     if not source.exists():
         say(f"{source} does not exist.")
+        return 2
+    plugin = cursor_plugin_dir().resolve()
+    if plugin == source or plugin in source.parents:
+        from .model import ConfigError, load_machine
+        try:
+            home = load_machine(layout).app_homes.get("cursor")
+        except ConfigError:
+            home = None
+        real_file = (home or default_app_home("cursor")) / "agents" / source.name
+        if source.name in read_record(plugin):
+            say(f"agent-kit-sync writes {source} and never reads it back. The file to edit or add is {real_file}.")
+        else:
+            say(f"{plugin} is agent-kit-sync's output, so nothing in it is added. Move the file to {real_file}, then add it from there.")
         return 2
     if not args.local and _refused_while_unfinished(layout):
         return 1
@@ -1057,6 +1071,7 @@ def cmd_uninstall(args, layout: Layout) -> int:
             engine._write_copies(plan)
             engine._write_sections(plan)
             engine.write_cursor_rules(plan, everything_removed=True)
+            engine.write_cursor_plugin(plan, everything_removed=True)
             engine._write_settings(plan)
             engine.index.save()
             from . import mcp_sync, placement

@@ -16,7 +16,7 @@ from typing import Callable, Dict, List, Optional, Set, Tuple
 from . import checks, gitops, kiro_agents, placement, project_scope, project_skills, render, sections, settings, toml, tomledit
 from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, inside_without_links, prune_empty_dirs, read_or_none, real, remove_file, sha256, stat_signature
 from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module, module_applies
-from .paths import Layout, antigravity_plugin_dir, default_app_home
+from .paths import Layout, antigravity_plugin_dir, cursor_plugin_dir, default_app_home
 from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, runtimes_available, values_for
 from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord
 from .tree import CommitTree, Tree
@@ -3433,6 +3433,7 @@ class Engine:
         self._write_sections(plan)
         self.index.save()
         self.write_cursor_rules(plan)
+        self.write_cursor_plugin(plan)
         self.write_antigravity_plugin(plan)
         self.write_kiro_steering(plan)
         self._write_settings(plan)
@@ -4418,6 +4419,43 @@ class Engine:
             self._alert_list("cursor-rule-edited", outcome.backed_up, "Cursor's rule files are written by agent-kit-sync and never carried back, so edits in them were replaced. Make the change in CLAUDE.md, AGENTS.md, or the installed file instead. The edited files were saved as: {listed}")
         else:
             self._close_edited_notice()
+
+    def write_cursor_plugin(self, plan: Plan, everything_removed: bool = False) -> None:
+        """Write the plugin copy of Cursor's global subagents. It is output only, like the rule files,
+        and a problem with it raises an alert instead of stopping the run."""
+        try:
+            self._write_cursor_plugin(plan, everything_removed)
+        except Exception as error:  # noqa: BLE001 - Cursor's output must never stop a sync.
+            self.alerts.raise_("cursor-plugin", f"agent-kit-sync could not write Cursor's plugin copy of subagents: {error}", "agent-kit-sync status")
+
+    def _write_cursor_plugin(self, plan: Plan, everything_removed: bool) -> None:
+        from . import cursor_plugin
+        leaving = "cursor" not in self.machine.apps or everything_removed
+        wanted: Dict[str, Tuple[str, bytes]] = {}
+        unsettled: Set[str] = set()   # Items planned here whose copy in ~/.cursor/agents is not the planned one.
+        for copy in [] if leaving else plan.copies:
+            if copy.app != "cursor" or copy.kind != "agent" or copy.project_root:
+                continue
+            item_key = f"{copy.module}/{copy.item}"
+            entry = self.index.copies.get(copy.key)
+            if not self.frozen(item_key) and entry is not None and entry["hash"] == sha256(copy.data):
+                wanted[copy.path.name] = (item_key, copy.data)
+            else:
+                unsettled.add(item_key)
+        failed = set() if leaving else set(plan.failed)
+
+        def keep(item_key: str) -> bool:
+            return not leaving and (item_key in unsettled or item_key.split("/", 1)[0] in failed or self.frozen(item_key))
+
+        outcome = cursor_plugin.write(cursor_plugin_dir(), wanted, keep, self.layout.state / "backups" / "cursor-plugin")
+        self._alert_list("cursor-plugin-foreign", outcome.foreign, "agent-kit-sync did not write these files in its Cursor plugin, so it left them alone: {listed}. Move each file elsewhere, then run agent-kit-sync sync.")
+        self._alert_list("cursor-plugin", outcome.errors, "agent-kit-sync could not write or remove part of Cursor's plugin copy of subagents: {listed}")
+        if outcome.backed_up:
+            agents = self.machine.app_homes.get("cursor") or default_app_home("cursor")
+            listed = [f"{backup} (edit {agents / 'agents' / (Path(backup).name.split('.md.')[0] + '.md')} instead)" for backup in outcome.backed_up]
+            self._alert_list("cursor-plugin-edited", listed, "Cursor's plugin copies of subagents are written by agent-kit-sync and never carried back, so edits in them were replaced or removed. The edited files were saved as: {listed}")
+        else:
+            self._close_edited_notice("cursor-plugin-edited")
 
     def write_antigravity_plugin(self, plan: Plan, everything_removed: bool = False) -> None:
         """Write Antigravity's managed plugin manifest and rule files. They are output only: nothing

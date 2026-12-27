@@ -10,14 +10,12 @@ files with any @path lines naming installed support files expanded inline, split
 from __future__ import annotations
 
 import hashlib
-import json
 import os
-import stat
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
 
-from . import VERSION, cursor_rules
-from .fsutil import ChangedUnderneath, atomic_write, read_or_none, remove_file, sha256
+from . import VERSION, cursor_rules, plugin_manifest
+from .fsutil import ChangedUnderneath, atomic_write, sha256
 from .paths import ANTIGRAVITY_PLUGIN_NAME
 
 # Antigravity caps each rule file at 24,000 bytes after expanding includes.
@@ -151,70 +149,12 @@ def owners(folder: Path) -> Set[Tuple[str, str]]:
 
 def ensure_manifest(plugin_dir: Path) -> Optional[str]:
     """Write or update plugin.json when absent or owned by agent-kit-sync. Returns an error message or None."""
-    manifest = plugin_dir / "plugin.json"
-    desired = (json.dumps(PLUGIN_MANIFEST, indent=2) + "\n").encode("utf-8")
-    try:
-        info = os.lstat(manifest)
-    except FileNotFoundError:
-        try:
-            atomic_write(manifest, desired, expect=None)
-            return None
-        except (ChangedUnderneath, OSError) as error:
-            return f"{manifest}: {error}"
-    except OSError as error:
-        return f"{manifest}: {error}"
-    if not stat.S_ISREG(info.st_mode):
-        return f"{manifest} is not a regular file"
-    raw = read_or_none(manifest)
-    if raw is None:
-        return f"{manifest} could not be read"
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return f"{manifest} is not valid JSON"
-    if not isinstance(parsed, dict) or parsed.get("name") != ANTIGRAVITY_PLUGIN_NAME:
-        return f"{manifest} already exists for another plugin"
-    if raw == desired:
-        return None
-    try:
-        atomic_write(manifest, desired, expect=sha256(raw))
-        return None
-    except (ChangedUnderneath, OSError) as error:
-        return f"{manifest}: {error}"
+    return plugin_manifest.ensure(plugin_dir / "plugin.json", PLUGIN_MANIFEST)
 
 
 def remove_manifest(plugin_dir: Path) -> Optional[str]:
     """Remove plugin.json when owned by agent-kit-sync, and prune `plugin_dir` if empty."""
-    manifest = plugin_dir / "plugin.json"
-    try:
-        info = os.lstat(manifest)
-    except FileNotFoundError:
-        _rmdir_if_empty(plugin_dir)
-        return None
-    except OSError as error:
-        return f"{manifest}: {error}"
-    if not stat.S_ISREG(info.st_mode):
-        return f"{manifest} is not a regular file"
-    raw = read_or_none(manifest)
-    if raw is None:
-        return f"{manifest} could not be read"
-    try:
-        parsed = json.loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, ValueError):
-        return f"{manifest} is not valid JSON"
-    if not isinstance(parsed, dict) or parsed.get("name") != ANTIGRAVITY_PLUGIN_NAME:
-        return f"{manifest} already exists for another plugin"
-    try:
-        remove_file(manifest, expect=sha256(raw))
-    except (ChangedUnderneath, OSError) as error:
-        return f"{manifest}: {error}"
-    _rmdir_if_empty(plugin_dir)
-    return None
-
-
-def _rmdir_if_empty(folder: Path) -> None:
-    try:
-        if folder.is_dir() and not any(folder.iterdir()):
-            folder.rmdir()
-    except OSError:
-        pass
+    error = plugin_manifest.remove(plugin_dir / "plugin.json", ANTIGRAVITY_PLUGIN_NAME)
+    if error is None:
+        plugin_manifest.rmdir_if_empty(plugin_dir)
+    return error
