@@ -502,7 +502,7 @@ When another program changes a synced setting, agent-kit-sync holds the change a
 | `outgoing` | `push`, `ask-code`, or `ask` | `ask-code` |
 | `tool_updates` | `apply`, `ask`, or `pin` | `apply` |
 | `approval` | `agent` or `terminal` | `agent` |
-| `new_apps` | `apply` or `ask`: whether a sync adds a newly installed app to `apps`; `ask` when neither this file nor `kit.toml` sets it | `ask` |
+| `new_apps` | `apply` or `ask`: whether a sync adds every installed app that `apps` and `skip_apps` leave out; `ask` when neither this file nor `kit.toml` sets it | `ask` |
 | `repository_policy` | `follow` or `ignore`: whether the config repo's [policy rows](#policy-for-every-machine) replace this machine's | `follow` |
 
 Code means anything that can run or change what agents may do without asking: hooks, scripts, non-Markdown files in skills and files items, tests, executable files, a skill's `SKILL.md` or a subagent definition that can grant tools or run commands, as described below, and settings under `hooks`, `permissions`, `env`, and keys agent-kit-sync does not recognize. Everything else, such as instruction sections and Markdown files, is text. The general `code_changes = "ask"` policy holds incoming code changes for approval. The `skills = "apply"` policy authorizes incoming skill additions and updates automatically; outgoing approval and checks still apply.
