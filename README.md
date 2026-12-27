@@ -17,6 +17,7 @@ A hook is a program an agent app runs automatically at set moments, such as befo
 - [Add something to sync](#add-something-to-sync)
 - [Project hooks](#project-hooks)
 - [Repository subagents and skills in every app](#repository-subagents-and-skills-in-every-app)
+- [Cursor subagents](#cursor-subagents)
 - [Instruction sections](#instruction-sections)
 - [Hooks](#hooks)
 - [Agent settings](#agent-settings)
@@ -44,7 +45,7 @@ agent-kit-sync accepts no responsibility for anything that leaks from a public c
 | Item | Claude Code | Codex | Cursor | Antigravity | Kiro |
 |---|---|---|---|---|---|
 | Skills | `~/.claude/skills/` | `~/.agents/skills/` | Reads the Claude Code and Codex folders | `~/.gemini/config/plugins/agent-kit-sync/skills/` | Reads the Codex folder `~/.agents/skills/`; `~/.kiro/skills/` when Codex does not get the skill |
-| Subagent definitions | `~/.claude/agents/` | `~/.codex/agents/` (TOML) | `~/.cursor/agents/` | `~/.gemini/config/plugins/agent-kit-sync/agents/` | `~/.kiro/agents/` (JSON) |
+| Subagent definitions | `~/.claude/agents/` | `~/.codex/agents/` (TOML) | `~/.cursor/agents/`, and a written-only plugin copy ([Cursor subagents](#cursor-subagents)) | `~/.gemini/config/plugins/agent-kit-sync/agents/` | `~/.kiro/agents/` (JSON) |
 | Project skills, in a named repository | `.claude/skills/` | `.agents/skills/` | `.agents/skills/` | `.agents/skills/` | Reads `.agents/skills/` |
 | Project subagents, in a named repository | `.claude/agents/` | `.codex/agents/` (TOML) | Reads the Claude Code and Codex folders, or else `.cursor/agents/` | `.agents/agents/` | `.kiro/agents/` (JSON) |
 | Instruction sections | `~/.claude/CLAUDE.md` | `~/.codex/AGENTS.md` | `~/.cursor/rules/agent-kit-sync--*.mdc`, written only | `~/.gemini/config/plugins/agent-kit-sync/rules/agent-kit-sync--*.md`, written only | `~/.kiro/steering/agent-kit-sync--*.md`, written only |
@@ -347,6 +348,14 @@ A new mirror, and a change to one, is approved like any item, and counts as code
 ### Settings and MCP servers have no project scope
 
 `[[settings]]` and `[[mcp_servers]]` cannot name repositories. Each app keeps its project settings and project MCP servers in a file that the repository itself owns and commits, so writing there would change a shared file with one person's choices, and most apps ask you to trust such a file before using it. Put them in the repository, or set them for your user account. `files` items support other items, and `vault_files` already name a repository.
+
+## Cursor subagents
+
+Each subagent for Cursor is installed as `~/.cursor/agents/NAME.md`. That is the copy to edit: a change in it syncs like any other. Programs that embed the Cursor SDK and the `cursor-agent` command-line app do not read that folder, but they do load the agents of a local plugin, so agent-kit-sync writes a second copy with the same bytes to `~/.cursor/plugins/local/agent-kit-sync/agents/NAME.md`. Project subagents in a repository need no plugin copy.
+
+Cursor ignores `model` and `tools` in a plugin's agents, so a subagent loaded that way uses the model of the session that starts it (read in the code of the desktop app, the command-line app, and the SDK). The desktop app lists both folders and uses the `~/.cursor/agents` copy of a name first.
+
+The plugin copies are written only, never read back. An edit made in one is saved to the kit folder's `state/backups/cursor-plugin/`, replaced, and reported in an alert for a day. The plugin folder also holds `.cursor-plugin/plugin.json` and `agent-kit-sync-files.json`, the record of the files agent-kit-sync wrote there. A file the record does not name, at a subagent's name, is left alone with an alert, and so is the whole folder when its `plugin.json` names another plugin. A Cursor team administrator can turn local plugins off, and then only the desktop app sees these subagents. The plugin goes away when no subagent for Cursor is left, when Cursor is removed from the machine's apps, and on uninstall.
 
 ## Instruction sections
 

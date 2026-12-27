@@ -11,6 +11,7 @@ KIT_DIR_NAME = ".agent-kit-sync"
 APPS = ("claude", "codex", "cursor", "antigravity", "kiro")
 SUPPORTED_APPS = ("claude", "codex", "cursor", "antigravity", "kiro")
 ANTIGRAVITY_PLUGIN_NAME = "agent-kit-sync"
+CURSOR_PLUGIN_NAME = "agent-kit-sync"
 PROGRAMS = {
     "claude": ("claude",),
     "codex": ("codex",),
@@ -22,6 +23,11 @@ PROGRAMS = {
 
 def antigravity_plugin_dir(app_home: Path) -> Path:
     return app_home / "config" / "plugins" / ANTIGRAVITY_PLUGIN_NAME
+
+
+def cursor_plugin_dir() -> Path:
+    """The local plugin agent-kit-sync writes for programs that do not read ~/.cursor/agents."""
+    return Path.home() / ".cursor" / "plugins" / "local" / CURSOR_PLUGIN_NAME  # The folder Cursor reads; it has no setting to move it.
 
 
 def os_name() -> str:
