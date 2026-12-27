@@ -177,6 +177,7 @@ class CursorPluginTests(TwoMachines):
 
     def test_cursor_removed_from_the_machine_removes_the_plugin(self):
         self.sync()
+        self.assertTrue(self.copy.is_file())
         other = self.plugin.parent / "other-plugin"
         self.a.write(other / "keep.txt", "x\n")
         data = self.a.machine_data()
@@ -188,6 +189,7 @@ class CursorPluginTests(TwoMachines):
 
     def test_a_disabled_item_leaves_the_plugin(self):
         self.sync()
+        self.assertTrue(self.copy.is_file())
         data = self.a.machine_data()
         data["overrides"] = {"writing/helper": {"kind": "disable"}}
         self.a.write_machine(data)
@@ -196,6 +198,7 @@ class CursorPluginTests(TwoMachines):
 
     def test_uninstall_removes_the_plugin(self):
         self.sync()
+        self.assertTrue(self.copy.is_file())
         from agent_kit_sync.commands import cmd_uninstall
         with self.a.env():
             self.assertEqual(cmd_uninstall(SimpleNamespace(yes=True), self.a.layout), 0)

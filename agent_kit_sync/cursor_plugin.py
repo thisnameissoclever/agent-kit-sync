@@ -4,7 +4,8 @@ The Cursor SDK and the cursor-agent command-line app do not read ~/.cursor/agent
 agents of a local plugin, a folder in ~/.cursor/plugins/local, so each global subagent agent-kit-sync
 installs for Cursor is also written here, with the same bytes. Nothing here is carried back: the copy
 in ~/.cursor/agents is the one to edit. Cursor ignores `model` and `tools` in a plugin's agents, and
-its desktop app uses the ~/.cursor/agents copy of a name first.
+its desktop app uses the ~/.cursor/agents copy of a name first (read in Cursor 3.36.4 and
+cursor-agent 2026.12.23-045d656).
 
 A subagent file must start with its header, so no marker can go above it. Instead a record in the
 plugin folder names each file agent-kit-sync wrote, with the item it comes from and the hashes of
