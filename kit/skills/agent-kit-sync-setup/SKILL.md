@@ -18,7 +18,7 @@ The command is `{{kit.cli}}`. On a machine without agent-kit-sync, the README's 
 Run `{{kit.cli}} setup check`.
 
 - If `git.ok` or `python.ok` is false, show the user the matching command from `install_commands` and stop until they have installed it.
-- Note the apps listed under `apps`. Only these apps get copies.
+- Note the apps listed under `apps`. Only these apps get copies. If the user wants one of them left out for good, put it in `skip_apps` in the answers file and leave it out of `apps`.
 
 ## 2. Choose the config repo
 

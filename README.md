@@ -55,7 +55,7 @@ agent-kit-sync accepts no responsibility for anything that leaks from a public c
 | Encrypted vault files | Repository checkouts (gitignored) or `~/.agent-kit-sync/local/secrets/` | Same | Same | Same | Same |
 | Hooks | Registered in `settings.json` | Registered in `hooks.json` | Runs Claude Code's hooks | Registered in plugin `hooks.json` | `~/.kiro/hooks/agent-kit-sync.json` (CLI V3 only) |
 
-`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `KIRO_HOME` move Claude Code's, Codex's, and Kiro's folders, and agent-kit-sync follows them; like Kiro, it ignores a `KIRO_HOME` that is relative, a drive or filesystem root, your home folder, or a folder above it. A machine gets copies only for the apps its `machine.toml` lists. Setup lists the apps it finds, and an app installed later is not added by itself: `status` and `doctor` name it, and you add it to `apps`, then run `agent-kit-sync sync` and `agent-kit-sync repair`.
+`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, and `KIRO_HOME` move Claude Code's, Codex's, and Kiro's folders, and agent-kit-sync follows them; like Kiro, it ignores a `KIRO_HOME` that is relative, a drive or filesystem root, your home folder, or a folder above it. A machine gets copies only for the apps its `machine.toml` lists. Setup lists the apps it finds. An app installed later is added by a sync only where [`new_apps`](#apps-installed-later) is `apply`; otherwise `status` and `doctor` name it, and you add it to `apps`, then run `agent-kit-sync sync` and `agent-kit-sync repair`.
 
 A module whose `apps` list leaves Kiro out installs nothing into Kiro's folder. Kiro CLI still reads `~/.agents/skills/`, so a skill such a module gives Codex reaches Kiro that way. For a module that installs into both Codex and Kiro, Kiro reads Codex's copy of a skill, so a `{{kit.only kiro}}` block in that skill does not reach Kiro, and lines marked for Codex do. An agent-kit-sync without Kiro support cannot load the config repo at all once any module lists `kiro` in `apps`: its sync installs and carries back nothing. With the `tool_updates` policy `apply`, a sync fetches the new tool before it loads the config repo, so the run after that one works; a cloud machine and the quiet sync after a file edit do not update. With `ask` or `pin`, run `agent-kit-sync update --apply` on that machine. In a `{{kit.only}}` line, `kiro` fails only the module that has it on an older version, which keeps its previous copies. An older version also copies a `kiro.tools` or `kiro.model` header line into Claude Code's agent file. Update every machine before using any of these.
 
@@ -502,6 +502,7 @@ When another program changes a synced setting, agent-kit-sync holds the change a
 | `outgoing` | `push`, `ask-code`, or `ask` | `ask-code` |
 | `tool_updates` | `apply`, `ask`, or `pin` | `apply` |
 | `approval` | `agent` or `terminal` | `agent` |
+| `new_apps` | `apply` or `ask`: whether a sync adds a newly installed app to `apps`; `ask` when neither this file nor `kit.toml` sets it | `ask` |
 | `repository_policy` | `follow` or `ignore`: whether the config repo's [policy rows](#policy-for-every-machine) replace this machine's | `follow` |
 
 Code means anything that can run or change what agents may do without asking: hooks, scripts, non-Markdown files in skills and files items, tests, executable files, a skill's `SKILL.md` or a subagent definition that can grant tools or run commands, as described below, and settings under `hooks`, `permissions`, `env`, and keys agent-kit-sync does not recognize. Everything else, such as instruction sections and Markdown files, is text. The general `code_changes = "ask"` policy holds incoming code changes for approval. The `skills = "apply"` policy authorizes incoming skill additions and updates automatically; outgoing approval and checks still apply.
@@ -519,6 +520,20 @@ A config repo change to a module's `apps` or `requires` is judged by what it wou
 With `approval = "terminal"`, approving a held change needs `yes` typed in an interactive terminal outside an agent session. An agent that can run commands in a terminal of its own could still type it, so treat this setting as a guard against mistakes, not against a determined agent.
 
 Set `skills = "apply"` under `[defaults]` in the shared `kit.toml` to sync skill additions and updates across machines without individual approval requests, or `skills = "ask-code"` to sync that way only new skills that hold no code and updates that touch no code. A machine can override that choice with `skills = "ask-code"` or `skills = "ask"` under its own `[policy]`. A `kit.toml` must not set `ask-code` for any row while a machine that syncs from it runs a version of agent-kit-sync older than that value, because the older version refuses the whole config repo until it updates. This policy applies only to skills; hooks and settings keep their existing approval rules. Existing checks, pins, disabled items, and local-edit protection still apply. Obsolete incoming skill-approval requests close automatically when the skill is accepted by policy. Invalid shared policy values are reported before installation; sync preserves installed configuration and can fetch a corrected repository version on a later run.
+
+### Apps installed later
+
+Set `new_apps = "apply"` under `[defaults]` in the shared `kit.toml`, not under `[policy]`, and each sync adds every supported app it finds on a machine to that machine's `apps`, then installs for it and registers its hooks in the same run. A newly pushed value takes effect one sync later, because the app is added before the config repo is fetched. A machine's own `new_apps` row under `[policy]` replaces the shared value. Cloud machines are left as they are. The sync report names each added app, a background run writes the same line to `logs/sync-background.log`, and `status` keeps naming it. Adding an app rewrites the machine file without its comments.
+
+To keep an app out of one machine, list it in the machine file, outside any table:
+
+```toml
+skip_apps = ["kiro"]
+```
+
+A skipped app is never added, and `status` and `doctor` stop naming it. If an app is in both lists, `apps` wins. To remove an app a machine already syncs to, add it to `skip_apps` and remove it from `apps`; the next sync removes the skills, subagents, and agent settings it installed there. Sections in `CLAUDE.md` and `AGENTS.md`, hook entries in Claude Code and Codex, and MCP server entries stay; delete them by hand.
+
+An added app is treated as at setup: a different file where a skill or subagent would go is left alone and held, while a synced agent setting or MCP server replaces one of the same name. A skill folder of the same name with no conflicting file receives the skill, and its other files become part of the skill at the next sync.
 
 ### Policy for every machine
 
