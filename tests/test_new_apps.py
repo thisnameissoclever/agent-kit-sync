@@ -71,8 +71,9 @@ class NewAppsTestCase(TwoMachines):
     def apps(self, machine):
         return machine.machine_data()["apps"]
 
-    def remote_head(self):
-        return git(self.remote, "rev-parse", "main").strip()
+    def config_state(self, machine):
+        """The checkout's commit and uncommitted changes. These syncs are offline, so adoption would show here and not in the remote."""
+        return git(machine.layout.config, "rev-parse", "HEAD").strip(), git(machine.layout.config, "status", "--porcelain")
 
 
 class AddingTests(NewAppsTestCase):
@@ -198,10 +199,17 @@ class SkipTests(NewAppsTestCase):
         a = self.machine("a", apps=("claude",))
         answers = a.path("answers.toml")
         answers.write_text(toml.dumps(dict(a.machine_data(), skip_apps=["kiro"])), encoding="utf-8")
-        with a.env(), contextlib.redirect_stdout(io.StringIO()), \
+        found = {app: a.path(FOLDERS[app]) for app in ("claude", "kiro")}
+        with a.env(), contextlib.redirect_stdout(io.StringIO()), mock.patch.object(setup, "detect_apps", return_value=found), \
                 mock.patch("agent_kit_sync.register.claude_version", return_value=None):
             setup.apply(SimpleNamespace(answers=str(answers)), a.layout)
-        self.assertEqual(a.machine_data()["skip_apps"], ["kiro"])
+            self.assertEqual(a.machine_data()["skip_apps"], ["kiro"])
+            # Answers that name no apps take the installed ones, without the skipped one.
+            data = dict(a.machine_data(), skip_apps=["kiro"])
+            del data["apps"]
+            answers.write_text(toml.dumps(data), encoding="utf-8")
+            setup.apply(SimpleNamespace(answers=str(answers)), a.layout)
+        self.assertEqual(self.apps(a), ["claude"])
 
 
 class ValueTests(NewAppsTestCase):
@@ -277,24 +285,24 @@ class UnmanagedFileTests(NewAppsTestCase):
         a = self.machine("a", apps=("claude",))
         mine = a.path(".kiro", "skills", "review", "SKILL.md")
         a.write(mine, "My own review skill.\n")
-        head = self.remote_head()
+        before = self.config_state(a)
         for _ in range(2):
-            self.run_once(a, detected=("claude", "kiro"))
+            self.assertNotIn("Carried back", self.run_once(a, detected=("claude", "kiro")).out)
             self.assertEqual(mine.read_text(encoding="utf-8"), "My own review skill.\n")
         self.assertIn(("collision", "kiro"), [(entry["kind"], entry.get("app")) for entry in Held(a.layout).all()])
-        self.assertEqual(self.remote_head(), head)
+        self.assertEqual(self.config_state(a), before)
 
     def test_other_files_in_the_app_folder_are_neither_adopted_nor_changed(self):
         a = self.machine("a", apps=("claude",))
         files = [a.path(".kiro", "skills", "mine", "SKILL.md"), a.path(".kiro", "steering", "mine.md"), a.path(".kiro", "agents", "mine.json")]
         for path in files:
             a.write(path, "Personal.\n")
-        head = self.remote_head()
+        before = self.config_state(a)
         for _ in range(2):
-            self.run_once(a, detected=("claude", "kiro"))
+            self.assertNotIn("Carried back", self.run_once(a, detected=("claude", "kiro")).out)
         for path in files:
             self.assertEqual(path.read_text(encoding="utf-8"), "Personal.\n")
-        self.assertEqual(self.remote_head(), head)
+        self.assertEqual(self.config_state(a), before)
 
 
 if __name__ == "__main__":

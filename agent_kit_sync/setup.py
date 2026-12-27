@@ -343,7 +343,7 @@ def apply(args, layout: Layout) -> int:
     answers = toml.load_file(Path(args.answers))
     machine = {key: answers[key] for key in ("name", "apps", "skip_apps", "app_homes", "tags", "python", "projects", "worktrees", "git_identity", "policy", "overrides", "cloud") if key in answers}
     machine.setdefault("python", sys.executable)
-    machine.setdefault("apps", sorted(detect_apps()))
+    machine.setdefault("apps", sorted(app for app in detect_apps() if app not in machine.get("skip_apps", [])))
     for folder in ("projects", "worktrees"):
         if machine.get(folder):
             Path(machine[folder]).mkdir(parents=True, exist_ok=True)
