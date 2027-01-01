@@ -226,7 +226,7 @@ class SyncTests(MirrorCase):
         codex = toml.loads(self.show(".codex/agents/reviewer.toml"))
         self.assertEqual(codex, {"name": "reviewer", "description": "Review a change", "sandbox_mode": "read-only", "developer_instructions": "Look at the change.\n"})
         antigravity = self.show(".agents/agents/reviewer.md")
-        self.assertIn("subagent: true\nmainAgent: false\ntools: [view_file, read_file, grep_search, run_command]\n", antigravity)
+        self.assertIn("subagent: true\nmainAgent: false\ntools: [read_file, run_command]\n", antigravity)
         self.assertNotIn("model", antigravity)
         self.assertEqual(self.show(".agents/skills/deploy/SKILL.md"), SKILL)
         self.assertIn("100755", git(self.bare, "ls-tree", "main", ".agents/skills/deploy/run.sh"))

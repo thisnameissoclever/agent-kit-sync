@@ -41,7 +41,7 @@ from .state import LOCK_WAIT_SECONDS, STATE_LOCK_SECONDS, LockBusy, file_lock
 MANIFEST = ".agents/agent-kit-sync-copies.json"
 # The manifest's format and the way copies are rendered. Raise it when either changes: a tool that knows only an earlier
 # number leaves the repository alone, so two versions never rewrite each other's copies.
-VERSION = 1
+VERSION = 2
 DEFAULT_SKIP_MARKER = "[skip ci]"
 KINDS = ("agents", "skills")
 FETCH_TIMEOUT = gitops.NETWORK_TIMEOUT
@@ -61,11 +61,16 @@ AGENT_SOURCES = (".claude/agents", ".agents/agents")
 TOML_AGENTS = ".codex/agents"      # Reported, but not copied from in this version.
 SKILL_SOURCES = (".claude/skills", ".agents/skills")
 
-# Claude Code's tool names and Antigravity's names for them, all of which dispatch.APP_TOOLS lists.
+# Claude Code's tool names and Antigravity's non-colliding native names for them, all of which dispatch.APP_TOOLS lists.
 ANTIGRAVITY_TOOLS = {
-    "Read": ("view_file", "read_file"), "Grep": ("grep_search",), "Glob": ("find_by_name", "list_dir"), "Bash": ("run_command",),
-    "Edit": ("replace_file_content", "multi_replace_file_content"), "Write": ("write_to_file",),
-    "WebFetch": ("read_url_content",), "WebSearch": ("search_web",),
+    "Read": ("read_file",),
+    "Grep": ("read_file",),
+    "Glob": ("read_file",),
+    "Bash": ("run_command",),
+    "Edit": ("edit_file",),
+    "Write": ("write_file",),
+    "WebFetch": ("search_web",),
+    "WebSearch": ("search_web",),
 }
 EDITING_TOOLS = ("Edit", "Write", "MultiEdit", "NotebookEdit")
 
@@ -393,7 +398,15 @@ def _antigravity_copy(agent: Agent) -> str:
         raise Unrenderable("it disallows every tool")
     if agent.read_only:
         refused |= {"Bash", "Edit", "Write"}
-    names = [name for tool in wanted for base in ["Edit" if tool == "MultiEdit" else tool] if base not in refused for name in ANTIGRAVITY_TOOLS.get(base, ())]
+    refused_names = {name for tool in refused for name in ANTIGRAVITY_TOOLS.get(tool, ())}
+    names = [
+        name
+        for tool in wanted
+        for base in ["Edit" if tool == "MultiEdit" else tool]
+        if base not in refused
+        for name in ANTIGRAVITY_TOOLS.get(base, ())
+        if name not in refused_names
+    ]
     names = list(dict.fromkeys(names))
     if not names:
         raise Unrenderable("none of its tools has an Antigravity name")

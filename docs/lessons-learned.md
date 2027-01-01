@@ -1,5 +1,12 @@
 # Lessons learned
 
+## 2027-01-01: Emit only non-colliding native Antigravity tool names in project mirrors
+
+1. **What happened:** Antigravity failed to construct executors for project-mirrored subagents with `tool name conflict: multiple tools resolved with name "read_file"`.
+2. **Root cause:** `mirrors.ANTIGRAVITY_TOOLS` emitted legacy IDE tool aliases alongside or instead of Antigravity's native tool names, including both `view_file` and `read_file` for `Read` and both `replace_file_content` and `multi_replace_file_content` for `Edit`. Antigravity resolves legacy aliases such as `view_file` to the same native tool (`read_file`), causing a duplicate-tool conflict when both appear in one `tools` list.
+3. **Prevention:** Map each Claude Code tool in `mirrors.ANTIGRAVITY_TOOLS` to a single non-colliding native Antigravity tool name (`read_file`, `run_command`, `edit_file`, `write_file`, or `search_web`), raise `mirrors.VERSION` whenever rendered mirror output changes, and exclude every native tool name mapped from any disallowed tool so shared mappings cannot leak through `disallowedTools`. Keep legacy alias names in `antigravity.TOOL_NAMES` and `dispatch.APP_TOOLS` for inbound hook translation and parsing older agent definitions.
+4. **How to verify:** Run `python -m unittest test_mirror_hardening test_project_mirrors` from the `tests` folder, confirming zero legacy aliases or duplicate tool names are emitted, every emitted tool exists in `dispatch.APP_TOOLS["antigravity"]`, every emitted agent round-trips through `mirrors.parse_agent`, disallowed tools remove shared native names, and `version: 1` manifests upgrade cleanly to `version: 2`.
+
 ## 2026-12-25: Set a time limit to catch only a stalled run, and say what timed out
 
 1. **What happened:** On a busy computer, local Git calls ran past 30 seconds and fetches past 60 many times. A project skill alert then said to fix a destination that had nothing wrong with it, and a timeout in the `core.sshCommand` lookup stopped a sync with a raw Python error.
