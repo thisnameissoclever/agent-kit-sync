@@ -3618,6 +3618,9 @@ class Engine:
         if changed_groups:
             request_rerun(self.layout)
             wanted = {key: copy for key, copy in wanted.items() if f"{copy.app}|{copy.module}/{copy.item}" not in changed_groups}
+        deferred_groups = collisions | changed_groups
+        deferred_keys = {key for key, entry in self.index.copies.items()
+                         if f"{entry['app']}|{entry['item_key']}" in deferred_groups}
         self._follow_moved_checkouts(wanted)
         seen_targets: Dict[Path, str] = {}
         journal = []
@@ -3721,13 +3724,13 @@ class Engine:
         if new_roots and self._new_skill_files(skill_modules, new_roots):
             request_rerun(self.layout)
         self._listed: Dict[str, Optional[set]] = {}
-        kept = set(wanted) | self._placed_after_plan(noted, wanted)
+        kept = set(wanted) | deferred_keys | self._placed_after_plan(noted, wanted)
         self._drop_removed_worktrees(kept)
         self._remove_stale(kept, plan)
         self._raise_project_alerts(plan)
         self._record_ignore_checks()
-        placement.update_git_hooks(self, set(wanted), set(plan.failed))
-        self._close_retired_fixed_place_alerts(set(wanted), collided_fixed)
+        placement.update_git_hooks(self, set(wanted) | deferred_keys, set(plan.failed))
+        self._close_retired_fixed_place_alerts(set(wanted) | deferred_keys, collided_fixed)
         self._sweep_scoped_orphans(plan)
 
     def _refuse_project(self, item_key: str, root: Path, main: Optional[Path], path: Path, message: str, *, cause: str = "") -> None:

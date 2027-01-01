@@ -687,6 +687,46 @@ class RelevantWriteDispatchTests(unittest.TestCase):
         self.assertTrue((self.state / "rerun").is_file())
         engine.index.put_copy.assert_not_called()
 
+    def test_changed_new_skill_member_keeps_indexed_group_from_cleanup(self):
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Copy, Plan
+        folder = self.root / "claude" / "skills" / "review"
+        folder.mkdir(parents=True)
+        existing = folder / "SKILL.md"
+        existing.write_bytes(b"existing")
+        added = folder / "new.md"
+        def copy(key, path, source):
+            return Copy(key=key, app="claude", module="m", item="review", kind="skill", path=path,
+                        source_rel=source, data=b"managed", executable=False, render_kind="copy", code=False, local=False)
+        old_copy = copy("existing", existing, "skills/review/SKILL.md")
+        new_copy = copy("new", added, "skills/review/new.md")
+        engine = mock.MagicMock()
+        engine.layout = Layout(self.root)
+        engine._tracked = {}
+        engine.index.copies = {"existing": {"app": "claude", "item_key": "m/review", "path": str(existing)}}
+        engine.frozen.return_value = False
+        engine._placed_after_plan.return_value = set()
+        def collide(wanted):
+            engine._collision_observations["new"] = None
+            added.write_bytes(b"user edit")
+            return set()
+        engine._collisions.side_effect = collide
+        with mock.patch("agent_kit_sync.engine.placement.adopt_placed", return_value=None), \
+                mock.patch("agent_kit_sync.engine.placement.update_git_hooks"):
+            Engine._write_copies(engine, Plan(copies=[old_copy, new_copy]))
+        kept = engine._remove_stale.call_args.args[0]
+        self.assertIn("existing", kept)
+        self.assertEqual(existing.read_bytes(), b"existing")
+        self.assertEqual(added.read_bytes(), b"user edit")
+        self.assertTrue((self.state / "rerun").exists())
+        engine.index.approvals = {}
+        engine.carried = {}
+        engine.replace_existing = set()
+        engine.report.held = []
+        engine.held.add.return_value = {"id": "collision"}
+        self.assertEqual(Engine._collisions(engine, {"existing": old_copy, "new": new_copy}), {"claude|m/review"})
+
     def test_scoped_new_skill_scan_ignores_other_roots(self):
         from agent_kit_sync.engine import Engine
         root = self.root / "skills" / "new"
