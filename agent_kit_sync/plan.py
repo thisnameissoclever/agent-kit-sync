@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from typing import Dict, List, Optional, Set, Tuple
 
 from . import gitops, project_scope, render
+from . import runtimes
 from .dispatch import DEFAULT_HOOK_SECONDS
 from .render import AGENT_INERT_KEYS, APP_KEY_PREFIX, OTHER_LINE_BREAKS, header_blocks
 from . import kiro_agents
@@ -161,7 +162,7 @@ class Plan:
 
 
 def runtimes_available() -> Dict[str, bool]:
-    return {"python": True, "node": shutil.which("node") is not None, "bash": shutil.which("bash") is not None, "powershell": shutil.which("pwsh") is not None or shutil.which("powershell") is not None}
+    return {"python": True, "node": shutil.which("node") is not None, "bash": runtimes.bash() is not None, "powershell": shutil.which("pwsh") is not None or shutil.which("powershell") is not None}
 
 
 TEXT_SUFFIXES = (".md", ".markdown")

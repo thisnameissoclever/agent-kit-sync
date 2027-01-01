@@ -541,6 +541,36 @@ class RelevantWriteDispatchTests(unittest.TestCase):
         self.assertEqual(self.run_write("kiro", {"tool_name": "smart_relocate", "tool_input": {"sourcePath": str(self.managed), "destinationPath": str(self.root / "elsewhere")}}), 1)
         self.assertEqual(self.run_write("kiro", {"tool_name": "delete_file", "tool_input": {"targetFile": str(self.root / "project" / "x")}}), 0)
 
+    def test_codex_command_patch_requests_only_relevant_syncs(self):
+        from agent_kit_sync import background, state
+        cases = [
+            ("*** Add File: project/new", 0),
+            ("*** Update File: AGENTS.md", 1),
+            ("*** Update File: project/old\n*** Move to: AGENTS.md", 1),
+            ("*** Update File: AGENTS.md\n*** Move to: project/new", 1),
+            ("*** Delete File: project/old", 0),
+            ("*** Add File: project/new\n*** Delete File: AGENTS.md", 1),
+            ("*** Unexpected: project/new", 1),
+        ]
+        for busy in (False, True):
+            for body, expected in cases:
+                patch = "*** Begin Patch\n" + body + "\n*** End Patch"
+                payload = {"tool_name": "apply_patch", "tool_input": {"command": patch}, "cwd": str(self.root)}
+                stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()), encoding="utf-8")
+                stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                with self.subTest(busy=busy, body=body), mock.patch.object(sys, "stdin", stdin), \
+                        mock.patch.object(sys, "stdout", stdout), mock.patch.object(state, "request_rerun") as rerun, \
+                        mock.patch.object(background, "reserve", return_value=None if busy else mock.MagicMock()), \
+                        mock.patch.object(background.processes, "popen") as popen, \
+                        mock.patch.dict(os.environ, {"AGENT_KIT_SYNC_TEST": "0"}, clear=False):
+                    os.environ.pop("AGENT_KIT_SYNC_NO_BACKGROUND", None)
+                    dispatch.main(self.root, "launcher", "codex", "post_tool_use")
+                    self.assertEqual(rerun.call_count, expected)
+                    self.assertEqual(popen.call_count, expected if not busy else 0)
+        unrelated = "*** Begin Patch\n*** Delete File: project/old\n*** End Patch"
+        payload = {"tool_name": "apply_patch", "tool_input": {"command": unrelated, "patch": "unknown"}, "cwd": str(self.root)}
+        self.assertEqual(self.run_write("codex", payload), 1)
+
     def test_cursor_and_antigravity_wrappers(self):
         cursor = {"cursor_version": "1", "tool_name": "Write", "tool_input": {"path": str(self.managed), "content": "x"}}
         self.assertEqual(self.run_write("claude", cursor), 1)

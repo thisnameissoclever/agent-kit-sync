@@ -5,7 +5,7 @@ the index directly. Everything slow, such as a sync run, happens in a detached p
 """
 
 from __future__ import annotations
-from . import forkrun, processes
+from . import forkrun, processes, runtimes
 
 import json
 import os
@@ -181,7 +181,7 @@ def run_one(hook: dict, app: str, event: str, raw: bytes, payload: dict, env: di
     elif runtime == "node":
         cmd = ["node", path] + args
     elif runtime == "bash":
-        cmd = ["bash", path] + args
+        cmd = [runtimes.bash() or "bash", path] + args
     else:
         cmd = [path] + args
     if hook.get("protocol") == "kit":
@@ -394,7 +394,11 @@ def _write_paths(calling: str, raw: dict, payload: dict):
     name = raw.get("tool_name") if calling == "kiro" else payload.get("tool_name")
     args = raw.get("tool_input") if calling == "kiro" else payload.get("tool_input")
     if calling == "codex" and name == "apply_patch":
-        patch = args if isinstance(args, str) else next((args[k] for k in ("patch", "input") if isinstance(args, dict) and isinstance(args.get(k), str)), None)
+        if isinstance(args, dict):
+            supplied = [args[key] for key in ("command", "patch", "input") if key in args]
+            patch = supplied[0] if supplied and all(isinstance(value, str) and value == supplied[0] for value in supplied) else None
+        else:
+            patch = args if isinstance(args, str) else None
         if not patch or not patch.strip().startswith("*** Begin Patch") or not patch.strip().endswith("*** End Patch"):
             return None
         paths = []
