@@ -17,7 +17,7 @@ from unittest import mock
 
 from support import git
 from test_project_mirrors import AGENT, EDITOR, GENERATED, MANIFEST, SKILL, MirrorCase
-from agent_kit_sync import cli, gitops, mirror_push, mirrors, processes, project_skills, toml
+from agent_kit_sync import cli, dispatch, gitops, mirror_push, mirrors, processes, project_skills, toml
 from agent_kit_sync.cli import main
 from agent_kit_sync.engine import Engine
 
@@ -185,12 +185,117 @@ class RenderingTests(unittest.TestCase):
             "cursor": "---\nname: reviewer\ndescription: Review a change\nreadonly: true\n---\nLook at the change.\n",
             "kiro": '{\n  "name": "reviewer",\n  "description": "Review a change",\n  "prompt": "Look at the change.\\n",\n  "tools": [\n    "read"\n  ],\n  "permissions": {\n    "rules": []\n  }\n}\n',
         },
+        2: {
+            "claude": "---\nname: reviewer\ndescription: Review a change\ntools: Read, Grep, Bash\npermissionMode: plan\n---\nLook at the change.\n",
+            "codex": 'name = "reviewer"\ndescription = "Review a change"\nsandbox_mode = "read-only"\ndeveloper_instructions = \'\'\'\nLook at the change.\n\'\'\'\n',
+            "antigravity": "---\nname: reviewer\ndescription: Review a change\nsubagent: true\nmainAgent: false\ntools: [read_file]\n---\nLook at the change.\n",
+            "cursor": "---\nname: reviewer\ndescription: Review a change\nreadonly: true\n---\nLook at the change.\n",
+            "kiro": '{\n  "name": "reviewer",\n  "description": "Review a change",\n  "prompt": "Look at the change.\\n",\n  "tools": [\n    "read"\n  ],\n  "permissions": {\n    "rules": []\n  }\n}\n',
+        },
     }
 
     def test_generated_bytes_are_pinned_to_the_version(self):
         parsed = mirrors.parse_agent(self.SOURCE.encode())
         found = {app: target.render(parsed) for app, target in mirrors.TARGETS.items()}
         self.assertEqual(found, self.PINNED[mirrors.VERSION])
+
+    def test_antigravity_emits_only_unique_native_tools_that_round_trip(self):
+        legacy_aliases = {
+            "view_file",
+            "replace_file_content",
+            "multi_replace_file_content",
+            "write_to_file",
+            "grep_search",
+            "find_by_name",
+            "list_dir",
+            "read_url_content",
+        }
+        known = {
+            name
+            for kind, names in dispatch.APP_TOOLS["antigravity"].items()
+            if kind != "mcp"
+            for name in names
+        }
+        cases = (
+            ("", ["read_file", "run_command", "edit_file", "write_file", "search_web"]),
+            ("Read, Grep, Glob, Bash", ["read_file", "run_command"]),
+            ("Read, Grep, Glob, Edit, Write, Bash", ["read_file", "edit_file", "write_file", "run_command"]),
+            ("Read, Grep, Glob, Bash, WebSearch, WebFetch", ["read_file", "run_command", "search_web"]),
+        )
+        for tool_set, expected in cases:
+            with self.subTest(tools=tool_set or "<all>"):
+                rendered = mirrors.TARGETS["antigravity"].copy(mirrors.parse_agent(agent(tools=tool_set).encode("utf-8")))
+                tools_line = next(line for line in rendered.splitlines() if line.startswith("tools: "))
+                self.assertTrue(tools_line.startswith("tools: [") and tools_line.endswith("]"), tools_line)
+                emitted = [part.strip() for part in tools_line[len("tools: ["):-1].split(",") if part.strip()]
+                self.assertEqual(emitted, expected)
+                self.assertEqual(len(emitted), len(set(emitted)))
+                self.assertTrue(set(emitted).isdisjoint(legacy_aliases))
+                self.assertLessEqual(set(emitted), known)
+                round_tripped = mirrors.parse_agent(rendered.encode("utf-8"))
+                self.assertEqual(round_tripped.unknown, ())
+                self.assertTrue(round_tripped.tools)
+
+    def test_antigravity_empty_tool_list_reports_missing_names_vs_limits(self):
+        with self.assertRaisesRegex(mirrors.Unrenderable, "none of its tools has an Antigravity name"):
+            mirrors.TARGETS["antigravity"].copy(mirrors.parse_agent(agent(tools="TodoWrite").encode("utf-8")))
+        for extra, tool_set in (
+            ("disallowedTools: Glob\n", "Read, Grep"),
+            ("disallowedTools: WebFetch\n", "WebSearch"),
+            ("permissionMode: plan\n", "Edit, Bash"),
+        ):
+            with self.subTest(extra=extra.strip(), tools=tool_set):
+                with self.assertRaisesRegex(mirrors.Unrenderable, "its limits leave no Antigravity tool"):
+                    mirrors.TARGETS["antigravity"].copy(mirrors.parse_agent(agent(extra, tools=tool_set).encode("utf-8")))
+
+
+class VersionUpgradeTests(HardCase):
+    def test_version_1_manifest_upgrades_to_version_2_without_releasing_copies(self):
+        machine, _repo = self.setup_mirror()
+        v1_copy = (
+            "---\n"
+            "name: reviewer\n"
+            "description: Review a change\n"
+            "subagent: true\n"
+            "mainAgent: false\n"
+            "tools: [view_file, read_file, grep_search, run_command]\n"
+            "---\n"
+            "Look at the change.\n"
+        )
+        v1_manifest = json.dumps(
+            {
+                "version": 1,
+                "files": {
+                    ".agents/agents/reviewer.md": {
+                        "mirror": "sample-rules/copies",
+                        "source": ".claude/agents/reviewer.md",
+                        "source_hash": mirrors.sha256(AGENT.encode("utf-8")),
+                        "copy_hash": mirrors.sha256(v1_copy.encode("utf-8")),
+                    }
+                },
+            },
+            indent=2,
+            sort_keys=True,
+        ) + "\n"
+        self.publish({".agents/agents/reviewer.md": v1_copy, mirrors.MANIFEST: v1_manifest})
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        upgraded = self.show(".agents/agents/reviewer.md")
+        self.assertIn("tools: [read_file, run_command]\n", upgraded)
+        self.assertNotIn("view_file", upgraded)
+        self.assertNotIn("grep_search", upgraded)
+        manifest_data = json.loads(self.show(mirrors.MANIFEST))
+        self.assertEqual(manifest_data["version"], 2)
+        self.assertEqual(
+            manifest_data["files"][".agents/agents/reviewer.md"]["copy_hash"],
+            mirrors.sha256(upgraded.encode("utf-8")),
+        )
+        message = git(self.bare, "log", "-1", "--format=%B", "main")
+        self.assertNotIn("Keep as hand-written:", message)
+        head = self.head()
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertEqual(self.head(), head)
 
 
 class RestrictionTests(HardCase):
@@ -201,11 +306,13 @@ class RestrictionTests(HardCase):
         return machine
 
     def test_plan_mode_is_read_only(self):
-        self.copies(agent("permissionMode: plan\n", tools="Read, Edit, Bash"))
+        self.copies(agent("permissionMode: plan\n", tools="Read, Edit, Write, Bash"))
         self.assertIn('sandbox_mode = "read-only"', self.show(CODEX))
         tools = self.show(".agents/agents/reviewer.md")
+        self.assertIn("read_file", tools)
+        self.assertNotIn("edit_file", tools)
         self.assertNotIn("run_command", tools)
-        self.assertNotIn("replace_file_content", tools)
+        self.assertNotIn("write_file", tools)
 
     def test_a_field_an_app_cannot_express_takes_its_copy_away(self):
         machine, _repo = self.setup_mirror()
@@ -231,7 +338,19 @@ class RestrictionTests(HardCase):
         machine = self.copies(agent("disallowedTools: WebFetch\n", tools=""))
         self.assertNotIn(CODEX, self.files())
         antigravity = self.show(".agents/agents/reviewer.md")
+        self.assertNotIn("search_web", antigravity)
         self.assertNotIn("read_url_content", antigravity)
+        self.assertIn("run_command", antigravity)
+        self.publish({".claude/agents/reviewer.md": agent("disallowedTools: Read\n", tools="Read, Grep, Glob, Bash")})
+        self.sync(machine)
+        antigravity = self.show(".agents/agents/reviewer.md")
+        self.assertNotIn("read_file", antigravity)
+        self.assertIn("run_command", antigravity)
+        self.publish({".claude/agents/reviewer.md": agent("disallowedTools: MultiEdit\n", tools="Read, Edit, MultiEdit, Bash")})
+        self.sync(machine)
+        antigravity = self.show(".agents/agents/reviewer.md")
+        self.assertNotIn("edit_file", antigravity)
+        self.assertIn("read_file", antigravity)
         self.assertIn("run_command", antigravity)
 
 
