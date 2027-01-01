@@ -636,6 +636,31 @@ class RelevantWriteDispatchTests(unittest.TestCase):
         payload = {"tool_name": "Write", "tool_input": {"file_path": str(root / "scripts" / "new.py")}}
         self.assertEqual(self.run_write("claude", payload, busy=True), 1)
 
+    def test_new_copy_edit_between_check_and_journal_requests_rerun(self):
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Copy, Plan
+        target = self.root / "claude" / "agents" / "new.md"
+        target.parent.mkdir(parents=True)
+        copy = Copy(key="claude|m/new|agent", app="claude", module="m", item="new", kind="agent", path=target,
+                    source_rel="agents/new.md", data=b"managed", executable=False, render_kind="copy", code=False, local=False)
+        engine = mock.MagicMock()
+        engine.layout = Layout(self.root)
+        engine._tracked = {}
+        engine.index.copies = {}
+        engine.carried = set()
+        engine.carried_text = {}
+        engine.frozen.return_value = False
+        engine._collisions.return_value = set()
+        engine._deleted_since_found.return_value = False
+        engine._placed_after_plan.return_value = set()
+        engine.journal.begin.side_effect = lambda entries: target.write_bytes(b"user edit")
+        with mock.patch("agent_kit_sync.engine.placement.adopt_placed", return_value=None), \
+                mock.patch("agent_kit_sync.engine.placement.update_git_hooks"):
+            Engine._write_copies(engine, Plan(copies=[copy]))
+        self.assertEqual(target.read_bytes(), b"user edit")
+        self.assertTrue((self.state / "rerun").is_file())
+
     def test_vault_repository_directory_move_is_conservative(self):
         payload = {"tool_name": "smart_relocate", "tool_input": {"sourcePath": str(self.root / "repo"), "destinationPath": str(self.root / "moved")}}
         self.assertEqual(self.run_write("kiro", payload), 1)

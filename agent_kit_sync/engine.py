@@ -18,7 +18,7 @@ from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, inside_without_lin
 from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module, module_applies
 from .paths import Layout, antigravity_plugin_dir, cursor_plugin_dir, default_app_home
 from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, runtimes_available, values_for
-from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord
+from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord, request_rerun
 from .tree import CommitTree, Tree
 
 DELETION_GUARD = 3
@@ -3671,6 +3671,7 @@ class Engine:
             entry = self.index.copies.get(copy.key)
             current = read_or_none(copy.path)
             if (sha256(current) if current is not None else None) != checked[copy.key]:
+                request_rerun(self.layout)
                 continue  # Changed since it was checked; the next run sees the change.
             backup = None if copy.project_root or copy.key in self.carried else self._backup_unmanaged(copy, current, entry)
             try:
@@ -3678,6 +3679,7 @@ class Engine:
             except ChangedUnderneath:
                 if backup is not None:
                     backup.unlink()  # Nothing was replaced, so there is nothing to put back.
+                request_rerun(self.layout)
                 continue
             self.record.file(real(copy.path), current, kind="project-skill" if copy.project_root else "copy")
             if copy.fixed_place:
