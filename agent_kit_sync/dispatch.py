@@ -421,6 +421,7 @@ def _write_paths(calling: str, raw: dict, payload: dict):
 
 def _sync_write_relevant(layout_root: str, index: dict, calling: str, raw: dict, payload: dict, translation_ok: bool) -> bool:
     """Skip only writes whose complete path set is known and outside managed destinations."""
+    from pathlib import Path, PurePosixPath
     if not translation_ok or not isinstance(index, dict) or not isinstance(index.get("copies"), dict):
         return True
     paths = _write_paths(calling, raw, payload)
@@ -445,8 +446,10 @@ def _sync_write_relevant(layout_root: str, index: dict, calling: str, raw: dict,
 
     targets = [normal(os.path.expanduser(p) if os.path.isabs(os.path.expanduser(p)) else os.path.join(cwd, p)) for p in paths]
     config = normal(os.path.join(layout_root, "config"))
-    if any(within(p, config) for p in targets):
+    local_modules = normal(os.path.join(layout_root, "local", "modules"))
+    if any(within(p, root) or within(root, p) for p in targets for root in (config, local_modules)):
         return True
+    legacy_homes = None
     for collection in ("copies", "blocks", "settings", "mcp"):
         entries = index.get(collection, {})
         if not isinstance(entries, dict):
@@ -455,11 +458,29 @@ def _sync_write_relevant(layout_root: str, index: dict, calling: str, raw: dict,
             if not isinstance(entry, dict):
                 return True
             path = entry.get("path")
+            if not isinstance(path, str) or not path or not os.path.isabs(path):
+                if collection == "blocks" and entry.get("consumed") is True:
+                    app = entry.get("app")
+                    names = {"claude": "CLAUDE.md", "codex": "AGENTS.md"}
+                    if app not in names:
+                        return True
+                    if any(os.path.normcase(os.path.basename(p)) == os.path.normcase(names[app]) for p in targets):
+                        from .model import ConfigError, load_machine
+                        from .paths import Layout
+                        try:
+                            if legacy_homes is None:
+                                legacy_homes = load_machine(Layout(Path(layout_root))).app_homes
+                            home = legacy_homes.get(app)
+                            if home is None or normal(str(home / names[app])) in targets:
+                                return True
+                        except (ConfigError, OSError, ValueError, TypeError):
+                            return True
+                    continue
+                return True
             if path and isinstance(path, str) and any(within(normal(path), p) for p in targets):
                 return True
     # A new skill file has no index entry. Its installed root is derived from the
     # module's declared source directory and the relative path recorded for a copy.
-    from pathlib import Path, PurePosixPath
     from . import toml
     manifests = {}
     for entry in index["copies"].values():
@@ -498,9 +519,11 @@ def _sync_write_relevant(layout_root: str, index: dict, calling: str, raw: dict,
         target = entry["target"].replace("/", os.sep)
         if entry.get("repository"):
             # A repository destination may not be resolvable in the fast hook.
+            if calling == "kiro" and raw.get("tool_name") == "smart_relocate":
+                return True  # Either side may be a directory containing the target.
             if any(p == normal(target) or p.endswith(os.sep + os.path.normcase(target)) for p in targets):
                 return True
-        elif normal(os.path.join(layout_root, "local", "secrets", target)) in targets:
+        elif any(within(normal(os.path.join(layout_root, "local", "secrets", target)), p) for p in targets):
             return True
     return False
 

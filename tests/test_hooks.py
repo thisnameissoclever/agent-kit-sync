@@ -579,6 +579,25 @@ class RelevantWriteDispatchTests(unittest.TestCase):
         with mock.patch.object(dispatch, "_sync_write_relevant", side_effect=ValueError("bad path")):
             self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": "bad"}}), 1)
 
+    def test_local_module_source_and_incomplete_records(self):
+        write = lambda path: {"tool_name": "Write", "tool_input": {"file_path": str(path)}}
+        self.assertEqual(self.run_write("claude", write(self.root / "local" / "modules" / "private" / "module.toml")), 1)
+        for record in ({"app": "claude"}, {"path": "relative"}, {"path": None}):
+            self.index["blocks"]["legacy"] = record
+            (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+            self.assertEqual(self.run_write("claude", write(self.root / "project" / "file.py")), 1)
+        self.index["blocks"]["legacy"] = {"app": "claude", "consumed": True}
+        (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+        self.assertEqual(self.run_write("claude", write(self.root / "project" / "file.py")), 0)
+        from agent_kit_sync import model
+        with mock.patch.object(model, "load_machine", return_value=mock.Mock(app_homes={"claude": self.root / "app"})):
+            self.assertEqual(self.run_write("claude", write(self.root / "app" / "CLAUDE.md")), 1)
+            self.assertEqual(self.run_write("claude", write(self.root / "project" / "CLAUDE.md")), 0)
+
+    def test_vault_repository_directory_move_is_conservative(self):
+        payload = {"tool_name": "smart_relocate", "tool_input": {"sourcePath": str(self.root / "repo"), "destinationPath": str(self.root / "moved")}}
+        self.assertEqual(self.run_write("kiro", payload), 1)
+
     def test_worker_records_only_relevant_events_when_idle_or_busy(self):
         from agent_kit_sync import background, state
         for busy in (False, True):
