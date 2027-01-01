@@ -259,7 +259,9 @@ def cmd_run_hook(args, layout: Layout) -> int:
     if hook is None:
         sys.stderr.write(f"agent-kit-sync has no hook {args.hook} on this machine.\n")
         return 2
-    runtime = {"python": [sys.executable], "node": ["node"], "bash": ["bash"]}.get(hook.get("runtime", "python"), [])
+    from . import runtimes
+    runtime_name = hook.get("runtime", "python")
+    runtime = [runtimes.bash() or "bash"] if runtime_name == "bash" else {"python": [sys.executable], "node": ["node"]}.get(runtime_name, [])
     data = sys.stdin.buffer.read() if not sys.stdin.isatty() else b""
     try:
         from .dispatch import DEFAULT_HOOK_SECONDS, caller, hook_args

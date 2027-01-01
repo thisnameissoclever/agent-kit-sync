@@ -10,7 +10,6 @@ from . import processes
 import json
 import os
 import shlex
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -21,6 +20,7 @@ from .dispatch import APP_EVENTS, DEFAULT_HOOK_SECONDS, WRITE_TOOLS, matcher_for
 from .fsutil import ChangedUnderneath, atomic_write, read_or_none, remove_file, sha256
 from .model import Machine
 from .paths import ANTIGRAVITY_PLUGIN_NAME, Layout, antigravity_plugin_dir, default_app_home, os_name
+from .runtimes import git_bash
 
 TOOL_EVENTS = ("session_start", "post_tool_use", "stop")
 ANTIGRAVITY_GROUPED_EVENTS = ("PreToolUse", "PostToolUse")
@@ -111,22 +111,6 @@ def windows_hook_command(parts: List[str]) -> Optional[str]:
     """
     quoted = [windows_hook_quote(part) for part in parts]
     return None if None in quoted else " ".join(quoted)
-
-
-def git_bash() -> Optional[str]:
-    """The Git Bash that Claude Code runs hooks in on Windows, found the way Claude Code 2.1.318 finds it."""
-    chosen = os.environ.get("CLAUDE_CODE_GIT_BASH_PATH")
-    if chosen and os.path.basename(chosen).lower() in ("bash.exe", "sh.exe", "bash", "sh") and os.path.exists(chosen):
-        return chosen
-    for path in (r"C:\Program Files\Git\bin\bash.exe", r"C:\Program Files (x86)\Git\bin\bash.exe"):
-        if os.path.exists(path):
-            return path
-    git = shutil.which("git")
-    if git:
-        path = os.path.join(os.path.dirname(os.path.dirname(git)), "bin", "bash.exe")
-        if os.path.exists(path):
-            return path
-    return None
 
 
 def windows_claude_handler(parts: List[str], bash: Optional[str]) -> dict:

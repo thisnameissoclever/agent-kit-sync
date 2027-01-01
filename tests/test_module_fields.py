@@ -307,6 +307,28 @@ class PinnedSeedTests(FieldsCase):
 
 
 class LifecycleTests(FieldsCase):
+    def test_git_bash_off_path_keeps_skill_installed_across_syncs(self):
+        from agent_kit_sync import runtimes
+        self.start('apps = ["claude"]\nrequires = { runtimes = ["bash"] }\n', TOOLING)
+        a = self.machine("a", policy=ALL_APPLY)
+        original_which = runtimes.shutil.which
+        skill = a.path(".claude", "skills", "tooling", "SKILL.md")
+        first_stat = None
+        with mock.patch.object(runtimes, "os_name", return_value="windows"), \
+                mock.patch.object(runtimes, "git_bash", return_value="C:/Git/bin/bash.exe"):
+            for bash_on_path in (True, False, True):
+                def which(name, *args, **kwargs):
+                    if name == "bash":
+                        return "C:/other/bash.exe" if bash_on_path else None
+                    return original_which(name, *args, **kwargs)
+                with mock.patch.object(runtimes.shutil, "which", side_effect=which):
+                    _engine, report = a.sync()
+                self.assertEqual(report.errors, [])
+                self.assertTrue(skill.is_file())
+                if first_stat is None:
+                    first_stat = skill.stat().st_mtime_ns
+                self.assertEqual(skill.stat().st_mtime_ns, first_stat)
+
     def widen_and_hold(self, policy=CODE_ASKS):
         self.start('apps = ["claude"]\n', TOOLING, NOTES)
         a = self.machine("a", policy=policy)

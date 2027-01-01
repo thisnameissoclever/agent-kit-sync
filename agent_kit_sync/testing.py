@@ -1,7 +1,7 @@
 """Running module tests, each as its own process, with the user's folders pointed at a temporary one."""
 
 from __future__ import annotations
-from . import processes
+from . import processes, runtimes
 
 import os
 import re
@@ -68,7 +68,8 @@ def runner(path: Path) -> Optional[List[str]]:
     if suffix in (".mjs", ".js", ".cjs"):
         return ["node", str(path)] if shutil.which("node") else None
     if suffix == ".sh":
-        return ["bash", str(path)] if shutil.which("bash") else None
+        executable = runtimes.bash()
+        return [executable, str(path)] if executable else None
     return None
 
 
