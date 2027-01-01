@@ -495,7 +495,8 @@ class RelevantWriteDispatchTests(unittest.TestCase):
         self.root = Path(self.tmp.name)
         self.state = self.root / "state"
         self.state.mkdir()
-        self.skill = self.root / "installed" / "skills" / "alpha"
+        (self.root / "machine.toml").write_text('name = "test"\napps = ["claude", "codex"]\n[app_homes]\nclaude = ' + json.dumps(str(self.root / "claude")) + '\ncodex = ' + json.dumps(str(self.root / "codex")) + '\n', encoding="utf-8")
+        self.skill = self.root / "app-skills" / "alpha"
         self.managed = self.skill / "SKILL.md"
         manifest = self.root / "config" / "modules" / "example" / "module.toml"
         manifest.parent.mkdir(parents=True)
@@ -573,7 +574,7 @@ class RelevantWriteDispatchTests(unittest.TestCase):
         (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
         with mock.patch.object(toml, "load_file", wraps=toml.load_file) as load:
             self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": str(self.root / "project" / "x")}}), 0)
-            self.assertEqual(load.call_count, 1)
+            self.assertEqual(sum(str(call.args[0]).endswith("module.toml") for call in load.call_args_list), 1)
 
     def test_failed_classification_preserves_sync(self):
         with mock.patch.object(dispatch, "_sync_write_relevant", side_effect=ValueError("bad path")):
@@ -590,9 +591,50 @@ class RelevantWriteDispatchTests(unittest.TestCase):
         (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
         self.assertEqual(self.run_write("claude", write(self.root / "project" / "file.py")), 0)
         from agent_kit_sync import model
-        with mock.patch.object(model, "load_machine", return_value=mock.Mock(app_homes={"claude": self.root / "app"})):
+        with mock.patch.object(model, "load_machine", return_value=mock.Mock(apps=["claude"], app_homes={"claude": self.root / "app"})):
             self.assertEqual(self.run_write("claude", write(self.root / "app" / "CLAUDE.md")), 1)
             self.assertEqual(self.run_write("claude", write(self.root / "project" / "CLAUDE.md")), 0)
+
+    def test_new_settings_and_instruction_destinations_idle_and_busy(self):
+        for busy in (False, True):
+            for path, expected in ((self.root / "claude" / "settings.json", 1),
+                                   (self.root / "codex" / "AGENTS.md", 1),
+                                   (self.root / "codex", 1), (self.root / "project" / "settings.json", 0)):
+                with self.subTest(busy=busy, path=path):
+                    self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": str(path)}}, busy), expected)
+
+    def test_journal_publishes_new_copy_before_index_save(self):
+        from agent_kit_sync import background, state
+        new_copy = self.root / "claude" / "agents" / "new.md"
+        journal = {"entries": [{"path": str(new_copy), "index": {"kind": "agent", "path": str(new_copy)}}]}
+        (self.state / "journal.json").write_text(json.dumps(journal), encoding="utf-8")
+        for busy in (False, True):
+            for path, expected in ((new_copy, 1), (self.root / "project" / "file.py", 0)):
+                stdin = io.TextIOWrapper(io.BytesIO(json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(path)}}).encode()), encoding="utf-8")
+                stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                with self.subTest(busy=busy, path=path), mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                        mock.patch.object(state, "request_rerun") as rerun, \
+                        mock.patch.object(background, "reserve", return_value=None if busy else mock.MagicMock()), \
+                        mock.patch.object(background.processes, "popen") as popen, \
+                        mock.patch.dict(os.environ, {"AGENT_KIT_SYNC_TEST": "0"}, clear=False):
+                    os.environ.pop("AGENT_KIT_SYNC_NO_BACKGROUND", None)
+                    dispatch.main(self.root, "launcher", "claude", "post_tool_use")
+                    self.assertEqual(rerun.call_count, expected)
+                    self.assertEqual(popen.call_count, expected if not busy else 0)
+
+    def test_index_is_reread_after_journal_removal(self):
+        new_copy = self.root / "claude" / "agents" / "new.md"
+        latest = dict(self.index, copies={**self.index["copies"], "new": {"kind": "agent", "path": str(new_copy)}})
+        (self.state / "index.json").write_text(json.dumps(latest), encoding="utf-8")
+        payload = {"tool_name": "Write", "tool_input": {"file_path": str(new_copy)}}
+        self.assertTrue(dispatch._sync_write_relevant(str(self.root), self.index, "claude", payload, payload, True))
+
+    def test_journal_recognizes_new_file_inside_new_skill(self):
+        root = self.root / "claude" / "skills" / "alpha"
+        entry = dict(self.index["copies"]["one"], path=str(root / "SKILL.md"))
+        (self.state / "journal.json").write_text(json.dumps({"entries": [{"path": str(root / "SKILL.md"), "index": entry}]}), encoding="utf-8")
+        payload = {"tool_name": "Write", "tool_input": {"file_path": str(root / "scripts" / "new.py")}}
+        self.assertEqual(self.run_write("claude", payload, busy=True), 1)
 
     def test_vault_repository_directory_move_is_conservative(self):
         payload = {"tool_name": "smart_relocate", "tool_input": {"sourcePath": str(self.root / "repo"), "destinationPath": str(self.root / "moved")}}
@@ -601,7 +643,8 @@ class RelevantWriteDispatchTests(unittest.TestCase):
     def test_worker_records_only_relevant_events_when_idle_or_busy(self):
         from agent_kit_sync import background, state
         for busy in (False, True):
-            for path, expected in ((self.managed, 1), (self.root / "project" / "file.py", 0)):
+            for path, expected in ((self.managed, 1), (self.root / "claude" / "settings.json", 1),
+                                   (self.root / "codex" / "AGENTS.md", 1), (self.root / "project" / "file.py", 0)):
                 stdin = io.TextIOWrapper(io.BytesIO(json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(path)}}).encode()), encoding="utf-8")
                 stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
                 lease = None if busy else mock.MagicMock()

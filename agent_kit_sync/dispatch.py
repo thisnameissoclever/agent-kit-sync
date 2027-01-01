@@ -445,11 +445,63 @@ def _sync_write_relevant(layout_root: str, index: dict, calling: str, raw: dict,
             return False
 
     targets = [normal(os.path.expanduser(p) if os.path.isabs(os.path.expanduser(p)) else os.path.join(cwd, p)) for p in paths]
+    # Writers publish the journal before touching a copy, then save the index
+    # before removing the journal. Read in that order to cover either snapshot.
+    journal_path = os.path.join(layout_root, "state", "journal.json")
+    try:
+        with open(journal_path, encoding="utf-8") as handle:
+            journal = json.load(handle)
+    except FileNotFoundError:
+        journal = {"entries": []}
+    except (OSError, ValueError):
+        return True
+    if not isinstance(journal, dict) or not isinstance(journal.get("entries"), list):
+        return True
+    pending_copies = {}
+    for number, entry in enumerate(journal["entries"]):
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str) or not os.path.isabs(entry["path"]):
+            return True
+        if any(within(normal(entry["path"]), p) for p in targets):
+            return True
+        if isinstance(entry.get("index"), dict):
+            pending_copies[f"pending:{number}"] = entry["index"]
+    try:
+        with open(os.path.join(layout_root, "state", "index.json"), encoding="utf-8") as handle:
+            latest = json.load(handle)
+    except (OSError, ValueError):
+        return True
+    if not isinstance(latest, dict) or not isinstance(latest.get("copies"), dict):
+        return True
+    index = dict(index)
+    for collection in ("copies", "blocks", "settings", "mcp", "vault"):
+        before, after = index.get(collection, {}), latest.get(collection, {})
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            return True
+        index[collection] = {**before, **{f"latest:{key}": value for key, value in after.items()}}
+    index["copies"].update(pending_copies)
     config = normal(os.path.join(layout_root, "config"))
     local_modules = normal(os.path.join(layout_root, "local", "modules"))
-    if any(within(p, root) or within(root, p) for p in targets for root in (config, local_modules)):
+    installed = normal(os.path.join(layout_root, "installed"))
+    if any(within(p, root) or within(root, p) for p in targets for root in (config, local_modules, installed)):
         return True
-    legacy_homes = None
+    # These files can be installed while the index still describes an earlier run.
+    from .plan import INSTRUCTION_FILES, SETTINGS_FILES
+    from .model import ConfigError, load_machine
+    from .paths import Layout
+    try:
+        machine = load_machine(Layout(Path(layout_root)))
+    except (ConfigError, OSError, ValueError, TypeError):
+        return True
+    for app, name in list(INSTRUCTION_FILES.items()) + list(SETTINGS_FILES.items()):
+        if app not in machine.apps:
+            continue
+        home = machine.app_homes.get(app)
+        if home is None or not home.is_absolute():
+            return True
+        destination = normal(str(home / name))
+        if any(within(destination, p) for p in targets):
+            return True
+    legacy_homes = machine.app_homes
     for collection in ("copies", "blocks", "settings", "mcp"):
         entries = index.get(collection, {})
         if not isinstance(entries, dict):
