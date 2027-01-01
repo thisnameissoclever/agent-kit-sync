@@ -661,6 +661,112 @@ class RelevantWriteDispatchTests(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"user edit")
         self.assertTrue((self.state / "rerun").is_file())
 
+    def test_copy_group_changed_after_collision_check_is_left_alone(self):
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Copy, Plan
+        target = self.root / "claude" / "agents" / "new.md"
+        target.parent.mkdir(parents=True)
+        copy = Copy(key="one", app="claude", module="m", item="new", kind="agent", path=target,
+                    source_rel="agents/new.md", data=b"managed", executable=False, render_kind="copy", code=False, local=False)
+        engine = mock.MagicMock()
+        engine.layout = Layout(self.root)
+        engine._tracked = {}
+        engine.index.copies = {}
+        engine.frozen.return_value = False
+        engine._placed_after_plan.return_value = set()
+        def collide(wanted):
+            engine._collision_observations["one"] = None
+            target.write_bytes(b"user edit")
+            return set()
+        engine._collisions.side_effect = collide
+        with mock.patch("agent_kit_sync.engine.placement.adopt_placed", return_value=None), \
+                mock.patch("agent_kit_sync.engine.placement.update_git_hooks"):
+            Engine._write_copies(engine, Plan(copies=[copy]))
+        self.assertEqual(target.read_bytes(), b"user edit")
+        self.assertTrue((self.state / "rerun").is_file())
+        engine.index.put_copy.assert_not_called()
+
+    def test_scoped_new_skill_scan_ignores_other_roots(self):
+        from agent_kit_sync.engine import Engine
+        root = self.root / "skills" / "new"
+        root.mkdir(parents=True)
+        (root / "SKILL.md").write_text("skill", encoding="utf-8")
+        (root / "added.md").write_text("extra", encoding="utf-8")
+        engine = mock.MagicMock()
+        engine.index.copies = {"one": {"path": str(root / "SKILL.md")}}
+        engine.frozen.return_value = False
+        engine._skill_folders.return_value = {("claude", "m/new", "source"): root}
+        module = mock.Mock(ignore=[])
+        from agent_kit_sync.fsutil import real
+        self.assertEqual(len(Engine._new_skill_files(engine, {"m": module}, {("claude", "m/new", real(root))})), 1)
+        self.assertEqual(Engine._new_skill_files(engine, {"m": module}, set()), [])
+
+    def test_approved_existing_copy_is_not_a_collision(self):
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.plan import Copy
+        target = self.root / "approved.md"
+        target.write_bytes(b"local")
+        copy = Copy(key="one", app="claude", module="m", item="new", kind="agent", path=target,
+                    source_rel="agents/new.md", data=b"managed", executable=False, render_kind="copy", code=False, local=False)
+        engine = mock.MagicMock()
+        engine.index.copies = {}
+        engine.index.approvals = {"replace:claude|m/new": True}
+        engine.carried = {}
+        engine.replace_existing = set()
+        engine._collision_observations = {}
+        self.assertEqual(Engine._collisions(engine, {"one": copy}), set())
+        self.assertNotIn("one", engine._collision_observations)
+
+    def test_adoption_rechecks_after_index_publication(self):
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Copy, Plan
+        from agent_kit_sync.fsutil import sha256
+        target = self.root / "agent.md"
+        target.write_bytes(b"managed")
+        copy = Copy(key="one", app="claude", module="m", item="new", kind="agent", path=target,
+                    source_rel="agents/new.md", data=b"managed", executable=False, render_kind="copy", code=False, local=False)
+        engine = mock.MagicMock()
+        engine.layout = Layout(self.root)
+        engine._tracked = {}
+        engine.index.copies = {}
+        engine.carried = {}
+        engine.carried_text = {}
+        engine.frozen.return_value = False
+        engine.forced.return_value = False
+        engine._placed_after_plan.return_value = set()
+        def collide(wanted):
+            engine._collision_observations["one"] = sha256(b"managed")
+            return set()
+        engine._collisions.side_effect = collide
+        engine.index.save.side_effect = lambda: target.write_bytes(b"user edit")
+        with mock.patch("agent_kit_sync.engine.placement.adopt_placed", return_value=None), \
+                mock.patch("agent_kit_sync.engine.placement.update_git_hooks"):
+            Engine._write_copies(engine, Plan(copies=[copy]))
+        self.assertEqual(target.read_bytes(), b"user edit")
+        self.assertTrue((self.state / "rerun").is_file())
+
+    def test_new_skill_clean_install_and_stable_reinstall_do_not_rerun(self):
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Plan
+        engine = mock.MagicMock()
+        engine.layout = Layout(self.root)
+        engine._tracked = {}
+        engine.index.copies = {}
+        engine._collisions.return_value = set()
+        engine._placed_after_plan.return_value = set()
+        folder = {("claude", "m/new", "source"): self.root / "skill"}
+        engine._skill_folders.side_effect = [{}, folder, folder, folder]
+        engine._new_skill_files.return_value = []
+        with mock.patch("agent_kit_sync.engine.placement.adopt_placed", return_value=None), \
+                mock.patch("agent_kit_sync.engine.placement.update_git_hooks"):
+            Engine._write_copies(engine, Plan())
+            Engine._write_copies(engine, Plan())
+        self.assertEqual(engine._new_skill_files.call_count, 1)
+        self.assertFalse((self.state / "rerun").exists())
+
     def test_vault_repository_directory_move_is_conservative(self):
         payload = {"tool_name": "smart_relocate", "tool_input": {"sourcePath": str(self.root / "repo"), "destinationPath": str(self.root / "moved")}}
         self.assertEqual(self.run_write("kiro", payload), 1)
