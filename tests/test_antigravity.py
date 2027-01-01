@@ -656,12 +656,16 @@ class AntigravityRegistrationAndDispatchTests(unittest.TestCase):
                     self.assertEqual(json.loads(shell_res.stdout.decode("utf-8")), {"decision": "ask", "reason": "confirm ask"})
                 register.register(layout, machine, hooks)
 
-            # 5. PostToolUse write tool sets want_sync when calling dispatch.main in-process
+            # 5. PostToolUse syncs a managed write and skips an ordinary project edit.
             with mock.patch.object(dispatch, "detach") as mocked_detach, mock.patch.dict(os.environ, {"AGENT_KIT_SYNC_NO_BACKGROUND": "", "AGENT_KIT_SYNC_TEST": "0"}):
                 stdin = mock.MagicMock()
                 stdin.isatty.return_value = False
                 stdin.buffer.read.return_value = json.dumps({"conversationId": "c1", "toolCall": {"name": "edit_file", "args": {"Path": str(target)}}}).encode("utf-8")
                 stdout = mock.MagicMock()
+                with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout):
+                    dispatch.main(layout.root, layout.launcher, "antigravity", "post_tool_use")
+                mocked_detach.assert_not_called()
+                stdin.buffer.read.return_value = json.dumps({"conversationId": "c1", "toolCall": {"name": "edit_file", "args": {"Path": str(hook_script)}}}).encode("utf-8")
                 with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout):
                     dispatch.main(layout.root, layout.launcher, "antigravity", "post_tool_use")
                 mocked_detach.assert_called_once()

@@ -1,5 +1,12 @@
 # Lessons learned
 
+## Unrelated writes started background sync
+
+1. **What happened:** Ordinary project edits started a background sync and could request another run while a worker was already busy.
+2. **Root cause:** The post-write dispatcher treated every recognized write as relevant before the worker recorded pending work.
+3. **Prevention:** Classify every reported destination against managed paths before starting a worker. Include both sides of moves, new files under installed global skill roots, and ambiguous writes whose destinations cannot be established.
+4. **How to verify:** Run `RelevantWriteDispatchTests` in `tests/test_hooks.py` and check both idle and busy worker cases.
+
 ## 2027-01-01: Emit only non-colliding native Antigravity tool names in project mirrors
 
 1. **What happened:** Antigravity failed to construct executors for project-mirrored subagents with `tool name conflict: multiple tools resolved with name "read_file"`.

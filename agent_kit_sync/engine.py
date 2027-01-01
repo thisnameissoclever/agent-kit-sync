@@ -18,7 +18,7 @@ from .fsutil import WINDOWS, ChangedUnderneath, atomic_write, inside_without_lin
 from .model import ConfigError, ITEM_TABLES, SCOPED_TABLE, Inventory, Item, Machine, Module, load_inventory, load_local_modules, load_machine, load_module, module_applies
 from .paths import Layout, antigravity_plugin_dir, cursor_plugin_dir, default_app_home
 from .plan import Copy, Plan, Planner, SectionBlock, SettingWrite, INSTRUCTION_FILES, SETTINGS_FILES, change_is_code, is_code_path, item_templates, runtimes_available, values_for
-from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord
+from .state import Alerts, Held, Index, Journal, OwnMerge, RunRecord, request_rerun
 from .tree import CommitTree, Tree
 
 DELETION_GUARD = 3
@@ -375,6 +375,7 @@ class Engine:
         self._carry_unanswered: Set[str] = set()     # items whose edit waits because Git did not answer about it
         self._carried_fixed_source: Dict[str, Tuple[str, str, bytes]] = {}  # fixed-place copy_key: (item_key, source_rel, carried bytes)
         self._current_modules: List[Module] = []
+        self._collision_observations = {}
         self.restoring = False                  # uninstall: put back files the tool replaced
         self._own_only: Set[str] = set()       # items whose config repo version is only this machine's own work; see record_own_version
         self._carried_from: Dict[str, str] = {}  # items carried back this run: the version installed before the run
@@ -1042,9 +1043,7 @@ class Engine:
             for module, item in (cursor_rules if app == "cursor" else antigravity_rules).owners(folder):   # Kiro's files carry the same names and markers.
                 present.setdefault(f"{module}/{item}", set()).add(app)
 
-    def _new_skill_files(self, modules: Dict[str, Module]) -> List[LocalChange]:
-        """Files an agent added inside an installed skill folder."""
-        found: List[LocalChange] = []
+    def _skill_folders(self, modules: Dict[str, Module]) -> Dict[Tuple[str, str, str], Path]:
         folders: Dict[Tuple[str, str, str], Path] = {}
         for copy_key, entry in self.index.copies.items():
             if entry.get("kind") != "skill" or entry.get("project_root"):
@@ -1062,8 +1061,16 @@ class Engine:
             for _ in PurePosixPath(inner).parts:
                 root = root.parent
             folders[(entry["app"], entry["item_key"], base)] = root
+        return folders
+
+    def _new_skill_files(self, modules: Dict[str, Module], roots=None) -> List[LocalChange]:
+        """Files an agent added inside an installed skill folder."""
+        found: List[LocalChange] = []
+        folders = self._skill_folders(modules)
         indexed = {real(Path(entry["path"])) for entry in self.index.copies.values()}
         for (app, item_key, base), root in sorted(folders.items()):
+            if roots is not None and (app, item_key, real(root)) not in roots:
+                continue
             if self.frozen(item_key) or not root.is_dir():
                 continue
             module_name = item_key.split("/", 1)[0]
@@ -3428,7 +3435,7 @@ class Engine:
             for h in plan.hooks]
         # A mirror planned from an older version here (held or pinned) would undo what other computers push, so it waits.
         self._mirror_inputs = (plan, modules, effective, trees)
-        self._write_copies(plan, hooks)
+        self._write_copies(plan, hooks, effective)
         self._report_kiro_refusals(plan)
         self._write_sections(plan)
         self.index.save()
@@ -3582,7 +3589,7 @@ class Engine:
             if prefix == "kiro-refused" and key not in plan.refused and key.split("/", 1)[0] not in plan.failed:
                 self.alerts.close(alert["key"])
 
-    def _write_copies(self, plan: Plan, hooks: Optional[List[dict]] = None) -> None:
+    def _write_copies(self, plan: Plan, hooks: Optional[List[dict]] = None, modules=None) -> None:
         self._tracked.clear()   # A file may have been committed since this run last asked.
         self._refusals, self._checked = {}, set()
         noted = placement.adopt_placed(self)
@@ -3597,15 +3604,28 @@ class Engine:
             wanted[copy.key] = copy
         if not any(c.scoped and not self._inside_scoped_folder(c.path) for c in plan.copies):
             self.alerts.close("project-section-link")
+        skill_modules = {module.name: module for module in modules} if modules is not None else {}
+        old_roots = {(app, item, real(root)) for (app, item, _base), root in self._skill_folders(skill_modules).items()}
+        self._collision_observations = {}
         collisions = self._collisions(wanted)
         collided_fixed = {copy_key for copy_key, copy in wanted.items() if copy.fixed_place and f"{copy.app}|{copy.module}/{copy.item}" in collisions}
         for copy_key in list(wanted):
             if f"{wanted[copy_key].app}|{wanted[copy_key].module}/{wanted[copy_key].item}" in collisions:
                 del wanted[copy_key]
+        snapshots = {key: read_or_none(copy.path) for key, copy in wanted.items() if key in self._collision_observations}
+        changed_groups = {f"{wanted[key].app}|{wanted[key].module}/{wanted[key].item}" for key, data in snapshots.items()
+                          if (sha256(data) if data is not None else None) != self._collision_observations[key]}
+        if changed_groups:
+            request_rerun(self.layout)
+            wanted = {key: copy for key, copy in wanted.items() if f"{copy.app}|{copy.module}/{copy.item}" not in changed_groups}
+        deferred_groups = collisions | changed_groups
+        deferred_keys = {key for key, entry in self.index.copies.items()
+                         if f"{entry['app']}|{entry['item_key']}" in deferred_groups}
         self._follow_moved_checkouts(wanted)
         seen_targets: Dict[Path, str] = {}
         journal = []
         checked: Dict[str, Optional[str]] = {}   # copy key: the hash of the file when it was checked
+        adopted_checks = []
         rebased = False
         for copy in wanted.values():
             target = real(copy.path)
@@ -3618,7 +3638,7 @@ class Engine:
                 continue
             if copy.project_root and self._project_copy_settled(copy, entry):
                 continue
-            current = read_or_none(copy.path)
+            current = snapshots[copy.key] if copy.key in snapshots else read_or_none(copy.path)
             expected = entry["hash"] if entry else None
             if copy.key in self.carried:
                 expected = self.carried[copy.key]
@@ -3646,6 +3666,8 @@ class Engine:
             if current is None and not copy.scoped and not copy.project_root and self._deleted_since_found(copy.key, entry, target, f"{copy.module}/{copy.item}", copy.data, self.index.rendered(copy.key)):
                 continue  # Deleted since this run found it; the next run carries the deletion.
             if current == copy.data:
+                if entry is None:
+                    adopted_checks.append((copy.path, sha256(current)))
                 if copy.fixed_place:
                     self.alerts.close(f"fixed-place:{copy.key}")
                 if entry is None and copy.key not in self.carried and not copy.scoped and not copy.project_root:
@@ -3671,6 +3693,7 @@ class Engine:
             entry = self.index.copies.get(copy.key)
             current = read_or_none(copy.path)
             if (sha256(current) if current is not None else None) != checked[copy.key]:
+                request_rerun(self.layout)
                 continue  # Changed since it was checked; the next run sees the change.
             backup = None if copy.project_root or copy.key in self.carried else self._backup_unmanaged(copy, current, entry)
             try:
@@ -3678,6 +3701,7 @@ class Engine:
             except ChangedUnderneath:
                 if backup is not None:
                     backup.unlink()  # Nothing was replaced, so there is nothing to put back.
+                request_rerun(self.layout)
                 continue
             self.record.file(real(copy.path), current, kind="project-skill" if copy.project_root else "copy")
             if copy.fixed_place:
@@ -3690,15 +3714,23 @@ class Engine:
             # here, so a saved index never names a missing hook.
             self.index.hooks = [h for h in hooks if Path(h["path"]).is_file()]
         self.index.save()
+        for path, expected_hash in adopted_checks:
+            current = read_or_none(path)
+            if current is None or sha256(current) != expected_hash:
+                request_rerun(self.layout)
+                break
         self.journal.finish()
+        new_roots = {(app, item, real(root)) for (app, item, _base), root in self._skill_folders(skill_modules).items()} - old_roots
+        if new_roots and self._new_skill_files(skill_modules, new_roots):
+            request_rerun(self.layout)
         self._listed: Dict[str, Optional[set]] = {}
-        kept = set(wanted) | self._placed_after_plan(noted, wanted)
+        kept = set(wanted) | deferred_keys | self._placed_after_plan(noted, wanted)
         self._drop_removed_worktrees(kept)
         self._remove_stale(kept, plan)
         self._raise_project_alerts(plan)
         self._record_ignore_checks()
-        placement.update_git_hooks(self, set(wanted), set(plan.failed))
-        self._close_retired_fixed_place_alerts(set(wanted), collided_fixed)
+        placement.update_git_hooks(self, set(wanted) | deferred_keys, set(plan.failed))
+        self._close_retired_fixed_place_alerts(set(wanted) | deferred_keys, collided_fixed)
         self._sweep_scoped_orphans(plan)
 
     def _refuse_project(self, item_key: str, root: Path, main: Optional[Path], path: Path, message: str, *, cause: str = "") -> None:
@@ -4100,6 +4132,7 @@ class Engine:
             if copy.key in self.index.copies or copy.key in self.carried or group in self.replace_existing or approved or (copy.app == "kit" and not copy.fixed_place) or copy.scoped:
                 continue
             current = read_or_none(copy.path)
+            self._collision_observations[copy.key] = sha256(current) if current is not None else None
             not_a_file = copy.fixed_place and current is None and os.path.lexists(copy.path)  # A folder, or a link to nothing, in the file's place.
             if not_a_file or (current is not None and current != copy.data):
                 found.add(group)
