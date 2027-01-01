@@ -236,6 +236,18 @@ class RenderingTests(unittest.TestCase):
                 self.assertEqual(round_tripped.unknown, ())
                 self.assertTrue(round_tripped.tools)
 
+    def test_antigravity_empty_tool_list_reports_missing_names_vs_limits(self):
+        with self.assertRaisesRegex(mirrors.Unrenderable, "none of its tools has an Antigravity name"):
+            mirrors.TARGETS["antigravity"].copy(mirrors.parse_agent(agent(tools="TodoWrite").encode("utf-8")))
+        for extra, tool_set in (
+            ("disallowedTools: Glob\n", "Read, Grep"),
+            ("disallowedTools: WebFetch\n", "WebSearch"),
+            ("permissionMode: plan\n", "Edit, Bash"),
+        ):
+            with self.subTest(extra=extra.strip(), tools=tool_set):
+                with self.assertRaisesRegex(mirrors.Unrenderable, "its limits leave no Antigravity tool"):
+                    mirrors.TARGETS["antigravity"].copy(mirrors.parse_agent(agent(extra, tools=tool_set).encode("utf-8")))
+
 
 class VersionUpgradeTests(HardCase):
     def test_version_1_manifest_upgrades_to_version_2_without_releasing_copies(self):

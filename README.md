@@ -314,7 +314,7 @@ Skills are read the same way, from the `SKILL.md` header. `name`, `description`,
 
 Cursor also reads `.claude/agents` and `.codex/agents`. When it relies on a file there that it would have got no copy of, `status` says so.
 
-Codex and Cursor cannot take away web access, MCP tools, or starting other agents, so a read-only or shell-only `tools` list does not remove those there. A source that holds a `{{kit}}` placeholder is not copied, because its value differs between computers. A skill that holds a symbolic link, a submodule, a Git LFS file, or a file over 1 MB is not copied, and `status` says why.
+Codex and Cursor cannot take away web access, MCP tools, or starting other agents, so a read-only or shell-only `tools` list does not remove those there. Antigravity shares `read_file` across `Read`, `Grep`, and `Glob`, and `search_web` across `WebFetch` and `WebSearch`, so allowing one of those source tools grants the shared Antigravity tool, while disallowing any of them removes it. A source that holds a `{{kit}}` placeholder is not copied, because its value differs between computers. A skill that holds a symbolic link, a submodule, a Git LFS file, or a file over 1 MB is not copied, and `status` says why.
 
 ### Starting a repository
 

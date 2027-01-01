@@ -398,6 +398,14 @@ def _antigravity_copy(agent: Agent) -> str:
         raise Unrenderable("it disallows every tool")
     if agent.read_only:
         refused |= {"Bash", "Edit", "Write"}
+    mapped = [
+        name
+        for tool in wanted
+        for base in ["Edit" if tool == "MultiEdit" else tool]
+        for name in ANTIGRAVITY_TOOLS.get(base, ())
+    ]
+    if not mapped:
+        raise Unrenderable("none of its tools has an Antigravity name")
     refused_names = {name for tool in refused for name in ANTIGRAVITY_TOOLS.get(tool, ())}
     names = [
         name
@@ -409,7 +417,7 @@ def _antigravity_copy(agent: Agent) -> str:
     ]
     names = list(dict.fromkeys(names))
     if not names:
-        raise Unrenderable("none of its tools has an Antigravity name")
+        raise Unrenderable("its limits leave no Antigravity tool")
     extra = ["antigravity.subagent: true", "antigravity.mainAgent: false", f"antigravity.tools: [{', '.join(names)}]"]
     return render.render_agent_md(_canonical(agent, extra), "antigravity", _no_values()).text
 
