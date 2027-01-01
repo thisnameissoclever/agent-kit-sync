@@ -388,6 +388,123 @@ def copies_changed(index: dict) -> bool:
     return False
 
 
+def _write_paths(calling: str, raw: dict, payload: dict):
+    """Return all known destinations, or None when the write cannot be classified safely."""
+    import re
+    name = raw.get("tool_name") if calling == "kiro" else payload.get("tool_name")
+    args = raw.get("tool_input") if calling == "kiro" else payload.get("tool_input")
+    if calling == "codex" and name == "apply_patch":
+        patch = args if isinstance(args, str) else next((args[k] for k in ("patch", "input") if isinstance(args, dict) and isinstance(args.get(k), str)), None)
+        if not patch or not patch.strip().startswith("*** Begin Patch") or not patch.strip().endswith("*** End Patch"):
+            return None
+        paths = []
+        for line in patch.splitlines():
+            match = re.match(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", line)
+            if match:
+                if match.group(1).startswith(('"', "'")):
+                    return None
+                paths.append(match.group(1))
+            elif line.startswith("*** ") and line not in ("*** Begin Patch", "*** End Patch", "*** End of File"):
+                return None
+        return paths or None
+    if not isinstance(args, dict):
+        return None
+    if calling == "kiro" and name == "semantic_rename":
+        return None  # A symbol rename can edit files beyond the supplied location.
+    if calling == "kiro" and name == "smart_relocate":
+        fields = ("sourcePath", "destinationPath")
+        return [args[k] for k in fields] if all(isinstance(args.get(k), str) and args[k] for k in fields) else None
+    fields = ("file_path", "path", "notebook_path", "targetFile", "TargetFile", "Path")
+    paths = [args[k] for k in fields if k in args]
+    return paths if paths and all(isinstance(p, str) and p for p in paths) else None
+
+
+def _sync_write_relevant(layout_root: str, index: dict, calling: str, raw: dict, payload: dict, translation_ok: bool) -> bool:
+    """Skip only writes whose complete path set is known and outside managed destinations."""
+    if not translation_ok or not isinstance(index, dict) or not isinstance(index.get("copies"), dict):
+        return True
+    paths = _write_paths(calling, raw, payload)
+    if paths is None:
+        return True
+    cwd = payload.get("cwd")
+    if any(not os.path.isabs(os.path.expanduser(p)) for p in paths) and (not isinstance(cwd, str) or not os.path.isabs(cwd)):
+        return True
+
+    normalized = {}
+
+    def normal(path):
+        if path not in normalized:
+            normalized[path] = os.path.normcase(os.path.realpath(os.path.abspath(os.path.expanduser(path))))
+        return normalized[path]
+
+    def within(path, root):
+        try:
+            return os.path.commonpath((path, root)) == root
+        except ValueError:
+            return False
+
+    targets = [normal(os.path.expanduser(p) if os.path.isabs(os.path.expanduser(p)) else os.path.join(cwd, p)) for p in paths]
+    config = normal(os.path.join(layout_root, "config"))
+    if any(within(p, config) for p in targets):
+        return True
+    for collection in ("copies", "blocks", "settings", "mcp"):
+        entries = index.get(collection, {})
+        if not isinstance(entries, dict):
+            return True
+        for entry in entries.values():
+            if not isinstance(entry, dict):
+                return True
+            path = entry.get("path")
+            if path and isinstance(path, str) and any(within(normal(path), p) for p in targets):
+                return True
+    # A new skill file has no index entry. Its installed root is derived from the
+    # module's declared source directory and the relative path recorded for a copy.
+    from pathlib import Path, PurePosixPath
+    from . import toml
+    manifests = {}
+    for entry in index["copies"].values():
+        if entry.get("kind") != "skill" or entry.get("project_root"):
+            continue
+        key, source, dest = entry.get("item_key"), entry.get("source_rel"), entry.get("path")
+        if not all(isinstance(v, str) and v for v in (key, source, dest)) or "/" not in key:
+            return True
+        module, item = key.split("/", 1)
+        manifest = (str(Path(__file__).resolve().parent.parent / "kit" / "module.toml") if module == "agent-kit-sync" and entry.get("local")
+                    else os.path.join(layout_root, "local" if entry.get("local") else "config", "modules", module, "module.toml"))
+        if manifest not in manifests:
+            try:
+                manifests[manifest] = toml.load_file(manifest)
+            except (OSError, ValueError, UnicodeError):
+                manifests[manifest] = None
+        data = manifests[manifest]
+        definition = next((s for s in data.get("skills", []) if isinstance(s, dict) and s.get("name") == item), None) if isinstance(data, dict) else None
+        if not definition or not isinstance(definition.get("dir"), str):
+            return True
+        try:
+            relative = PurePosixPath(source).relative_to(PurePosixPath(definition["dir"].rstrip("/")))
+        except ValueError:
+            return True
+        root = Path(dest)
+        for _ in relative.parts:
+            root = root.parent
+        if any(within(p, normal(str(root))) for p in targets):
+            return True
+    vault = index.get("vault", {})
+    if not isinstance(vault, dict):
+        return True
+    for entry in vault.values():
+        if not isinstance(entry, dict) or not isinstance(entry.get("target"), str):
+            return True
+        target = entry["target"].replace("/", os.sep)
+        if entry.get("repository"):
+            # A repository destination may not be resolvable in the fast hook.
+            if any(p == normal(target) or p.endswith(os.sep + os.path.normcase(target)) for p in targets):
+                return True
+        elif normal(os.path.join(layout_root, "local", "secrets", target)) in targets:
+            return True
+    return False
+
+
 def _seen_path(state: str, session: str) -> str:
     return os.path.join(state, "seen", session.replace("/", "_").replace("\\", "_")[:120] + ".json")
 
@@ -728,7 +845,10 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
     if event == "post_tool_use":
         tool_name = str(payload.get("tool_name", ""))
         if tool_name in WRITE_TOOLS.get(app, []) or (calling == "antigravity" and tool_name in WRITE_TOOLS["claude"]) or (calling == "kiro" and raw_payload.get("tool_name") in WRITE_TOOLS["kiro"]):
-            want_sync = True
+            try:
+                want_sync = _sync_write_relevant(layout_root, index, calling, raw_payload, payload, translation_ok)
+            except (OSError, ValueError, TypeError):
+                want_sync = True  # An unclassifiable write still needs sync.
     if event == "stop" and copies_changed(index):
         want_sync = True
     if want_sync and not os.environ.get("AGENT_KIT_SYNC_NO_BACKGROUND") and os.environ.get("AGENT_KIT_SYNC_TEST") != "1":

@@ -488,6 +488,116 @@ class ExclusionDispatchTests(unittest.TestCase):
         self.assertEqual(self.selected("claude", "stop", {}), ["excluded", "legacy"])
 
 
+class RelevantWriteDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir()
+        self.skill = self.root / "installed" / "skills" / "alpha"
+        self.managed = self.skill / "SKILL.md"
+        manifest = self.root / "config" / "modules" / "example" / "module.toml"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text('[[skills]]\nname = "alpha"\ndir = "custom/alpha"\n', encoding="utf-8")
+        self.index = {"copies": {"one": {"kind": "skill", "item_key": "example/alpha", "source_rel": "custom/alpha/SKILL.md", "path": str(self.managed)}},
+                      "blocks": {"x": {"path": str(self.root / "AGENTS.md")}},
+                      "settings": {"x": {"path": str(self.root / "settings.json")}},
+                      "mcp": {"x": {"path": str(self.root / "mcp.json")}},
+                      "vault": {"x": {"target": ".env", "repository": "owner/repo"}}}
+        (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+
+    def run_write(self, app, payload, busy=False):
+        from agent_kit_sync import background
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode()), encoding="utf-8")
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.object(background, "start", return_value=not busy) as start, \
+                mock.patch.dict(os.environ, {"AGENT_KIT_SYNC_TEST": "0"}, clear=False):
+            os.environ.pop("AGENT_KIT_SYNC_NO_BACKGROUND", None)
+            dispatch.main(self.root, "launcher", app, "post_tool_use")
+        return start.call_count
+
+    def test_idle_and_busy_launch_only_for_relevant_writes(self):
+        for busy in (False, True):
+            for path, expected in ((self.root / "project" / "app.py", 0), (self.managed, 1),
+                                   (self.root / "settings.json", 1), (self.root / "mcp.json", 1),
+                                   (self.root / "AGENTS.md", 1), (self.root / "config" / "new", 1),
+                                   (self.skill / "scripts" / "new.py", 1), (self.root / "repo" / ".env", 1)):
+                with self.subTest(busy=busy, path=path):
+                    self.assertEqual(self.run_write("claude", {"tool_name": "Edit", "tool_input": {"file_path": str(path)}}, busy), expected)
+
+    def test_patch_moves_relative_deletions_and_ambiguity(self):
+        cwd = str(self.root)
+        cases = [("*** Begin Patch\n*** Delete File: project/old\n*** End Patch", 0),
+                 ("*** Begin Patch\n*** Update File: project/old\n*** Move to: AGENTS.md\n*** End Patch", 1),
+                 ("*** Begin Patch\n*** Add File: project/a\n*** Delete File: AGENTS.md\n*** End Patch", 1),
+                 ("unrecognized", 1)]
+        for patch, expected in cases:
+            with self.subTest(patch=patch):
+                self.assertEqual(self.run_write("codex", {"tool_name": "apply_patch", "tool_input": {"input": patch}, "cwd": cwd}), expected)
+        self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"path": "file"}}), 1)
+        self.assertEqual(self.run_write("kiro", {"tool_name": "smart_relocate", "tool_input": {"sourcePath": str(self.managed), "destinationPath": str(self.root / "elsewhere")}}), 1)
+        self.assertEqual(self.run_write("kiro", {"tool_name": "delete_file", "tool_input": {"targetFile": str(self.root / "project" / "x")}}), 0)
+
+    def test_cursor_and_antigravity_wrappers(self):
+        cursor = {"cursor_version": "1", "tool_name": "Write", "tool_input": {"path": str(self.managed), "content": "x"}}
+        self.assertEqual(self.run_write("claude", cursor), 1)
+        anti = {"toolCall": {"name": "write_to_file", "args": {"TargetFile": str(self.root / "project" / "x"), "CodeContent": "x"}}}
+        self.assertEqual(self.run_write("antigravity", anti), 0)
+
+    def test_builtin_skill_and_missing_definition(self):
+        self.index["copies"] = {"builtin": {"kind": "skill", "local": True, "item_key": "agent-kit-sync/agent-kit-sync-add",
+                                             "source_rel": "skills/agent-kit-sync-add/SKILL.md", "path": str(self.managed)}}
+        (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+        self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": str(self.root / "project" / "x")}}), 0)
+        self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": str(self.skill / "new.py")}}), 1)
+        self.index["copies"]["builtin"]["item_key"] = "missing/skill"
+        (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+        self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": str(self.root / "project" / "x")}}), 1)
+
+    def test_local_skill_nested_copy_uses_declared_root(self):
+        local_manifest = self.root / "local" / "modules" / "private" / "module.toml"
+        local_manifest.parent.mkdir(parents=True)
+        local_manifest.write_text('[[skills]]\nname = "alpha"\ndir = "sources/custom"\n', encoding="utf-8")
+        self.index["copies"] = {"nested": {"kind": "skill", "local": True, "item_key": "private/alpha",
+                                            "source_rel": "sources/custom/scripts/old.py", "path": str(self.skill / "scripts" / "old.py")}}
+        (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+        for path, expected in ((self.skill / "new.py", 1), (self.skill.parent / "other" / "new.py", 0)):
+            with self.subTest(path=path):
+                self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": str(path)}}), expected)
+
+    def test_one_manifest_read_per_module(self):
+        from agent_kit_sync import toml
+        self.index["copies"]["two"] = dict(self.index["copies"]["one"], source_rel="custom/alpha/scripts/old.py", path=str(self.skill / "scripts" / "old.py"))
+        (self.state / "index.json").write_text(json.dumps(self.index), encoding="utf-8")
+        with mock.patch.object(toml, "load_file", wraps=toml.load_file) as load:
+            self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": str(self.root / "project" / "x")}}), 0)
+            self.assertEqual(load.call_count, 1)
+
+    def test_failed_classification_preserves_sync(self):
+        with mock.patch.object(dispatch, "_sync_write_relevant", side_effect=ValueError("bad path")):
+            self.assertEqual(self.run_write("claude", {"tool_name": "Write", "tool_input": {"file_path": "bad"}}), 1)
+
+    def test_worker_records_only_relevant_events_when_idle_or_busy(self):
+        from agent_kit_sync import background, state
+        for busy in (False, True):
+            for path, expected in ((self.managed, 1), (self.root / "project" / "file.py", 0)):
+                stdin = io.TextIOWrapper(io.BytesIO(json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(path)}}).encode()), encoding="utf-8")
+                stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+                lease = None if busy else mock.MagicMock()
+                with self.subTest(busy=busy, path=path), \
+                        mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                        mock.patch.object(state, "request_rerun") as rerun, \
+                        mock.patch.object(background, "reserve", return_value=lease), \
+                        mock.patch.object(background.processes, "popen") as popen, \
+                        mock.patch.dict(os.environ, {"AGENT_KIT_SYNC_TEST": "0"}, clear=False):
+                    os.environ.pop("AGENT_KIT_SYNC_NO_BACKGROUND", None)
+                    dispatch.main(self.root, "launcher", "claude", "post_tool_use")
+                    self.assertEqual(rerun.call_count, expected)
+                    self.assertEqual(popen.call_count, expected if not busy else 0)
+
+
 class DispatchUnitTests(unittest.TestCase):
     def test_matcher_and_tool_kinds(self):
         self.assertEqual(dispatch.tool_kind("claude", "Bash"), "shell")
