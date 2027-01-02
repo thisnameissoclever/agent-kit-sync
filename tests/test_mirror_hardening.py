@@ -1726,6 +1726,34 @@ class RefusalAutoRetryTests(HardCase):
         for field in ("blocked", "blocked_base", "refusal_retry"):
             self.assertNotIn(field, state)
 
+    def test_refusal_retry_clears_on_problem_and_not_started_and_records_alert_metadata(self):
+        machine, repo = self.setup_mirror()
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            self.sync(machine)
+        self.assertIn("refusal_retry", self.state(machine))
+        self.publish({"README.md": "Advance for problem.\n"}, "advance problem")
+        with mock.patch.object(mirrors, "read_branch", return_value=mirrors.Result(problem="broken")):
+            engine, _report = self.sync(machine)
+        state = self.state(machine)
+        self.assertNotIn("refusal_retry", state)
+        problem_alert = next(a for a in engine.alerts.open() if a["key"] == f"mirror:{KEY}")
+        self.assertEqual(problem_alert["repository"], KEY)
+        self.assertEqual(problem_alert["root"], str(repo))
+
+        self.publish({".claude/agents/reviewer.md": agent(extra="model: sonnet\n")}, "source change for refusal")
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            self.sync(machine)
+        self.assertIn("refusal_retry", self.state(machine))
+        self.publish({"README.md": "Advance for not started.\n"}, "advance not started")
+        mirrors.change_state(machine.layout, lambda s: s[KEY].pop("start", None))
+        with mock.patch.object(mirrors, "read_branch", return_value=mirrors.Result(changes={"x": ("100644", "", b"data")}, started=False)):
+            engine, _report = self.sync(machine)
+        state = self.state(machine)
+        self.assertNotIn("refusal_retry", state)
+        start_alert = next(a for a in engine.alerts.open() if a["key"] == f"mirror-start:{KEY}")
+        self.assertEqual(start_alert["repository"], KEY)
+        self.assertEqual(start_alert["root"], str(repo))
+
 
 if __name__ == "__main__":
     unittest.main()

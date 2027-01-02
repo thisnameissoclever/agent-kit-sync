@@ -399,7 +399,7 @@ def new_id() -> str:
 
 
 class Alerts:
-    """Problems the user must see. Each session is shown each alert once.
+    """Problems the user must see. A session is shown each alert at most once, and alert_scope decides which sessions see it.
 
     An alert raised with `waiting=True` only reports a change that waits for the user's decision.
     It shows in `status` and `held`, but no notification, session line, or agent context carries it."""

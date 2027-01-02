@@ -1489,6 +1489,17 @@ class AlertScopeDispatchTests(unittest.TestCase):
         kept_no_db = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-default"}, {"session_id": "codex-default"}, {"T3CODE_HOME": str(t3_home), "T3CODE_STATE_DB": ""})
         self.assertEqual([a["id"] for a in kept_no_db], ["g1", "m1"])
 
+        # Default home fallback (~/.t3/userdata/statev2.sqlite) is used when neither T3CODE_STATE_DB nor T3CODE_HOME is set.
+        fake_home = self.root / "fake-home"
+        home_db = fake_home / ".t3" / "userdata" / "statev2.sqlite"
+        home_db.parent.mkdir(parents=True)
+        shutil.copyfile(seeded_db, home_db)
+        with mock.patch.object(alert_scope.Path, "home", return_value=fake_home):
+            self.assertEqual(
+                alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-default"}, {"session_id": "codex-default"}, {}),
+                [],
+            )
+
         # Corrupt SQLite database falls back cleanly without crashing and keeps alerts.
         corrupt_db = self.root / "corrupt.sqlite"
         corrupt_db.write_text("not a sqlite database", encoding="utf-8")
@@ -1550,9 +1561,18 @@ class AlertScopeDispatchTests(unittest.TestCase):
         plain = self.root / "plain-dir"
         plain.mkdir()
         origin_only = self._init_repo(self.root / "elsewhere" / "origin-match", "git@github.com:org/mobile-app.git")
-        scope_only = self._init_repo(self.root / "projects" / "scope-repo", "https://github.com/org/scope-repo.git")
+        scope_only = self._init_repo(self.root / "projects" / "scope-repo")
+        scope_only_wt = self._init_worktree(scope_only, self.root / "worktrees" / "scope-wt")
+        mirrors_only = self._init_repo(self.root / "projects" / "mirrors-only")
+        mirrors_only_wt = self._init_worktree(mirrors_only, self.root / "worktrees" / "mirrors-only-wt")
         other_scope = self._init_repo(self.root / "projects" / "other-scope", "https://github.com/other-org/dup-repo.git")
-        (self.state / "mirrors.json").write_text(json.dumps({"org/mobile-app": {"root": str(mobile)}}), encoding="utf-8")
+        (self.state / "mirrors.json").write_text(
+            json.dumps({
+                "org/mobile-app": {"root": str(mobile)},
+                "org/mirrors-only": {"root": str(mirrors_only)},
+            }),
+            encoding="utf-8",
+        )
         index = {
             "hooks": [],
             "copies": {},
@@ -1577,8 +1597,10 @@ class AlertScopeDispatchTests(unittest.TestCase):
             {"id": "m8", "key": "custom-with-meta", "repository": "org/mobile-app", "root": str(mobile), "message": "meta"},
             {"id": "m9", "key": "mirror:org/scope-repo", "message": "scope"},
             {"id": "m10", "key": "mirror:org/dup-repo", "message": "dup"},
+            {"id": "m11", "key": "mirror:org/mirrors-only", "message": "mirrors-only"},
         ]
-        # Only m0..m8 match mobile; m9 matches scope_repo; m10 belongs to a different owner than other_scope.
+        # Only m0..m8 match mobile; m9 matches scope_only via scope.projects; m10 belongs to a different owner than other_scope;
+        # m11 matches mirrors_only via mirrors.json.
         global_keys = (
             "config", "register", "register-kiro", "tests:m/h", "tool-update", "vault-passphrase",
             "vault-unsafe:m/v", "codex-approval", "new-apps", "history", "unfinished-merge", "kept:x",
@@ -1608,11 +1630,19 @@ class AlertScopeDispatchTests(unittest.TestCase):
             kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(origin_only)}, {})]
             self.assertEqual(kept, ["m0", "m1", "m2", "m3", "m4", "m8"] + global_ids)
 
-            # Scope.projects match without mirrors.json entry, while a same-named project under another owner is skipped.
-            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(scope_only)}, {})]
-            self.assertEqual(kept, ["m9"] + global_ids)
+            # Scope.projects match without origin URL or mirrors.json entry, while a same-named project under another owner is skipped.
+            for folder in (scope_only, scope_only_wt):
+                with self.subTest(scope_only=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, ["m9"] + global_ids)
             kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(other_scope)}, {})]
             self.assertEqual(kept, global_ids)
+
+            # Mirrors.json match without origin URL or scope.projects entry.
+            for folder in (mirrors_only, mirrors_only_wt):
+                with self.subTest(mirrors_only=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, ["m11"] + global_ids)
 
             # CLAUDE_PROJECT_DIR scopes Claude sessions when cwd is absent.
             kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {}, {"CLAUDE_PROJECT_DIR": str(mobile)})]

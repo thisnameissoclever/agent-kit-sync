@@ -880,7 +880,7 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
         env = dict(os.environ)
         env["AGENT_KIT_SYNC_APP"] = calling
         results = [run_one(h, app, event, raw, payload, env) for h in hooks]
-    # Alerts: one line to the user and one to the agent, once per session.
+    # Alerts: one line to the user and one to the agent, at most once per eligible session.
     session = str(payload.get("session_id") or "")
     fresh = []
     # Cursor shows nothing on stop; Antigravity surfaces messages via injectSteps on session_start and user_prompt.
