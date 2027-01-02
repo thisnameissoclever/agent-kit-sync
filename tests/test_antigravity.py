@@ -532,8 +532,8 @@ class AntigravityRegistrationAndDispatchTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_KIT_SYNC", "ANTIGRAVITY_"))}
-            env.update({"HOME": str(home), "USERPROFILE": str(home), "AGENT_KIT_SYNC_NO_BACKGROUND": "1", "AGENT_KIT_SYNC_TEST": "1"})
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("AGENT_KIT_SYNC", "ANTIGRAVITY_", "T3CODE_")) and k != "CLAUDE_PROJECT_DIR"}
+            env.update({"HOME": str(home), "USERPROFILE": str(home), "T3CODE_HOME": str(home / ".t3"), "AGENT_KIT_SYNC_NO_BACKGROUND": "1", "AGENT_KIT_SYNC_TEST": "1"})
 
             # 1. Blocked UserPromptSubmit preserves open alerts in injectSteps AND does not suppress re-submission
             alerts = Alerts(layout)

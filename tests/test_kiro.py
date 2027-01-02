@@ -1148,7 +1148,9 @@ class DispatchTests(unittest.TestCase):
 
     def call(self, event: str, **payload):
         with as_home(self.home):
-            env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1", AGENT_KIT_SYNC_TEST="1")
+            env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1", AGENT_KIT_SYNC_TEST="1", T3CODE_HOME=str(self.home / ".t3"))
+            for var in ("T3CODE_THREAD_ID", "T3CODE_STATE_DB", "CLAUDE_PROJECT_DIR"):
+                env.pop(var, None)
         payload = {"hook_event_name": dispatch.APP_EVENTS["kiro"][event], "session_id": "s1", "cwd": str(self.home), **payload}
         result = processes.run([sys.executable, "-I", "-S", str(self.layout.launcher), "hook", "kiro", event],
                                input=json.dumps(payload).encode("utf-8"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30, env=env)

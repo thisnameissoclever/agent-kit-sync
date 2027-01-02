@@ -1,5 +1,12 @@
 # Lessons learned
 
+## 2027-01-01: Auto-retry refused mirror pushes on primary advance and scope in-session alerts
+
+1. **What happened:** A refused mirror push stayed blocked even after fixes merged to the primary branch until someone ran `agent-kit-sync repair`, and the open mirror alert appeared inside unrelated repositories and delegated review subagents.
+2. **Root cause:** `mirrors._one()` returned early whenever the watched-folder fingerprint matched, without checking whether `origin/<primary>` had moved past the commit where the push failed. `dispatch._run()` delivered every unseen non-waiting alert on every alert-delivering event and session without checking whether the session was a subagent, a delegated child thread, or an unrelated repository.
+3. **Prevention:** Record `blocked_base` and `refusal_retry` on refused mirror pushes so a branch advance retries automatically with bounded exponential backoff (immediate on the first advance, then `FIRST_DELAY` up to `MAX_DELAY` on repeated refusals for the same watched folders), keep zero retries while the branch has not moved (except one automatic retry after upgrade for legacy push refusals that lack `blocked_base`), and leave `unhooked` local hook mapping refusals without `blocked_base`. Filter in-session alerts in `agent_kit_sync/alert_scope.py` using file-only Git identification and read-only T3 Code database lookup parity for Codex, Cursor, and cross-machine `mcp:launch:` threads: suppress all in-session alerts for delegated child threads and native subagent calls that Claude Code or Codex marks as subagents (Cursor documents subagent fields only on its subagent start and stop events, so a Cursor subagent's tool calls can still receive them, and suppression is not verified for Antigravity or Kiro native subagents), scope repository-specific alerts to matching repositories plus `agent-kit-sync` itself and non-repository main sessions, leave suppressed alerts out of `seen`, and keep desktop notifications and `agent-kit-sync status` global.
+4. **How to verify:** Run `python -m agent_kit_sync.selftest` and `python -m unittest discover -s tests` from the repository root, checking `RefusalAutoRetryTests` in `tests/test_mirror_hardening.py`, `test_a_refusing_pre_push_hook_is_obeyed_until_repair` in `tests/test_project_mirrors.py`, and `AlertScopeDispatchTests` in `tests/test_hooks.py`.
+
 ## Find and run Bash the same way
 
 1. **What happened:** A Windows sync skipped modules requiring Bash when Git Bash was installed outside PATH, potentially removing their installed skills.

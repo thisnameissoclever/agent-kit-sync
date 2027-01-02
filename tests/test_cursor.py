@@ -307,8 +307,9 @@ class DispatcherTests(unittest.TestCase):
             "import sys; sys.path.insert(0, sys.argv[1]); from agent_kit_sync.dispatch import main; "
             "sys.exit(main(sys.argv[2], sys.argv[3], 'claude', sys.argv[4]))"
         )
-        env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1")
-        env.pop("AGENT_KIT_SYNC_APP", None)
+        env = dict(os.environ, AGENT_KIT_SYNC_NO_BACKGROUND="1", T3CODE_HOME=str(self.tmp / ".t3"))
+        for var in ("AGENT_KIT_SYNC_APP", "T3CODE_THREAD_ID", "T3CODE_STATE_DB", "CLAUDE_PROJECT_DIR"):
+            env.pop(var, None)
         result = processes.run([sys.executable, "-I", "-S", "-c", code, str(ROOT), str(self.kit), str(self.kit / "launcher.py"), event],
                                 input=json.dumps(payload).encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, timeout=60)
         return result.returncode, json.loads(result.stdout or b"null")

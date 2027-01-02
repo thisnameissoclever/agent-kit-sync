@@ -880,7 +880,7 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
         env = dict(os.environ)
         env["AGENT_KIT_SYNC_APP"] = calling
         results = [run_one(h, app, event, raw, payload, env) for h in hooks]
-    # Alerts: one line to the user and one to the agent, once per session.
+    # Alerts: one line to the user and one to the agent, at most once per eligible session.
     session = str(payload.get("session_id") or "")
     fresh = []
     # Cursor shows nothing on stop; Antigravity surfaces messages via injectSteps on session_start and user_prompt.
@@ -891,6 +891,9 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
         deliver_alerts = event in ("session_start", "user_prompt")   # The events whose output reaches the session.
     if session and deliver_alerts:
         fresh = unseen_alerts(state, session)
+        if fresh:
+            from . import alert_scope
+            fresh = alert_scope.filter_for_session(fresh, layout_root, index, event, calling, raw_payload, payload, os.environ)
     cursor_ask_is_deny = calling == "cursor" or (app == "claude" and os.path.isdir(os.path.join(os.path.expanduser("~"), ".cursor")))
     scoped = ""
     scoped_first = False

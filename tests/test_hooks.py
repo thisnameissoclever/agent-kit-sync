@@ -1043,11 +1043,11 @@ class InstalledToolTests(TwoMachines):
 
     def cli(self, *args, stdin=b"", extra_env=None):
         env = dict(os.environ)
-        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGENT_KIT_SYNC_HOME"):
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGENT_KIT_SYNC_HOME", "T3CODE_THREAD_ID", "T3CODE_STATE_DB", "T3CODE_HOME", "CLAUDE_PROJECT_DIR"):
             env.pop(name, None)
         # Keep Git on the path but hide the user's own claude and codex programs.
         git_dir = os.path.dirname(shutil.which("git") or "/usr/bin/git")
-        env.update({"HOME": str(self.a.home), "USERPROFILE": str(self.a.home), "AGENT_KIT_SYNC_NO_BACKGROUND": "1", "PATH": os.pathsep.join([git_dir, os.path.dirname(sys.executable)])})
+        env.update({"HOME": str(self.a.home), "USERPROFILE": str(self.a.home), "T3CODE_HOME": str(self.a.home / ".t3"), "AGENT_KIT_SYNC_NO_BACKGROUND": "1", "PATH": os.pathsep.join([git_dir, os.path.dirname(sys.executable)])})
         env.update(extra_env or {})
         launcher = self.a.layout.launcher
         cmd = [sys.executable, "-I", "-S", str(launcher)] if launcher.exists() else [sys.executable, "-I", "-S", str(ROOT / "bootstrap.py")]
@@ -1336,6 +1336,582 @@ class InstalledToolTests(TwoMachines):
             self.cli("hook", "claude", "pre_tool_use", stdin=payload)
             times.append(time.perf_counter() - started)
         sys.stderr.write(f"\nempty dispatcher path: median {sorted(times)[2] * 1000:.0f} ms\n")
+
+
+class AlertScopeDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="aks-alert-scope-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.layout = self.root / "kit"
+        self.state = self.layout / "state"
+        self.state.mkdir(parents=True)
+        (self.state / "index.json").write_text(json.dumps({"hooks": [], "copies": {}}), encoding="utf-8")
+
+    def _init_repo(self, path: Path, origin: str = "") -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        git_dir = path / ".git"
+        git_dir.mkdir(exist_ok=True)
+        (git_dir / "objects").mkdir(exist_ok=True)
+        (git_dir / "refs").mkdir(exist_ok=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        if origin:
+            escaped = origin.replace("\\", "\\\\").replace('"', '\\"')
+            (git_dir / "config").write_text(f'[remote "origin"]\n\turl = {escaped}\n', encoding="utf-8")
+        return path
+
+    def _init_worktree(self, main: Path, wt: Path) -> Path:
+        wt_git = main / ".git" / "worktrees" / wt.name
+        wt_git.mkdir(parents=True, exist_ok=True)
+        (wt_git / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
+        (wt_git / "commondir").write_text("../..\n", encoding="utf-8")
+        wt.mkdir(parents=True, exist_ok=True)
+        (wt / ".git").write_text(f"gitdir: {wt_git}\n", encoding="utf-8")
+        return wt
+
+    def _create_t3_db(self, provider_rows=(), thread_rows=()) -> str:
+        import sqlite3
+        db = self.root / "t3-state.sqlite"
+        if db.exists():
+            db.unlink()
+        native_expr = "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END"
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads (driver TEXT, provider_instance_id TEXT, thread_id TEXT, payload_json TEXT)")
+            conn.execute(f"CREATE INDEX idx_native ON orchestration_v2_projection_provider_threads(driver, provider_instance_id, {native_expr}, thread_id) WHERE {native_expr} IS NOT NULL")
+            for driver, thread_id, native_id in provider_rows:
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 'inst', ?, ?)",
+                    (driver, thread_id, json.dumps({"nativeThreadRef": {"nativeId": native_id}})),
+                )
+            conn.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT)")
+            for thread_id, payload in thread_rows:
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)", (thread_id, json.dumps(payload)))
+            conn.commit()
+        finally:
+            conn.close()
+        return str(db)
+
+    def _dispatch(self, app: str, event: str, payload: dict, env: dict):
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("T3CODE_") and k != "CLAUDE_PROJECT_DIR"}
+        clean_env["AGENT_KIT_SYNC_NO_BACKGROUND"] = "1"
+        clean_env["T3CODE_HOME"] = str(self.root / ".t3-empty")
+        clean_env.update(env)
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode("utf-8")), encoding="utf-8")
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.dict(os.environ, clean_env, clear=True):
+            dispatch.main(self.layout, "launcher", app, event)
+        stdout.flush()
+        raw = stdout.buffer.getvalue().decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+    def _seen(self, session: str) -> set:
+        path = self.state / "seen" / (session.replace("/", "_").replace("\\", "_")[:120] + ".json")
+        return set(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else set()
+
+    def test_subagent_and_delegated_sessions_suppress_all_alerts_without_marking_seen(self):
+        from agent_kit_sync import alert_scope
+        alerts = [
+            {"id": "g1", "key": "config", "message": "Config broken.", "command": "agent-kit-sync status"},
+            {"id": "m1", "key": "mirror:owner/app", "message": "Mirror refused.", "command": "agent-kit-sync repair"},
+        ]
+        (self.state / "alerts.json").write_text(json.dumps(alerts), encoding="utf-8")
+
+        # Subagent events suppress all alerts.
+        for event in ("subagent_start", "subagent_stop"):
+            with self.subTest(event=event):
+                self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, event, "claude", {}, {}, {}), [])
+
+        # Native subagent markers suppress alerts.
+        for marker in (
+            {"agent_id": "a1"},
+            {"agent_transcript_path": str(self.root / "sub.jsonl")},
+            {"parent_tool_call_id": "call-1"},
+            {"subagent_id": "sub-1"},
+        ):
+            with self.subTest(marker=marker):
+                self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "pre_tool_use", "claude", marker, marker, {}), [])
+
+        # agent_type alone (as in main `claude --agent <name>` sessions) does not suppress alerts.
+        kept_agent_type = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {"agent_type": "architect"}, {"agent_type": "architect"}, {})
+        self.assertEqual([a["id"] for a in kept_agent_type], ["g1", "m1"])
+
+        # Whitespace-only subagent markers do not suppress alerts.
+        kept_blank_marker = alert_scope.filter_for_session(alerts, self.layout, {}, "pre_tool_use", "claude", {"agent_id": "   "}, {"agent_id": "   "}, {})
+        self.assertEqual([a["id"] for a in kept_blank_marker], ["g1", "m1"])
+
+        # Codex subagent transcript suppresses alerts; main CLI and unreadable transcripts keep alerts.
+        transcript = self.root / "codex-sub.jsonl"
+        transcript.write_text(json.dumps({"payload": {"source": {"subagent": {}}}}) + "\n", encoding="utf-8")
+        self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {}, {"transcript_path": str(transcript)}, {}), [])
+        cli_transcript = self.root / "codex-cli.jsonl"
+        cli_transcript.write_text(json.dumps({"payload": {"source": "cli"}}) + "\n", encoding="utf-8")
+        kept_cli = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {}, {"transcript_path": str(cli_transcript)}, {})
+        self.assertEqual([a["id"] for a in kept_cli], ["g1", "m1"])
+        bad_transcript = self.root / "codex-bad.jsonl"
+        bad_transcript.write_text("not json\n", encoding="utf-8")
+        kept_bad = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {}, {"transcript_path": str(bad_transcript)}, {})
+        self.assertEqual([a["id"] for a in kept_bad], ["g1", "m1"])
+
+        # Delegated T3 thread prefixes suppress alerts across apps.
+        for prefix in ("thread:delegated-task:abc", "thread:subagent:xyz"):
+            with self.subTest(prefix=prefix):
+                out = self._dispatch("claude", "session_start", {"session_id": "s-del"}, {"T3CODE_THREAD_ID": prefix})
+                self.assertEqual(out, {})
+                self.assertEqual(self._seen("s-del"), set())
+
+        # Codex and Cursor SQLite lookups win over T3CODE_THREAD_ID.
+        for app, sid in (("codex", "codex-s1"), ("cursor", "agent-123")):
+            db_del = self._create_t3_db(provider_rows=((app, "thread:delegated-task:1", sid),))
+            env_del = {"T3CODE_STATE_DB": db_del}
+            payload = {"session_id": sid}
+            if app == "cursor":
+                payload = {"conversation_id": sid, "cursor_version": "3.27.22"}
+            self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", app, payload, payload, env_del), [])
+
+            db_main = self._create_t3_db(provider_rows=((app, "plain-main-uuid", sid),))
+            env_main = {"T3CODE_STATE_DB": db_main, "T3CODE_THREAD_ID": "thread:delegated-task:stale"}
+            kept = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", app, payload, payload, env_main)
+            self.assertEqual([a["id"] for a in kept], ["g1", "m1"])
+
+        # Default T3 database path (<T3CODE_HOME>/userdata/statev2.sqlite) is used when T3CODE_STATE_DB is unset.
+        t3_home = self.root / "default-t3-home"
+        default_db = t3_home / "userdata" / "statev2.sqlite"
+        default_db.parent.mkdir(parents=True)
+        seeded_db = self._create_t3_db(provider_rows=(("codex", "thread:delegated-task:default", "codex-default"),))
+        shutil.copyfile(seeded_db, default_db)
+        self.assertEqual(
+            alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-default"}, {"session_id": "codex-default"}, {"T3CODE_HOME": str(t3_home)}),
+            [],
+        )
+        # Explicit empty T3CODE_STATE_DB disables the database lookup.
+        kept_no_db = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-default"}, {"session_id": "codex-default"}, {"T3CODE_HOME": str(t3_home), "T3CODE_STATE_DB": ""})
+        self.assertEqual([a["id"] for a in kept_no_db], ["g1", "m1"])
+
+        # Default home fallback (~/.t3/userdata/statev2.sqlite) is used when neither T3CODE_STATE_DB nor T3CODE_HOME is set.
+        fake_home = self.root / "fake-home"
+        home_db = fake_home / ".t3" / "userdata" / "statev2.sqlite"
+        home_db.parent.mkdir(parents=True)
+        shutil.copyfile(seeded_db, home_db)
+        with mock.patch.object(alert_scope.Path, "home", return_value=fake_home):
+            self.assertEqual(
+                alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-default"}, {"session_id": "codex-default"}, {}),
+                [],
+            )
+
+        # Corrupt SQLite database falls back cleanly without crashing and keeps alerts.
+        corrupt_db = self.root / "corrupt.sqlite"
+        corrupt_db.write_text("not a sqlite database", encoding="utf-8")
+        kept_corrupt_codex = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-s1"}, {"session_id": "codex-s1"}, {"T3CODE_STATE_DB": str(corrupt_db)})
+        self.assertEqual([a["id"] for a in kept_corrupt_codex], ["g1", "m1"])
+        kept_corrupt_launched = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {}, {"T3CODE_THREAD_ID": "mcp:launch:12345", "T3CODE_STATE_DB": str(corrupt_db)})
+        self.assertEqual([a["id"] for a in kept_corrupt_launched], ["g1", "m1"])
+
+        # Ambiguous SQLite match (two threads share the same native session ID) falls back to T3CODE_THREAD_ID.
+        db_dup = self._create_t3_db(provider_rows=(
+            ("codex", "thread:delegated-task:dup-1", "shared-sid"),
+            ("codex", "plain-main-dup-2", "shared-sid"),
+        ))
+        kept_dup_main = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "shared-sid"}, {"session_id": "shared-sid"}, {"T3CODE_STATE_DB": db_dup, "T3CODE_THREAD_ID": "plain-main-env"})
+        self.assertEqual([a["id"] for a in kept_dup_main], ["g1", "m1"])
+        kept_dup_del = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "shared-sid"}, {"session_id": "shared-sid"}, {"T3CODE_STATE_DB": db_dup, "T3CODE_THREAD_ID": "thread:delegated-task:env"})
+        self.assertEqual(kept_dup_del, [])
+
+        # Cross-machine mcp:launch: thread with delegatedFrom is suppressed; ordinary launched thread delivers.
+        launched = "mcp:launch:12345"
+        db_launched_del = self._create_t3_db(thread_rows=((launched, {"delegatedFrom": {"threadId": "parent-1"}}),))
+        self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {}, {"T3CODE_THREAD_ID": launched, "T3CODE_STATE_DB": db_launched_del}), [])
+
+        db_launched_main = self._create_t3_db(thread_rows=((launched, {"title": "top-level"}),))
+        kept = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {}, {"T3CODE_THREAD_ID": launched, "T3CODE_STATE_DB": db_launched_main})
+        self.assertEqual([a["id"] for a in kept], ["g1", "m1"])
+
+        # End-to-end: suppressed alert is not marked seen; next main call sees it.
+        out = self._dispatch("claude", "session_start", {"session_id": "s-main", "agent_id": "child"}, {})
+        self.assertEqual(out, {})
+        self.assertEqual(self._seen("s-main"), set())
+        out = self._dispatch("claude", "session_start", {"session_id": "s-main"}, {})
+        self.assertIn("Config broken.", out["systemMessage"])
+        self.assertIn("Mirror refused.", out["systemMessage"])
+        self.assertEqual(self._seen("s-main"), {"g1", "m1"})
+
+    def test_repository_specific_alerts_scope_without_subprocesses(self):
+        from agent_kit_sync import alert_scope, gitops
+        mobile = self._init_repo(self.root / "projects" / "mobile-app", "https://github.com/org/mobile-app.git")
+        mobile_sub = mobile / "src" / "screens"
+        mobile_sub.mkdir(parents=True)
+        mobile_wt = self._init_worktree(mobile, self.root / "worktrees" / "mobile-wt")
+        backend = self._init_repo(self.root / "projects" / "cloud-backend", "https://github.com/org/cloud-backend.git")
+        backend_wt = self._init_worktree(backend, self.root / "worktrees" / "backend-wt")
+        aks_main = self._init_repo(self.root / "projects" / "agent-kit-sync", "https://github.com/myorg/agent-kit-sync.git")
+        (aks_main / "agent_kit_sync").mkdir()
+        (aks_main / "agent_kit_sync" / "__init__.py").write_text("", encoding="utf-8")
+        (aks_main / "bootstrap.py").write_text("", encoding="utf-8")
+        aks_wt = self._init_worktree(aks_main, self.root / "worktrees" / "aks-wt")
+        aks_renamed = self._init_repo(self.root / "projects" / "renamed-sync", "https://github.com/org/other-name.git")
+        (aks_renamed / "agent_kit_sync").mkdir()
+        (aks_renamed / "agent_kit_sync" / "__init__.py").write_text("", encoding="utf-8")
+        (aks_renamed / "bootstrap.py").write_text("", encoding="utf-8")
+        tool_repo = self.layout / "tool" / "repo.git"
+        tool_repo.mkdir(parents=True)
+        (tool_repo / "config").write_text('[remote "origin"]\n\turl = https://github.com/myorg/agent-kit-sync.git\n', encoding="utf-8")
+        aks_origin_ssh = self._init_repo(self.root / "elsewhere" / "tool-ssh", "git@github.com:myorg/agent-kit-sync.git")
+        unrelated_same_name = self._init_repo(self.root / "elsewhere" / "agent-kit-sync", "https://github.com/other-org/agent-kit-sync.git")
+        plain = self.root / "plain-dir"
+        plain.mkdir()
+        origin_only = self._init_repo(self.root / "elsewhere" / "origin-match", "git@github.com:org/mobile-app.git")
+        scope_only = self._init_repo(self.root / "projects" / "scope-repo")
+        scope_only_wt = self._init_worktree(scope_only, self.root / "worktrees" / "scope-wt")
+        mirrors_only = self._init_repo(self.root / "projects" / "mirrors-only")
+        mirrors_only_wt = self._init_worktree(mirrors_only, self.root / "worktrees" / "mirrors-only-wt")
+        other_scope = self._init_repo(self.root / "projects" / "other-scope", "https://github.com/other-org/dup-repo.git")
+        (self.state / "mirrors.json").write_text(
+            json.dumps({
+                "org/mobile-app": {"root": str(mobile)},
+                "org/mirrors-only": {"root": str(mirrors_only)},
+            }),
+            encoding="utf-8",
+        )
+        index = {
+            "hooks": [],
+            "copies": {},
+            "scope": {
+                "projects": {
+                    "scope-repo": {"root": str(scope_only), "common_dir": str(scope_only / ".git")},
+                    "dup-repo": {"root": str(other_scope), "common_dir": str(other_scope / ".git")},
+                }
+            },
+        }
+        (self.state / "index.json").write_text(json.dumps(index), encoding="utf-8")
+
+        mobile_alerts = [
+            {"id": "m0", "key": "mirror:org/mobile-app", "message": "mirror"},
+            {"id": "m1", "key": "mirror-start:org/mobile-app", "message": "start"},
+            {"id": "m2", "key": "mirror-loop:org/mobile-app", "message": "loop"},
+            {"id": "m3", "key": "mirror-cap:org/mobile-app", "message": "cap"},
+            {"id": "m4", "key": "mirror-edited:org/mobile-app:.agents/agents/a.md", "message": "edited"},
+            {"id": "m5", "key": f"project-skill:m/s|{mobile}", "message": "skill"},
+            {"id": "m6", "key": f"project-skill:project:{len(str(mobile))}:{mobile}|.claude|m/s|f.md", "message": "copy"},
+            {"id": "m7", "key": f"project-hook:{mobile}", "message": "hook"},
+            {"id": "m8", "key": "custom-with-meta", "repository": "org/mobile-app", "root": str(mobile), "message": "meta"},
+            {"id": "m9", "key": "mirror:org/scope-repo", "message": "scope"},
+            {"id": "m10", "key": "mirror:org/dup-repo", "message": "dup"},
+            {"id": "m11", "key": "mirror:org/mirrors-only", "message": "mirrors-only"},
+        ]
+        # Only m0..m8 match mobile; m9 matches scope_only via scope.projects; m10 belongs to a different owner than other_scope;
+        # m11 matches mirrors_only via mirrors.json.
+        global_keys = (
+            "config", "register", "register-kiro", "tests:m/h", "tool-update", "vault-passphrase",
+            "vault-unsafe:m/v", "codex-approval", "new-apps", "history", "unfinished-merge", "kept:x",
+            "deletions", "settings:x", "mcp:claude", "run", "project-scope:mobile-app", "custom-alert",
+        )
+        global_alerts = [{"id": f"g-{k}", "key": k, "message": k} for k in global_keys]
+        waiting_alert = [{"id": "w1", "key": "mirror-start:org/mobile-app", "message": "wait", "waiting": True}]
+        all_alerts = mobile_alerts + global_alerts
+        (self.state / "alerts.json").write_text(json.dumps(all_alerts + waiting_alert), encoding="utf-8")
+
+        mobile_ids = [f"m{i}" for i in range(9)]
+        global_ids = [a["id"] for a in global_alerts]
+        all_ids = [a["id"] for a in all_alerts]
+
+        with mock.patch.object(processes, "run", side_effect=AssertionError("no subprocess allowed")), \
+                mock.patch.object(gitops, "run", side_effect=AssertionError("no git subprocess allowed")):
+            self.assertEqual(alert_scope.filter_for_session([], self.layout, index, "session_start", "claude", {}, {"cwd": str(backend)}, {}), [])
+            self.assertEqual(alert_scope.filter_for_session(global_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(backend)}, {}), global_alerts)
+
+            # Matching main checkout, subdirectory, and linked worktree see all mobile alerts.
+            for folder in (mobile, mobile_sub, mobile_wt):
+                with self.subTest(match=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, mobile_ids + global_ids)
+
+            # A separate clone matching only GitHub origin matches repository-keyed alerts, not another checkout's root-only alerts.
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(origin_only)}, {})]
+            self.assertEqual(kept, ["m0", "m1", "m2", "m3", "m4", "m8"] + global_ids)
+
+            # Scope.projects match without origin URL or mirrors.json entry, while a same-named project under another owner is skipped.
+            for folder in (scope_only, scope_only_wt):
+                with self.subTest(scope_only=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, ["m9"] + global_ids)
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(other_scope)}, {})]
+            self.assertEqual(kept, global_ids)
+
+            # Mirrors.json match without origin URL or scope.projects entry.
+            for folder in (mirrors_only, mirrors_only_wt):
+                with self.subTest(mirrors_only=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, ["m11"] + global_ids)
+
+            # CLAUDE_PROJECT_DIR scopes Claude sessions when cwd is absent.
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {}, {"CLAUDE_PROJECT_DIR": str(mobile)})]
+            self.assertEqual(kept, mobile_ids + global_ids)
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {}, {"CLAUDE_PROJECT_DIR": str(backend)})]
+            self.assertEqual(kept, global_ids)
+
+            # Unrelated repo, its linked worktree, and an unrelated repo named agent-kit-sync keep only global alerts.
+            for folder in (backend, backend_wt, unrelated_same_name):
+                with self.subTest(unrelated=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, global_ids)
+
+            # Verified agent-kit-sync checkouts and clones matching the installed tool origin see all alerts.
+            for folder in (aks_main, aks_wt, aks_renamed, aks_origin_ssh):
+                with self.subTest(aks=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, all_ids)
+
+            # Non-repository directory, missing cwd, and empty cwd see all alerts.
+            for payload in ({"cwd": str(plain)}, {"cwd": str(self.root / "missing")}, {}):
+                with self.subTest(non_repo=payload):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, payload, {})]
+                    self.assertEqual(kept, all_ids)
+
+            # Multi-root Cursor and Antigravity workspaces.
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "cursor", {"workspace_roots": [str(backend), str(mobile)]}, {}, {})]
+            self.assertEqual(kept, mobile_ids + global_ids)
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "antigravity", {"workspacePaths": [str(backend), str(backend_wt)]}, {}, {})]
+            self.assertEqual(kept, global_ids)
+
+            # Windows case-insensitive path matching.
+            if os.name == "nt":
+                upper_mobile = str(mobile).upper().replace("\\", "/")
+                kept = [a["id"] for a in alert_scope.filter_for_session(mobile_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": upper_mobile}, {})]
+                self.assertEqual(kept, mobile_ids)
+
+        # End-to-end dispatch in unrelated repo delivers global alerts and leaves repo and waiting alerts unseen.
+        out = self._dispatch("claude", "session_start", {"session_id": "s-backend", "cwd": str(backend)}, {})
+        self.assertIn("config", out["systemMessage"])
+        self.assertNotIn("Mirror", out["systemMessage"])
+        self.assertEqual(self._seen("s-backend"), set(global_ids))
+
+        # End-to-end dispatch in unrelated repo named agent-kit-sync also keeps repo alerts unseen.
+        out = self._dispatch("claude", "session_start", {"session_id": "s-other-aks", "cwd": str(unrelated_same_name)}, {})
+        self.assertIn("config", out["systemMessage"])
+        self.assertEqual(self._seen("s-other-aks"), set(global_ids))
+
+        # Desktop notification helper stays unaffected and global alerts remain open for status.
+        self.assertEqual(len(dispatch.unseen_alerts(str(self.state), "s-backend")), len(mobile_alerts))
+
+    def test_project_alerts_record_root_metadata(self):
+        from types import SimpleNamespace
+        from agent_kit_sync import placement
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Plan
+        from agent_kit_sync.state import Alerts
+
+        layout = Layout(self.layout)
+        alerts = Alerts(layout)
+        repo = self.root / "projects" / "hook-repo"
+        repo.mkdir(parents=True)
+        git(repo, "init", "-q")
+        git(repo, "config", "hook.agent-kit-sync.command", "echo foreign")
+        fake_engine = SimpleNamespace(
+            layout=layout,
+            machine=SimpleNamespace(python=sys.executable),
+            index=SimpleNamespace(project_hooks={}),
+            alerts=alerts,
+        )
+        placement._set_hook(fake_engine, str(repo), {})
+        hook_alert = next(a for a in alerts.open() if a["key"] == f"project-hook:{repo}")
+        self.assertEqual(hook_alert["root"], str(repo))
+
+        missing = self.root / "projects" / "missing-repo"
+        placement._each(fake_engine, str(missing), mock.Mock(side_effect=OSError("boom")))
+        each_alert = next(a for a in alerts.open() if a["key"] == f"project-hook:{missing}")
+        self.assertEqual(each_alert["root"], str(missing))
+
+        # Engine._raise_project_alerts records main root on project-skill alert.
+        mobile = self.root / "projects" / "mobile-app"
+        mobile.mkdir(parents=True)
+        eng = mock.MagicMock()
+        eng.alerts = alerts
+        eng._refusals = {("m/s", str(mobile)): [(str(mobile), str(mobile / ".claude" / "skills" / "s"), "Left alone.", "")]}
+        eng._recovered = set()
+        eng.frozen.return_value = False
+        Engine._raise_project_alerts(eng, Plan())
+        skill_alert = next(a for a in alerts.open() if a["key"] == f"project-skill:m/s|{mobile}")
+        self.assertEqual(skill_alert["root"], str(mobile))
+
+        # Engine.recover records main_root (falling back to project_root) on unconfirmed project-skill alert.
+        from agent_kit_sync.fsutil import sha256
+        mobile_main = self._init_repo(self.root / "projects" / "mobile-rec", "https://github.com/org/mobile-rec.git")
+        mobile_wt = self._init_worktree(mobile_main, self.root / "worktrees" / "mobile-rec-wt")
+        target = mobile_wt / ".claude" / "skills" / "s" / "SKILL.md"
+        target.parent.mkdir(parents=True)
+        data = b"skill contents\n"
+        target.write_bytes(data)
+        copy_key = f"project:{len(str(mobile_wt))}:{mobile_wt}|.claude|m/s|SKILL.md"
+        rec_eng = mock.MagicMock()
+        rec_eng.alerts = alerts
+        rec_eng.journal.pending.return_value = {
+            "entries": [{
+                "copy_key": copy_key,
+                "path": str(target),
+                "hash": sha256(data),
+                "project_root": str(mobile_wt),
+                "index": {"path": str(target), "project_root": str(mobile_wt), "main_root": str(mobile_main), "item_key": "m/s"},
+            }]
+        }
+        rec_eng.index.copies = {}
+        rec_eng._tracked = {}
+        rec_eng._recovered = set()
+        with mock.patch("agent_kit_sync.engine.project_skills.safe_path", return_value=True):
+            Engine.recover(rec_eng)
+        rec_alert = next(a for a in alerts.open() if a["key"] == f"project-skill:{copy_key}")
+        self.assertEqual(rec_alert["root"], str(mobile_main))
+        # Removing the linked worktree must not hide the alert from the surviving main checkout.
+        remove_tree(mobile_wt)
+        self.assertFalse(mobile_wt.exists())
+        from agent_kit_sync import alert_scope
+        self.assertEqual(
+            alert_scope.filter_for_session([rec_alert], self.layout, {}, "session_start", "claude", {}, {"cwd": str(mobile_main)}, {}),
+            [rec_alert],
+        )
+        other_repo = self._init_repo(self.root / "projects" / "other-rec", "https://github.com/org/other-rec.git")
+        self.assertEqual(
+            alert_scope.filter_for_session([rec_alert], self.layout, {}, "session_start", "claude", {}, {"cwd": str(other_repo)}, {}),
+            [],
+        )
+
+        # Raising an already-open alert refreshes repository and root metadata (and clears them when omitted).
+        opened = alerts.raise_("mirror:org/upgraded", "initial")
+        self.assertNotIn("repository", opened)
+        self.assertNotIn("root", opened)
+        refreshed = alerts.raise_("mirror:org/upgraded", "updated", repository="org/upgraded", root=str(mobile_main))
+        self.assertEqual(refreshed["id"], opened["id"])
+        self.assertEqual(refreshed["repository"], "org/upgraded")
+        self.assertEqual(refreshed["root"], str(mobile_main))
+        cleared = alerts.raise_("mirror:org/upgraded", "cleared")
+        self.assertEqual(cleared["id"], opened["id"])
+        self.assertNotIn("repository", cleared)
+        self.assertNotIn("root", cleared)
+
+    def test_tool_origin_matching_preserves_path_and_userinfo_case(self):
+        from agent_kit_sync import alert_scope
+
+        mobile = self._init_repo(self.root / "projects" / "case-mobile", "https://github.com/org/case-mobile.git")
+        (self.state / "mirrors.json").write_text(json.dumps({"org/case-mobile": {"root": str(mobile)}}), encoding="utf-8")
+        alerts = [
+            {"id": "m0", "key": "mirror:org/case-mobile", "message": "mirror"},
+            {"id": "g0", "key": "config", "message": "config"},
+        ]
+        tool_repo = self.layout / "tool" / "repo.git"
+        tool_repo.mkdir(parents=True, exist_ok=True)
+        cases = [
+            (
+                "https",
+                "https://git.example.com/Org/Tool.git",
+                ["HTTPS://GIT.EXAMPLE.COM/Org/Tool"],
+                ["https://git.example.com/org/tool.git"],
+            ),
+            (
+                "scp",
+                "git@git.example.com:Org/Tool.git",
+                ["git@GIT.EXAMPLE.COM:Org/Tool"],
+                ["git@git.example.com:org/tool.git"],
+            ),
+            (
+                "file",
+                "file:///srv/Git/Tool.git",
+                ["/srv/Git/Tool"],
+                ["file:///srv/git/tool.git"],
+            ),
+            (
+                "file-single-decode",
+                "file:///srv/Git/Tool%20Name.git",
+                ["/srv/Git/Tool Name.git"],
+                ["file:///srv/Git/Tool%2520Name.git"],
+            ),
+            (
+                "ssh-userinfo",
+                "ssh://Git@git.example.com/Org/Tool.git",
+                ["ssh://Git@GIT.EXAMPLE.COM/Org/Tool"],
+                ["ssh://git@git.example.com/Org/Tool.git"],
+            ),
+        ]
+        if os.name == "nt":
+            cases += [
+                (
+                    "win-file-single-decode",
+                    "file:///C:/Repos/Tool%20Name.git",
+                    ["C:/Repos/Tool Name.git"],
+                    ["file:///C:/Repos/Tool%2520Name.git"],
+                ),
+                (
+                    "win-unc",
+                    "file://server/share/Tool.git",
+                    ["\\\\server\\share\\Tool.git", "//server/share/Tool.git"],
+                    ["file://server/share/Tool%2520Name.git"],
+                ),
+                (
+                    "win-unc-single-decode",
+                    "file://server/share/Tool%20Name.git",
+                    ["\\\\server\\share\\Tool Name.git"],
+                    ["file://server/share/Tool%2520Name.git"],
+                ),
+            ]
+        for label, tool_url, matching_urls, different_urls in cases:
+            escaped_tool = tool_url.replace("\\", "\\\\").replace('"', '\\"')
+            (tool_repo / "config").write_text(f'[remote "origin"]\n\turl = {escaped_tool}\n', encoding="utf-8")
+            for index_num, url in enumerate(matching_urls):
+                repo = self._init_repo(self.root / "case-repos" / f"{label}-match-{index_num}", url)
+                with self.subTest(label=label, match=url):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(repo)}, {})]
+                    self.assertEqual(kept, ["m0", "g0"])
+            for index_num, url in enumerate(different_urls):
+                repo = self._init_repo(self.root / "case-repos" / f"{label}-diff-{index_num}", url)
+                with self.subTest(label=label, diff=url):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(repo)}, {})]
+                    self.assertEqual(kept, ["g0"])
+
+        if os.name == "nt":
+            # Verify against the escaped backslash form that real `git config` writes on Windows.
+            (tool_repo / "config").write_text('[remote "origin"]\n\turl = file://server/share/Tool.git\n', encoding="utf-8")
+            real_unc = self.root / "case-repos" / "real-git-unc"
+            real_unc.mkdir(parents=True, exist_ok=True)
+            git(real_unc, "init", "-q")
+            git(real_unc, "config", "remote.origin.url", r"\\server\share\Tool.git")
+            kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(real_unc)}, {})]
+            self.assertEqual(kept, ["m0", "g0"])
+
+        # Malformed origin URLs must not crash alert filtering or match a valid tool origin.
+        (tool_repo / "config").write_text('[remote "origin"]\n\turl = https://git.example.com/Org/Tool.git\n', encoding="utf-8")
+        self.assertEqual(alert_scope._normalize_url("https://[abc/x"), "https://[abc/x")
+        malformed_repo = self._init_repo(self.root / "case-repos" / "malformed", "https://[abc/x")
+        kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(malformed_repo)}, {})]
+        self.assertEqual(kept, ["g0"])
+
+    def test_origin_url_parser_handles_quotes_comments_escapes_and_later_sections(self):
+        from agent_kit_sync import alert_scope
+
+        git_dir = self.root / "parser-repo" / ".git"
+        git_dir.mkdir(parents=True)
+        (git_dir / "config").write_text(
+            '[core]\n'
+            '\tbare = false\n'
+            '[remote "origin"]\n'
+            '\turl = "https://git.example.com/org/repo#frag" # trailing comment\n'
+            '\turl = https://git.example.com/org/plain.git ; semicolon comment\n'
+            '\turl = \\\\\\\\server\\\\share\\\\Tool.git\n'
+            '\turl = "C:\\\\Repos\\\\Quoted \\"Tool\\".git"\n'
+            '[submodule "sub"]\n'
+            '\turl = https://git.example.com/org/sub.git\n'
+            '[remote "upstream"]\n'
+            '\turl = https://git.example.com/org/upstream.git\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            alert_scope._origin_urls(git_dir),
+            [
+                "https://git.example.com/org/repo#frag",
+                "https://git.example.com/org/plain.git",
+                r"\\server\share\Tool.git",
+                'C:\\Repos\\Quoted "Tool".git',
+            ],
+        )
 
 
 if __name__ == "__main__":

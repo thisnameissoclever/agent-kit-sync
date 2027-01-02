@@ -399,7 +399,7 @@ def new_id() -> str:
 
 
 class Alerts:
-    """Problems the user must see. Each session is shown each alert once.
+    """Problems the user must see. A session is shown each alert at most once, and alert_scope decides which sessions see it.
 
     An alert raised with `waiting=True` only reports a change that waits for the user's decision.
     It shows in `status` and `held`, but no notification, session line, or agent context carries it."""
@@ -415,7 +415,7 @@ class Alerts:
     def open(self) -> List[dict]:
         return [alert for alert in self.all() if not alert.get("closed")]
 
-    def raise_(self, key: str, message: str, command: str = "", detail: str = "", waiting: bool = False) -> dict:
+    def raise_(self, key: str, message: str, command: str = "", detail: str = "", waiting: bool = False, repository: str = "", root: str = "") -> dict:
         """Raise an alert, or refresh the existing open alert with the same key."""
         with file_lock(self.lock, STATE_LOCK_SECONDS):
             alerts = self.all()
@@ -426,12 +426,22 @@ class Alerts:
                     alert.pop("waiting", None)
                     if waiting:
                         alert["waiting"] = True
+                    alert.pop("repository", None)
+                    if repository:
+                        alert["repository"] = str(repository)
+                    alert.pop("root", None)
+                    if root:
+                        alert["root"] = str(root)
                     _save(self.path, alerts)
                     return alert
             now = time.time()
             alert = {"id": new_id(), "key": key, "message": message, "command": command, "detail": detail, "time": now, "since": now}
             if waiting:
                 alert["waiting"] = True
+            if repository:
+                alert["repository"] = str(repository)
+            if root:
+                alert["root"] = str(root)
             alerts.append(alert)
             _save(self.path, alerts)
             return alert

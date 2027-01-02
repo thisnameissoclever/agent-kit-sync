@@ -775,7 +775,7 @@ class Engine:
                     current = read_or_none(Path(entry["path"]))
                     if current is not None and sha256(current) == entry["hash"]:
                         self._recovered.add(f"project-skill:{entry['copy_key']}")
-                        self.alerts.raise_(f"project-skill:{entry['copy_key']}", f"An interrupted sync left {entry['path']} with unconfirmed ownership. agent-kit-sync left it alone. Inspect the file and move or remove it before syncing again.", "agent-kit-sync status")
+                        self.alerts.raise_(f"project-skill:{entry['copy_key']}", f"An interrupted sync left {entry['path']} with unconfirmed ownership. agent-kit-sync left it alone. Inspect the file and move or remove it before syncing again.", "agent-kit-sync status", root=str(entry.get("main_root") or incoming.get("main_root") or project_root))
                     continue
             current = read_or_none(Path(entry["path"]))
             if entry.get("remove"):
@@ -3783,7 +3783,7 @@ class Engine:
             count = len({root for root, _path, _message, _cause in notes})
             # Read now, after this sync's last exclude rule is written.
             detail = json.dumps({path: project_skills.refusal_signature(root, path, cause) for root, path, _message, cause in notes if cause}, sort_keys=True)
-            self.alerts.raise_(key, f"{notes[0][2]} Checkouts of {main} where {item_key} is left alone: {count}.", "agent-kit-sync status", detail)
+            self.alerts.raise_(key, f"{notes[0][2]} Checkouts of {main} where {item_key} is left alone: {count}.", "agent-kit-sync status", detail, root=str(main))
             raised.add(key)
         for alert in self.alerts.open():
             key = alert.get("key", "")
