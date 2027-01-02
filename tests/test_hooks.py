@@ -1462,6 +1462,20 @@ class AlertScopeDispatchTests(unittest.TestCase):
             kept = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", app, payload, payload, env_main)
             self.assertEqual([a["id"] for a in kept], ["g1", "m1"])
 
+        # Default T3 database path (<T3CODE_HOME>/userdata/statev2.sqlite) is used when T3CODE_STATE_DB is unset.
+        t3_home = self.root / "default-t3-home"
+        default_db = t3_home / "userdata" / "statev2.sqlite"
+        default_db.parent.mkdir(parents=True)
+        seeded_db = self._create_t3_db(provider_rows=(("codex", "thread:delegated-task:default", "codex-default"),))
+        shutil.copyfile(seeded_db, default_db)
+        self.assertEqual(
+            alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-default"}, {"session_id": "codex-default"}, {"T3CODE_HOME": str(t3_home)}),
+            [],
+        )
+        # Explicit empty T3CODE_STATE_DB disables the database lookup.
+        kept_no_db = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-default"}, {"session_id": "codex-default"}, {"T3CODE_HOME": str(t3_home), "T3CODE_STATE_DB": ""})
+        self.assertEqual([a["id"] for a in kept_no_db], ["g1", "m1"])
+
         # Cross-machine mcp:launch: thread with delegatedFrom is suppressed; ordinary launched thread delivers.
         launched = "mcp:launch:12345"
         db_launched_del = self._create_t3_db(thread_rows=((launched, {"delegatedFrom": {"threadId": "parent-1"}}),))
@@ -1689,6 +1703,19 @@ class AlertScopeDispatchTests(unittest.TestCase):
             [],
         )
 
+        # Raising an already-open alert refreshes repository and root metadata (and clears them when omitted).
+        opened = alerts.raise_("mirror:org/upgraded", "initial")
+        self.assertNotIn("repository", opened)
+        self.assertNotIn("root", opened)
+        refreshed = alerts.raise_("mirror:org/upgraded", "updated", repository="org/upgraded", root=str(mobile_main))
+        self.assertEqual(refreshed["id"], opened["id"])
+        self.assertEqual(refreshed["repository"], "org/upgraded")
+        self.assertEqual(refreshed["root"], str(mobile_main))
+        cleared = alerts.raise_("mirror:org/upgraded", "cleared")
+        self.assertEqual(cleared["id"], opened["id"])
+        self.assertNotIn("repository", cleared)
+        self.assertNotIn("root", cleared)
+
     def test_tool_origin_matching_preserves_path_and_userinfo_case(self):
         from agent_kit_sync import alert_scope
 
@@ -1720,12 +1747,39 @@ class AlertScopeDispatchTests(unittest.TestCase):
                 ["file:///srv/git/tool.git"],
             ),
             (
+                "file-single-decode",
+                "file:///srv/Git/Tool%20Name.git",
+                ["/srv/Git/Tool Name.git"],
+                ["file:///srv/Git/Tool%2520Name.git"],
+            ),
+            (
                 "ssh-userinfo",
                 "ssh://Git@git.example.com/Org/Tool.git",
                 ["ssh://Git@GIT.EXAMPLE.COM/Org/Tool"],
                 ["ssh://git@git.example.com/Org/Tool.git"],
             ),
         ]
+        if os.name == "nt":
+            cases += [
+                (
+                    "win-file-single-decode",
+                    "file:///C:/Repos/Tool%20Name.git",
+                    ["C:/Repos/Tool Name.git"],
+                    ["file:///C:/Repos/Tool%2520Name.git"],
+                ),
+                (
+                    "win-unc",
+                    "file://server/share/Tool.git",
+                    ["\\\\server\\share\\Tool.git", "//server/share/Tool.git"],
+                    ["file://server/share/Tool%2520Name.git"],
+                ),
+                (
+                    "win-unc-single-decode",
+                    "file://server/share/Tool%20Name.git",
+                    ["\\\\server\\share\\Tool Name.git"],
+                    ["file://server/share/Tool%2520Name.git"],
+                ),
+            ]
         for label, tool_url, matching_urls, different_urls in cases:
             (tool_repo / "config").write_text(f'[remote "origin"]\n\turl = {tool_url}\n', encoding="utf-8")
             for index_num, url in enumerate(matching_urls):
@@ -1738,6 +1792,13 @@ class AlertScopeDispatchTests(unittest.TestCase):
                 with self.subTest(label=label, diff=url):
                     kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(repo)}, {})]
                     self.assertEqual(kept, ["g0"])
+
+        # Malformed origin URLs must not crash alert filtering or match a valid tool origin.
+        (tool_repo / "config").write_text('[remote "origin"]\n\turl = https://git.example.com/Org/Tool.git\n', encoding="utf-8")
+        self.assertEqual(alert_scope._normalize_url("https://[abc/x"), "https://[abc/x")
+        malformed_repo = self._init_repo(self.root / "case-repos" / "malformed", "https://[abc/x")
+        kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(malformed_repo)}, {})]
+        self.assertEqual(kept, ["g0"])
 
 
 if __name__ == "__main__":

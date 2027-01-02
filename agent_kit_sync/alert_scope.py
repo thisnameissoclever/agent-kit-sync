@@ -1,11 +1,12 @@
 """Filter in-session alert delivery by session kind and repository scope.
 
 Desktop notifications and `agent-kit-sync status` remain global. In-session alerts
-are suppressed in delegated child threads and in native subagents that their app
-marks as subagents (Claude Code, Codex, and Cursor; Antigravity provides no
-native subagent marker, and Kiro native subagents are unverified). Repository-
-specific alerts appear only in matching repositories, in agent-kit-sync itself,
-and in non-repository main sessions.
+are suppressed in delegated child threads and in native subagent calls that
+Claude Code or Codex marks as subagents (Cursor documents subagent fields only
+on its subagent start and stop events, so a Cursor subagent's tool calls can
+still receive them, and suppression is not verified for Antigravity or Kiro
+native subagents). Repository-specific alerts appear only in matching
+repositories, in agent-kit-sync itself, and in non-repository main sessions.
 
 This module uses only the Python standard library, launches no subprocesses, and
 reads Git's own files plus (when needed for Codex, Cursor, or cross-machine
@@ -250,16 +251,23 @@ def _strip_git_suffix(path: str) -> str:
 
 
 def _normalize_local_origin(path_text: str) -> str:
-    if os.name == "nt" and (_WINDOWS_DRIVE_RE.match(path_text) or path_text.startswith("\\\\")):
-        try:
-            resolved = os.path.realpath(path_text)
-        except (OSError, ValueError):
-            resolved = os.path.abspath(path_text)
-        resolved = os.path.normcase(os.path.normpath(resolved))
-        if resolved.endswith(".git"):
-            resolved = os.path.normpath(resolved[:-4])
-        return "local:" + resolved
-    if os.name != "nt" and path_text.startswith("/"):
+    if os.name == "nt":
+        if path_text.startswith("\\\\") or path_text.startswith("//"):
+            # Normalize UNC paths lexically so an unreachable share never stalls a hook call.
+            resolved = os.path.normcase(os.path.normpath(path_text))
+            if resolved.endswith(".git"):
+                resolved = os.path.normpath(resolved[:-4])
+            return "local:" + resolved
+        if _WINDOWS_DRIVE_RE.match(path_text):
+            try:
+                resolved = os.path.realpath(path_text)
+            except (OSError, ValueError):
+                resolved = os.path.abspath(path_text)
+            resolved = os.path.normcase(os.path.normpath(resolved))
+            if resolved.endswith(".git"):
+                resolved = os.path.normpath(resolved[:-4])
+            return "local:" + resolved
+    elif path_text.startswith("/"):
         try:
             resolved = os.path.realpath(path_text)
         except (OSError, ValueError):
@@ -277,16 +285,34 @@ def _normalize_url(url: str) -> str:
     if not cleaned:
         return ""
     if "://" in cleaned:
-        parts = urlsplit(cleaned)
+        try:
+            parts = urlsplit(cleaned)
+        except ValueError:
+            return cleaned
         scheme = parts.scheme.lower()
-        if scheme == "file" and parts.netloc.lower() in ("", "localhost"):
-            return _normalize_local_origin(url2pathname(unquote(parts.path)))
+        if scheme == "file":
+            if parts.netloc.lower() in ("", "localhost"):
+                # url2pathname already decodes percent escapes once; calling unquote first double-decodes %2520.
+                try:
+                    local_path = url2pathname(parts.path)
+                except (OSError, ValueError):
+                    return cleaned
+                return _normalize_local_origin(local_path)
+            if os.name == "nt" and parts.netloc:
+                host = unquote(parts.netloc)
+                if "/" not in host and "\\" not in host:
+                    try:
+                        tail = url2pathname(parts.path)
+                    except (OSError, ValueError):
+                        return cleaned
+                    if tail.startswith("\\") and not tail.startswith("\\\\"):
+                        return _normalize_local_origin("\\\\" + host + tail)
         userinfo, sep, hostport = parts.netloc.rpartition("@")
         # Lowercase only scheme and host; userinfo and path can be case-sensitive on non-GitHub servers.
         netloc = f"{userinfo}{sep}{hostport.lower()}"
         path = _strip_git_suffix(parts.path)
         return urlunsplit((scheme, netloc, path, parts.query, parts.fragment))
-    if not _WINDOWS_DRIVE_RE.match(cleaned) and not cleaned.startswith("\\\\"):
+    if not _WINDOWS_DRIVE_RE.match(cleaned) and not cleaned.startswith("\\\\") and not cleaned.startswith("//"):
         scp = _SCP_URL_RE.match(cleaned)
         if scp:
             user = scp.group("user") or ""

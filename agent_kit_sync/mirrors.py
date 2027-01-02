@@ -1355,8 +1355,11 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
         if isinstance(record.get("refusal_retry"), dict) and record["refusal_retry"].get("seen") != seen:
             record.pop("refusal_retry", None)
         if record.get("fingerprint") == seen:
-            # A refused push stays idle on the same branch commit, and local hook mapping refusals leave blocked_base unset.
-            can_retry_refusal = bool(record.get("blocked")) and bool(record.get("blocked_base")) and base != record.get("blocked_base")
+            # A refused push stays idle on the same branch commit; legacy push refusals lack blocked_base and retry once
+            # after upgrade, while local hook mapping refusals use note="nothing was pushed" and stay blocked until repair.
+            blocked_base = record.get("blocked_base")
+            legacy_refusal = not blocked_base and record.get("note") == "the push was refused"
+            can_retry_refusal = bool(record.get("blocked")) and ((bool(blocked_base) and base != blocked_base) or legacy_refusal)
             if not can_retry_refusal:
                 return
             refusal_retry = record.get("refusal_retry") if isinstance(record.get("refusal_retry"), dict) else {}

@@ -1703,6 +1703,29 @@ class RefusalAutoRetryTests(HardCase):
         for field in ("blocked", "blocked_base", "refusal_retry"):
             self.assertNotIn(field, state)
 
+    def test_legacy_refusal_without_blocked_base_retries_once_and_records_blocked_base(self):
+        machine, _repo = self.setup_mirror()
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            self.sync(machine)
+        # Match the record shape written by the previous version before blocked_base existed.
+        mirrors.change_state(machine.layout, lambda s: (s[KEY].pop("blocked_base", None), s[KEY].pop("refusal_retry", None)))
+        self.assertEqual(self.state(machine)["note"], "the push was refused")
+        self.assertNotIn("blocked_base", self.state(machine))
+        with mock.patch.object(mirrors, "push", return_value=("refused", "still broken")) as pushed:
+            self.sync(machine)
+        self.assertEqual(pushed.call_count, 1)
+        self.assertEqual(self.state(machine)["blocked_base"], self.head())
+        with mock.patch.object(mirrors, "push", side_effect=AssertionError("retried again on the same commit")):
+            self.sync(machine)
+
+        # Simulate a legacy refusal whose remote branch now accepts pushes.
+        mirrors.change_state(machine.layout, lambda s: (s[KEY].pop("blocked_base", None), s[KEY].pop("refusal_retry", None)))
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        state = self.state(machine)
+        for field in ("blocked", "blocked_base", "refusal_retry"):
+            self.assertNotIn(field, state)
+
 
 if __name__ == "__main__":
     unittest.main()
