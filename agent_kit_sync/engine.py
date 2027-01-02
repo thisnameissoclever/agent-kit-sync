@@ -775,7 +775,7 @@ class Engine:
                     current = read_or_none(Path(entry["path"]))
                     if current is not None and sha256(current) == entry["hash"]:
                         self._recovered.add(f"project-skill:{entry['copy_key']}")
-                        self.alerts.raise_(f"project-skill:{entry['copy_key']}", f"An interrupted sync left {entry['path']} with unconfirmed ownership. agent-kit-sync left it alone. Inspect the file and move or remove it before syncing again.", "agent-kit-sync status", root=str(entry.get("main_root") or project_root))
+                        self.alerts.raise_(f"project-skill:{entry['copy_key']}", f"An interrupted sync left {entry['path']} with unconfirmed ownership. agent-kit-sync left it alone. Inspect the file and move or remove it before syncing again.", "agent-kit-sync status", root=str(entry.get("main_root") or incoming.get("main_root") or project_root))
                     continue
             current = read_or_none(Path(entry["path"]))
             if entry.get("remove"):

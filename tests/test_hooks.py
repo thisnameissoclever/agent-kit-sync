@@ -1650,11 +1650,13 @@ class AlertScopeDispatchTests(unittest.TestCase):
 
         # Engine.recover records main_root (falling back to project_root) on unconfirmed project-skill alert.
         from agent_kit_sync.fsutil import sha256
-        target = mobile / ".claude" / "skills" / "s" / "SKILL.md"
+        mobile_main = self._init_repo(self.root / "projects" / "mobile-rec", "https://github.com/org/mobile-rec.git")
+        mobile_wt = self._init_worktree(mobile_main, self.root / "worktrees" / "mobile-rec-wt")
+        target = mobile_wt / ".claude" / "skills" / "s" / "SKILL.md"
         target.parent.mkdir(parents=True)
         data = b"skill contents\n"
         target.write_bytes(data)
-        copy_key = f"project:{len(str(mobile))}:{mobile}|.claude|m/s|SKILL.md"
+        copy_key = f"project:{len(str(mobile_wt))}:{mobile_wt}|.claude|m/s|SKILL.md"
         rec_eng = mock.MagicMock()
         rec_eng.alerts = alerts
         rec_eng.journal.pending.return_value = {
@@ -1662,8 +1664,8 @@ class AlertScopeDispatchTests(unittest.TestCase):
                 "copy_key": copy_key,
                 "path": str(target),
                 "hash": sha256(data),
-                "project_root": str(mobile),
-                "index": {"path": str(target), "project_root": str(mobile), "main_root": str(mobile), "item_key": "m/s"},
+                "project_root": str(mobile_wt),
+                "index": {"path": str(target), "project_root": str(mobile_wt), "main_root": str(mobile_main), "item_key": "m/s"},
             }]
         }
         rec_eng.index.copies = {}
@@ -1672,7 +1674,70 @@ class AlertScopeDispatchTests(unittest.TestCase):
         with mock.patch("agent_kit_sync.engine.project_skills.safe_path", return_value=True):
             Engine.recover(rec_eng)
         rec_alert = next(a for a in alerts.open() if a["key"] == f"project-skill:{copy_key}")
-        self.assertEqual(rec_alert["root"], str(mobile))
+        self.assertEqual(rec_alert["root"], str(mobile_main))
+        # Removing the linked worktree must not hide the alert from the surviving main checkout.
+        remove_tree(mobile_wt)
+        self.assertFalse(mobile_wt.exists())
+        from agent_kit_sync import alert_scope
+        self.assertEqual(
+            alert_scope.filter_for_session([rec_alert], self.layout, {}, "session_start", "claude", {}, {"cwd": str(mobile_main)}, {}),
+            [rec_alert],
+        )
+        other_repo = self._init_repo(self.root / "projects" / "other-rec", "https://github.com/org/other-rec.git")
+        self.assertEqual(
+            alert_scope.filter_for_session([rec_alert], self.layout, {}, "session_start", "claude", {}, {"cwd": str(other_repo)}, {}),
+            [],
+        )
+
+    def test_tool_origin_matching_preserves_path_and_userinfo_case(self):
+        from agent_kit_sync import alert_scope
+
+        mobile = self._init_repo(self.root / "projects" / "case-mobile", "https://github.com/org/case-mobile.git")
+        (self.state / "mirrors.json").write_text(json.dumps({"org/case-mobile": {"root": str(mobile)}}), encoding="utf-8")
+        alerts = [
+            {"id": "m0", "key": "mirror:org/case-mobile", "message": "mirror"},
+            {"id": "g0", "key": "config", "message": "config"},
+        ]
+        tool_repo = self.layout / "tool" / "repo.git"
+        tool_repo.mkdir(parents=True, exist_ok=True)
+        cases = [
+            (
+                "https",
+                "https://git.example.com/Org/Tool.git",
+                ["HTTPS://GIT.EXAMPLE.COM/Org/Tool"],
+                ["https://git.example.com/org/tool.git"],
+            ),
+            (
+                "scp",
+                "git@git.example.com:Org/Tool.git",
+                ["git@GIT.EXAMPLE.COM:Org/Tool"],
+                ["git@git.example.com:org/tool.git"],
+            ),
+            (
+                "file",
+                "file:///srv/Git/Tool.git",
+                ["/srv/Git/Tool"],
+                ["file:///srv/git/tool.git"],
+            ),
+            (
+                "ssh-userinfo",
+                "ssh://Git@git.example.com/Org/Tool.git",
+                ["ssh://Git@GIT.EXAMPLE.COM/Org/Tool"],
+                ["ssh://git@git.example.com/Org/Tool.git"],
+            ),
+        ]
+        for label, tool_url, matching_urls, different_urls in cases:
+            (tool_repo / "config").write_text(f'[remote "origin"]\n\turl = {tool_url}\n', encoding="utf-8")
+            for index_num, url in enumerate(matching_urls):
+                repo = self._init_repo(self.root / "case-repos" / f"{label}-match-{index_num}", url)
+                with self.subTest(label=label, match=url):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(repo)}, {})]
+                    self.assertEqual(kept, ["m0", "g0"])
+            for index_num, url in enumerate(different_urls):
+                repo = self._init_repo(self.root / "case-repos" / f"{label}-diff-{index_num}", url)
+                with self.subTest(label=label, diff=url):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(repo)}, {})]
+                    self.assertEqual(kept, ["g0"])
 
 
 if __name__ == "__main__":

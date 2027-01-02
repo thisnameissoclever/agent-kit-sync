@@ -1,7 +1,9 @@
 """Filter in-session alert delivery by session kind and repository scope.
 
 Desktop notifications and `agent-kit-sync status` remain global. In-session alerts
-are suppressed in delegated child threads and native subagents, and repository-
+are suppressed in delegated child threads and in native subagents that their app
+marks as subagents (Claude Code, Codex, and Cursor; Antigravity provides no
+native subagent marker, and Kiro native subagents are unverified). Repository-
 specific alerts appear only in matching repositories, in agent-kit-sync itself,
 and in non-repository main sessions.
 
@@ -17,6 +19,8 @@ import os
 import re
 from pathlib import Path
 from typing import Dict, List, Optional, Set, Tuple
+from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.request import url2pathname
 
 from . import project_scope, project_skills
 
@@ -43,6 +47,8 @@ _CONFIG_MAX_BYTES = 256 * 1024
 _SECTION_RE = re.compile(r'^\s*\[\s*remote\s+"([^"]+)"\s*\]\s*(?:[#;].*)?$', re.IGNORECASE)
 _ANY_SECTION_RE = re.compile(r"^\s*\[")
 _URL_RE = re.compile(r"^\s*url\s*=\s*(.+?)\s*$", re.IGNORECASE)
+_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_SCP_URL_RE = re.compile(r"^(?P<user>[^/\\:@]+@)?(?P<host>\[[^\]]+\]|[^/\\:]+):(?P<path>.+)$")
 
 
 def _truthy_marker(value) -> bool:
@@ -126,7 +132,7 @@ def _t3_thread_id(calling: str, raw: dict, payload: dict, env) -> str:
 
 
 def is_subagent_or_delegated(event: str, calling: str, raw: dict, payload: dict, env=None) -> bool:
-    """True when this hook call belongs to a native subagent or a delegated T3 Code child thread."""
+    """True when this hook call is marked as a native subagent or belongs to a delegated T3 Code child thread."""
     env = os.environ if env is None else env
     if event in SUBAGENT_EVENTS:
         return True
@@ -236,11 +242,58 @@ def _origin_urls(common_dir: Path) -> List[str]:
     return urls
 
 
+def _strip_git_suffix(path: str) -> str:
+    cleaned = path.rstrip("/")
+    if cleaned.endswith(".git"):
+        cleaned = cleaned[:-4].rstrip("/")
+    return cleaned
+
+
+def _normalize_local_origin(path_text: str) -> str:
+    if os.name == "nt" and (_WINDOWS_DRIVE_RE.match(path_text) or path_text.startswith("\\\\")):
+        try:
+            resolved = os.path.realpath(path_text)
+        except (OSError, ValueError):
+            resolved = os.path.abspath(path_text)
+        resolved = os.path.normcase(os.path.normpath(resolved))
+        if resolved.endswith(".git"):
+            resolved = os.path.normpath(resolved[:-4])
+        return "local:" + resolved
+    if os.name != "nt" and path_text.startswith("/"):
+        try:
+            resolved = os.path.realpath(path_text)
+        except (OSError, ValueError):
+            resolved = os.path.normpath(path_text)
+        resolved = os.path.normpath(resolved)
+        if resolved.endswith(".git"):
+            resolved = os.path.normpath(resolved[:-4])
+        return "local:" + resolved
+    cleaned = _strip_git_suffix(path_text.replace("\\", "/"))
+    return "local:" + cleaned
+
+
 def _normalize_url(url: str) -> str:
-    cleaned = url.strip().replace("\\", "/").rstrip("/")
-    if cleaned.casefold().endswith(".git"):
-        cleaned = cleaned[:-4]
-    return cleaned.casefold()
+    cleaned = url.strip()
+    if not cleaned:
+        return ""
+    if "://" in cleaned:
+        parts = urlsplit(cleaned)
+        scheme = parts.scheme.lower()
+        if scheme == "file" and parts.netloc.lower() in ("", "localhost"):
+            return _normalize_local_origin(url2pathname(unquote(parts.path)))
+        userinfo, sep, hostport = parts.netloc.rpartition("@")
+        # Lowercase only scheme and host; userinfo and path can be case-sensitive on non-GitHub servers.
+        netloc = f"{userinfo}{sep}{hostport.lower()}"
+        path = _strip_git_suffix(parts.path)
+        return urlunsplit((scheme, netloc, path, parts.query, parts.fragment))
+    if not _WINDOWS_DRIVE_RE.match(cleaned) and not cleaned.startswith("\\\\"):
+        scp = _SCP_URL_RE.match(cleaned)
+        if scp:
+            user = scp.group("user") or ""
+            host = scp.group("host").lower()
+            path = _strip_git_suffix(scp.group("path"))
+            return f"{user}{host}:{path}"
+    return _normalize_local_origin(cleaned)
 
 
 def _origin_github_repos(common_dir: Path) -> Set[str]:
