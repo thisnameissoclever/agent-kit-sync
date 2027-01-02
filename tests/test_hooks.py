@@ -1437,10 +1437,22 @@ class AlertScopeDispatchTests(unittest.TestCase):
         kept_agent_type = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {"agent_type": "architect"}, {"agent_type": "architect"}, {})
         self.assertEqual([a["id"] for a in kept_agent_type], ["g1", "m1"])
 
-        # Codex subagent transcript suppresses alerts.
+        # Whitespace-only subagent markers do not suppress alerts.
+        kept_blank_marker = alert_scope.filter_for_session(alerts, self.layout, {}, "pre_tool_use", "claude", {"agent_id": "   "}, {"agent_id": "   "}, {})
+        self.assertEqual([a["id"] for a in kept_blank_marker], ["g1", "m1"])
+
+        # Codex subagent transcript suppresses alerts; main CLI and unreadable transcripts keep alerts.
         transcript = self.root / "codex-sub.jsonl"
         transcript.write_text(json.dumps({"payload": {"source": {"subagent": {}}}}) + "\n", encoding="utf-8")
         self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {}, {"transcript_path": str(transcript)}, {}), [])
+        cli_transcript = self.root / "codex-cli.jsonl"
+        cli_transcript.write_text(json.dumps({"payload": {"source": "cli"}}) + "\n", encoding="utf-8")
+        kept_cli = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {}, {"transcript_path": str(cli_transcript)}, {})
+        self.assertEqual([a["id"] for a in kept_cli], ["g1", "m1"])
+        bad_transcript = self.root / "codex-bad.jsonl"
+        bad_transcript.write_text("not json\n", encoding="utf-8")
+        kept_bad = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {}, {"transcript_path": str(bad_transcript)}, {})
+        self.assertEqual([a["id"] for a in kept_bad], ["g1", "m1"])
 
         # Delegated T3 thread prefixes suppress alerts across apps.
         for prefix in ("thread:delegated-task:abc", "thread:subagent:xyz"):
@@ -1476,6 +1488,24 @@ class AlertScopeDispatchTests(unittest.TestCase):
         # Explicit empty T3CODE_STATE_DB disables the database lookup.
         kept_no_db = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-default"}, {"session_id": "codex-default"}, {"T3CODE_HOME": str(t3_home), "T3CODE_STATE_DB": ""})
         self.assertEqual([a["id"] for a in kept_no_db], ["g1", "m1"])
+
+        # Corrupt SQLite database falls back cleanly without crashing and keeps alerts.
+        corrupt_db = self.root / "corrupt.sqlite"
+        corrupt_db.write_text("not a sqlite database", encoding="utf-8")
+        kept_corrupt_codex = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "codex-s1"}, {"session_id": "codex-s1"}, {"T3CODE_STATE_DB": str(corrupt_db)})
+        self.assertEqual([a["id"] for a in kept_corrupt_codex], ["g1", "m1"])
+        kept_corrupt_launched = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {}, {"T3CODE_THREAD_ID": "mcp:launch:12345", "T3CODE_STATE_DB": str(corrupt_db)})
+        self.assertEqual([a["id"] for a in kept_corrupt_launched], ["g1", "m1"])
+
+        # Ambiguous SQLite match (two threads share the same native session ID) falls back to T3CODE_THREAD_ID.
+        db_dup = self._create_t3_db(provider_rows=(
+            ("codex", "thread:delegated-task:dup-1", "shared-sid"),
+            ("codex", "plain-main-dup-2", "shared-sid"),
+        ))
+        kept_dup_main = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "shared-sid"}, {"session_id": "shared-sid"}, {"T3CODE_STATE_DB": db_dup, "T3CODE_THREAD_ID": "plain-main-env"})
+        self.assertEqual([a["id"] for a in kept_dup_main], ["g1", "m1"])
+        kept_dup_del = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {"session_id": "shared-sid"}, {"session_id": "shared-sid"}, {"T3CODE_STATE_DB": db_dup, "T3CODE_THREAD_ID": "thread:delegated-task:env"})
+        self.assertEqual(kept_dup_del, [])
 
         # Cross-machine mcp:launch: thread with delegatedFrom is suppressed; ordinary launched thread delivers.
         launched = "mcp:launch:12345"

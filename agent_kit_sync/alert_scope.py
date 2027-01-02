@@ -9,8 +9,9 @@ native subagents). Repository-specific alerts appear only in matching
 repositories, in agent-kit-sync itself, and in non-repository main sessions.
 
 This module uses only the Python standard library, launches no subprocesses, and
-reads Git's own files plus (when needed for Codex, Cursor, or cross-machine
-launched threads) T3 Code's state database read-only.
+reads Git's own files, `state/mirrors.json`, Codex session transcripts, and
+(when needed for Codex, Cursor, or cross-machine launched threads) T3 Code's
+state database read-only.
 """
 
 from __future__ import annotations
