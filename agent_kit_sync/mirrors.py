@@ -1078,8 +1078,8 @@ def unblock(layout: Layout) -> None:
     """Let every stopped or refused repository try again; `repair` calls this."""
     def change(state):
         for record in state.values():
-            if any(word in record for word in ("blocked", "stopped", "retry", "push_retry", "commits", "corrected")):
-                for word in ("blocked", "stopped", "retry", "push_retry", "commits", "corrected", "fingerprint"):
+            if any(word in record for word in ("blocked", "blocked_base", "refusal_retry", "stopped", "retry", "push_retry", "commits", "corrected")):
+                for word in ("blocked", "blocked_base", "refusal_retry", "stopped", "retry", "push_retry", "commits", "corrected", "fingerprint"):
                     record.pop(word, None)
     change_state(layout, change)
 
@@ -1089,7 +1089,7 @@ def start(layout: Layout, key: str) -> None:
     def change(state):
         record = state.setdefault(key, {})
         record["start"] = True
-        for word in ("fingerprint", "retry", "push_retry", "blocked"):
+        for word in ("fingerprint", "retry", "push_retry", "blocked", "blocked_base", "refusal_retry"):
             record.pop(word, None)
     with repository_lock(layout, key, LOCK_WAIT_SECONDS):
         change_state(layout, change)
@@ -1210,7 +1210,7 @@ def _run_planned(engine) -> None:
                     except Exception as error:  # noqa: BLE001 -- one repository's failure must never fail the sync.
                         record["waiting"] = redact(str(error))[:600]
                         alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not update the copies in {repository}: {record['waiting']}{gitops.retry_note(error)}",
-                                      "agent-kit-sync status")
+                                      "agent-kit-sync status", repository=repository, root=str(record.get("root") or ""))
                 if _named_now(layout) is None:
                     _clean_checkout(layout, key, record)   # Uninstalled during the push.
                     return
@@ -1286,6 +1286,24 @@ def _later_push(record: dict, why: str, seen: str) -> None:
     record.pop("fingerprint", None)
 
 
+def _record_refusal(record: dict, seen: str, base: str, reason: str) -> None:
+    """Record a refused push with the branch commit it failed on and bounded exponential backoff for retries."""
+    previous = record.get("refusal_retry") if isinstance(record.get("refusal_retry"), dict) else {}
+    if previous.get("seen") == seen:
+        prev_failures = previous.get("failures")
+        if not isinstance(prev_failures, int) or isinstance(prev_failures, bool):
+            prev_failures = 0
+        failures = prev_failures + 1
+        delay = min(FIRST_DELAY * 2 ** (failures - 1), MAX_DELAY)
+        record["refusal_retry"] = {"seen": seen, "failures": failures, "after": time.time() + delay}
+    else:
+        # The first branch advance after a refusal retries right away (for example, right after merging a hook fix).
+        # Repeat refusals for the same watched folders back off from FIRST_DELAY up to MAX_DELAY so unrelated merges
+        # never hammer a slow or still-broken pre-push hook.
+        record["refusal_retry"] = {"seen": seen, "failures": 0, "after": 0}
+    record.update(fingerprint=seen, blocked=reason, blocked_base=base, note="the push was refused")
+
+
 def _refresh(engine, key: str, repository: str, root: Path, record: dict) -> Optional[str]:
     """Ask origin for its primary branch and fetch it. The branch, or None when it could not be had."""
     status, answer = ask_primary(root)
@@ -1300,7 +1318,8 @@ def _refresh(engine, key: str, repository: str, root: Path, record: dict) -> Opt
         _later(record, "could not fetch, as when offline: " + answer)
         return None
     record["waiting"] = "could not fetch: " + answer
-    engine.alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not fetch {repository}: {answer}", "agent-kit-sync status")
+    engine.alerts.raise_(f"mirror:{key}", f"agent-kit-sync could not fetch {repository}: {answer}", "agent-kit-sync status",
+                         repository=repository, root=str(root))
     return None
 
 
@@ -1333,27 +1352,47 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
             fetch = True
             continue
         seen = fingerprint(root, base, specs)
+        if isinstance(record.get("refusal_retry"), dict) and record["refusal_retry"].get("seen") != seen:
+            record.pop("refusal_retry", None)
         if record.get("fingerprint") == seen:
-            return
+            # A refused push stays idle on the same branch commit, and local hook mapping refusals leave blocked_base unset.
+            can_retry_refusal = bool(record.get("blocked")) and bool(record.get("blocked_base")) and base != record.get("blocked_base")
+            if not can_retry_refusal:
+                return
+            refusal_retry = record.get("refusal_retry") if isinstance(record.get("refusal_retry"), dict) else {}
+            after = refusal_retry.get("after", 0)
+            if not isinstance(after, (int, float)) or isinstance(after, bool):
+                after = 0
+            if refusal_retry.get("seen") == seen and time.time() < after:
+                record["waiting"] = "the push was refused; waiting before trying the updated branch again"
+                return
+            # Clear the cached fingerprint before retrying so an early exit, race exhaustion, or exception cannot silence future syncs.
+            for word in ("fingerprint", "note", "blocked", "blocked_base"):
+                record.pop(word, None)
         result = read_branch(root, base, specs)
         record["skipped"] = result.skipped   # `copies` changes only once the branch holds them.
         record.pop("note", None)
         record.pop("blocked", None)
+        record.pop("blocked_base", None)
         if result.problem:
+            record.pop("refusal_retry", None)
             record.update(note=result.problem, fingerprint=seen)
-            alerts.raise_(alert, f"agent-kit-sync: {repository}: {result.problem}", "agent-kit-sync status")
+            alerts.raise_(alert, f"agent-kit-sync: {repository}: {result.problem}", "agent-kit-sync status",
+                          repository=repository, root=str(root))
             return
         if result.started:
             record.pop("start", None)
             alerts.close(f"mirror-start:{key}")
         needed = bool(result.changes) or result.manifest is not None
         if not result.started and not record.get("start"):
+            record.pop("refusal_retry", None)
             record.update(copies=[], fingerprint=seen)
             if needed:
                 record["note"] = "waits for its first start"
                 alerts.raise_(f"mirror-start:{key}", f"agent-kit-sync has copies for {repository} and commits none until you start it. "
                               "See them with agent-kit-sync mirrors --dry-run. Once the user approves them, run agent-kit-sync mirrors "
-                              f"--start {repository}, which commits and pushes.", "agent-kit-sync mirrors --dry-run", waiting=True)
+                              f"--start {repository}, which commits and pushes.", "agent-kit-sync mirrors --dry-run", waiting=True,
+                              repository=repository, root=str(root))
             return
         if not needed:
             record.update(copies=result.copies)
@@ -1361,6 +1400,8 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
                 record["fingerprint"] = seen
             record.pop("stopped", None)
             record.pop("push_retry", None)
+            record.pop("blocked_base", None)
+            record.pop("refusal_retry", None)
             _close(alerts, key)
             return
         if not fresh:
@@ -1372,12 +1413,16 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
         if author is None:
             record["waiting"] = "there is no Git identity to commit with"
             alerts.raise_(alert, f"agent-kit-sync has copies to commit in {repository} but no author name and email. Set them in that repository's Git "
-                                 "configuration or under [git_identity] in machine.toml.", "agent-kit-sync status")
+                                 "configuration or under [git_identity] in machine.toml.", "agent-kit-sync status",
+                          repository=repository, root=str(root))
             return
         commit = make_commit(layout, root, base, result, commit_message(result, specs), author)
         if commit is None:
             record.update(copies=result.copies, fingerprint=seen)
             record.pop("push_retry", None)
+            record.pop("blocked_base", None)
+            record.pop("refusal_retry", None)
+            _close(alerts, key)
             return
         if not _still_planned(layout, key):
             return    # Uninstalled or removed from the config while this ran.
@@ -1386,8 +1431,11 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
             if unhooked:
                 why = (f"this checkout has a pre-push hook that the temporary worktree would not run, because {unhooked}. "
                        "Commit the hooks folder, or have Git ignore a generated one, then run agent-kit-sync repair.")
+                record.pop("blocked_base", None)
+                record.pop("refusal_retry", None)
                 record.update(fingerprint=seen, blocked=why, note="nothing was pushed")
-                alerts.raise_(alert, f"agent-kit-sync did not push copies to {repository}: {why}", "agent-kit-sync repair")
+                alerts.raise_(alert, f"agent-kit-sync did not push copies to {repository}: {why}", "agent-kit-sync repair",
+                              repository=repository, root=str(root))
                 return
             hooked = mirror_push.active_hook(where, options)
             _advance_tracking(root, primary, base)
@@ -1399,12 +1447,14 @@ def _one(engine, key: str, repository: str, specs: List[Spec], record: dict, ori
             _later_push(record, "could not push, as when offline: " + reason, seen)
             if hooked and "did not finish" in reason:
                 alerts.raise_(alert, f"agent-kit-sync: the push to {repository} did not finish within {PUSH_TIMEOUT // 60} minutes, which its pre-push hook "
-                                     "may be taking. It tries again later.", "agent-kit-sync repair")
+                                     "may be taking. It tries again later.", "agent-kit-sync repair",
+                              repository=repository, root=str(root))
             return
         if outcome == "refused":
-            record.update(fingerprint=seen, blocked=reason, note="the push was refused")
-            alerts.raise_(alert, f"agent-kit-sync could not push copies to {primary} of {repository}. It tries again when the agents or skills there "
-                                 f"change, or after agent-kit-sync repair. The push ended with:\n{reason}", "agent-kit-sync repair")
+            _record_refusal(record, seen, base, reason)
+            alerts.raise_(alert, f"agent-kit-sync could not push copies to {primary} of {repository}. It tries again when {primary} updates, "
+                                 f"when the agents or skills there change, or after agent-kit-sync repair. The push ended with:\n{reason}",
+                          "agent-kit-sync repair", repository=repository, root=str(root))
             return
         lost += 1
         fetch = True   # Another push landed first: fetch it and build again.
@@ -1434,13 +1484,15 @@ def _held_back(engine, key, repository, specs, root, base, seen, result, record)
         record["waiting"] = "stopped, because its copies were put back"
         alerts.raise_(f"mirror-loop:{key}", f"agent-kit-sync stopped updating the copies in {repository}: its branch is back in a state this computer "
                       "already corrected, so something else is putting it back, such as another computer with another version of this tool. It starts "
-                      "again when an agent or skill there changes, or after agent-kit-sync repair.", "agent-kit-sync repair")
+                      "again when an agent or skill there changes, or after agent-kit-sync repair.", "agent-kit-sync repair",
+                      repository=repository, root=str(root))
         return True
     record["commits"] = [at for at in record.get("commits", ()) if time.time() - at < DAY_SECONDS]
     if len(record["commits"]) >= COMMITS_PER_DAY:
         record["waiting"] = f"reached {COMMITS_PER_DAY} commits in a day"
         alerts.raise_(f"mirror-cap:{key}", f"agent-kit-sync made {COMMITS_PER_DAY} commits to {repository} within a day and makes no more until a day has "
-                      "passed or you run agent-kit-sync repair.", "agent-kit-sync repair")
+                      "passed or you run agent-kit-sync repair.", "agent-kit-sync repair",
+                      repository=repository, root=str(root))
         return True
     record["correcting"] = f"{seen}:{source}"
     return False
@@ -1454,8 +1506,8 @@ def _pushed(engine, key, repository, specs, root, base, commit, seen, primary, r
     record["corrected"] = (record.get("corrected", []) + [record.pop("correcting")])[-HISTORY:]
     record["written"] = sorted(set(record.get("written", ())) | set(result.added) | set(result.updated) | set(result.removed))
     record["commits"] = record.get("commits", []) + [time.time()]
-    record.pop("retry", None)
-    record.pop("push_retry", None)
+    for word in ("retry", "push_retry", "blocked", "blocked_base", "refusal_retry"):
+        record.pop(word, None)
     if result.again:
         record.pop("fingerprint", None)
     else:
@@ -1464,7 +1516,8 @@ def _pushed(engine, key, repository, specs, root, base, commit, seen, primary, r
     engine.report.notes.append(f"Pushed copies of {repository}'s agents and skills to {primary}.")
     for path in result.released:
         alerts.raise_(f"mirror-edited:{key}:{path}", f"{path} in {repository} was edited, so agent-kit-sync now treats it as written by hand "
-                                                    "and will not update or delete it.", "agent-kit-sync status")
+                                                    "and will not update or delete it.", "agent-kit-sync status",
+                      repository=repository, root=str(root))
 
 
 # ------------------------------------------------------------------------------------ status and dry run

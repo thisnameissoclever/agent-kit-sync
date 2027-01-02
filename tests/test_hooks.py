@@ -1043,11 +1043,11 @@ class InstalledToolTests(TwoMachines):
 
     def cli(self, *args, stdin=b"", extra_env=None):
         env = dict(os.environ)
-        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGENT_KIT_SYNC_HOME"):
+        for name in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "AGENT_KIT_SYNC_HOME", "T3CODE_THREAD_ID", "T3CODE_STATE_DB", "T3CODE_HOME", "CLAUDE_PROJECT_DIR"):
             env.pop(name, None)
         # Keep Git on the path but hide the user's own claude and codex programs.
         git_dir = os.path.dirname(shutil.which("git") or "/usr/bin/git")
-        env.update({"HOME": str(self.a.home), "USERPROFILE": str(self.a.home), "AGENT_KIT_SYNC_NO_BACKGROUND": "1", "PATH": os.pathsep.join([git_dir, os.path.dirname(sys.executable)])})
+        env.update({"HOME": str(self.a.home), "USERPROFILE": str(self.a.home), "T3CODE_HOME": str(self.a.home / ".t3"), "AGENT_KIT_SYNC_NO_BACKGROUND": "1", "PATH": os.pathsep.join([git_dir, os.path.dirname(sys.executable)])})
         env.update(extra_env or {})
         launcher = self.a.layout.launcher
         cmd = [sys.executable, "-I", "-S", str(launcher)] if launcher.exists() else [sys.executable, "-I", "-S", str(ROOT / "bootstrap.py")]
@@ -1336,6 +1336,254 @@ class InstalledToolTests(TwoMachines):
             self.cli("hook", "claude", "pre_tool_use", stdin=payload)
             times.append(time.perf_counter() - started)
         sys.stderr.write(f"\nempty dispatcher path: median {sorted(times)[2] * 1000:.0f} ms\n")
+
+
+class AlertScopeDispatchTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(prefix="aks-alert-scope-")
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.layout = self.root / "kit"
+        self.state = self.layout / "state"
+        self.state.mkdir(parents=True)
+        (self.state / "index.json").write_text(json.dumps({"hooks": [], "copies": {}}), encoding="utf-8")
+
+    def _init_repo(self, path: Path, origin: str = "") -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        git_dir = path / ".git"
+        git_dir.mkdir(exist_ok=True)
+        (git_dir / "objects").mkdir(exist_ok=True)
+        (git_dir / "refs").mkdir(exist_ok=True)
+        (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        if origin:
+            (git_dir / "config").write_text(f'[remote "origin"]\n\turl = {origin}\n', encoding="utf-8")
+        return path
+
+    def _init_worktree(self, main: Path, wt: Path) -> Path:
+        wt_git = main / ".git" / "worktrees" / wt.name
+        wt_git.mkdir(parents=True, exist_ok=True)
+        (wt_git / "HEAD").write_text("ref: refs/heads/feature\n", encoding="utf-8")
+        (wt_git / "commondir").write_text("../..\n", encoding="utf-8")
+        wt.mkdir(parents=True, exist_ok=True)
+        (wt / ".git").write_text(f"gitdir: {wt_git}\n", encoding="utf-8")
+        return wt
+
+    def _create_t3_db(self, provider_rows=(), thread_rows=()) -> str:
+        import sqlite3
+        db = self.root / "t3-state.sqlite"
+        if db.exists():
+            db.unlink()
+        native_expr = "CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId') END"
+        conn = sqlite3.connect(str(db))
+        try:
+            conn.execute("CREATE TABLE orchestration_v2_projection_provider_threads (driver TEXT, provider_instance_id TEXT, thread_id TEXT, payload_json TEXT)")
+            conn.execute(f"CREATE INDEX idx_native ON orchestration_v2_projection_provider_threads(driver, provider_instance_id, {native_expr}, thread_id) WHERE {native_expr} IS NOT NULL")
+            for driver, thread_id, native_id in provider_rows:
+                conn.execute(
+                    "INSERT INTO orchestration_v2_projection_provider_threads VALUES (?, 'inst', ?, ?)",
+                    (driver, thread_id, json.dumps({"nativeThreadRef": {"nativeId": native_id}})),
+                )
+            conn.execute("CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, payload_json TEXT)")
+            for thread_id, payload in thread_rows:
+                conn.execute("INSERT INTO orchestration_v2_projection_threads VALUES (?, ?)", (thread_id, json.dumps(payload)))
+            conn.commit()
+        finally:
+            conn.close()
+        return str(db)
+
+    def _dispatch(self, app: str, event: str, payload: dict, env: dict):
+        clean_env = {k: v for k, v in os.environ.items() if not k.startswith("T3CODE_") and k != "CLAUDE_PROJECT_DIR"}
+        clean_env["AGENT_KIT_SYNC_NO_BACKGROUND"] = "1"
+        clean_env["T3CODE_HOME"] = str(self.root / ".t3-empty")
+        clean_env.update(env)
+        stdin = io.TextIOWrapper(io.BytesIO(json.dumps(payload).encode("utf-8")), encoding="utf-8")
+        stdout = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")
+        with mock.patch.object(sys, "stdin", stdin), mock.patch.object(sys, "stdout", stdout), \
+                mock.patch.dict(os.environ, clean_env, clear=True):
+            dispatch.main(self.layout, "launcher", app, event)
+        stdout.flush()
+        raw = stdout.buffer.getvalue().decode("utf-8")
+        return json.loads(raw) if raw.strip() else {}
+
+    def _seen(self, session: str) -> set:
+        path = self.state / "seen" / (session.replace("/", "_").replace("\\", "_")[:120] + ".json")
+        return set(json.loads(path.read_text(encoding="utf-8"))) if path.exists() else set()
+
+    def test_subagent_and_delegated_sessions_suppress_all_alerts_without_marking_seen(self):
+        from agent_kit_sync import alert_scope
+        alerts = [
+            {"id": "g1", "key": "config", "message": "Config broken.", "command": "agent-kit-sync status"},
+            {"id": "m1", "key": "mirror:owner/app", "message": "Mirror refused.", "command": "agent-kit-sync repair"},
+        ]
+        (self.state / "alerts.json").write_text(json.dumps(alerts), encoding="utf-8")
+
+        # Subagent events suppress all alerts.
+        for event in ("subagent_start", "subagent_stop"):
+            with self.subTest(event=event):
+                self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, event, "claude", {}, {}, {}), [])
+
+        # Native subagent markers suppress alerts.
+        for marker in (
+            {"agent_id": "a1"},
+            {"agent_type": "research"},
+            {"agent_transcript_path": str(self.root / "sub.jsonl")},
+            {"parent_tool_call_id": "call-1"},
+            {"subagent_id": "sub-1"},
+        ):
+            with self.subTest(marker=marker):
+                self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "pre_tool_use", "claude", marker, marker, {}), [])
+
+        # Codex subagent transcript suppresses alerts.
+        transcript = self.root / "codex-sub.jsonl"
+        transcript.write_text(json.dumps({"payload": {"source": {"subagent": {}}}}) + "\n", encoding="utf-8")
+        self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "codex", {}, {"transcript_path": str(transcript)}, {}), [])
+
+        # Delegated T3 thread prefixes suppress alerts across apps.
+        for prefix in ("thread:delegated-task:abc", "thread:subagent:xyz"):
+            with self.subTest(prefix=prefix):
+                out = self._dispatch("claude", "session_start", {"session_id": "s-del"}, {"T3CODE_THREAD_ID": prefix})
+                self.assertEqual(out, {})
+                self.assertEqual(self._seen("s-del"), set())
+
+        # Codex and Cursor SQLite lookups win over T3CODE_THREAD_ID.
+        for app, sid in (("codex", "codex-s1"), ("cursor", "agent-123")):
+            db_del = self._create_t3_db(provider_rows=((app, "thread:delegated-task:1", sid),))
+            env_del = {"T3CODE_STATE_DB": db_del}
+            payload = {"session_id": sid}
+            if app == "cursor":
+                payload = {"conversation_id": sid, "cursor_version": "3.27.22"}
+            self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", app, payload, payload, env_del), [])
+
+            db_main = self._create_t3_db(provider_rows=((app, "plain-main-uuid", sid),))
+            env_main = {"T3CODE_STATE_DB": db_main, "T3CODE_THREAD_ID": "thread:delegated-task:stale"}
+            kept = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", app, payload, payload, env_main)
+            self.assertEqual([a["id"] for a in kept], ["g1", "m1"])
+
+        # Cross-machine mcp:launch: thread with delegatedFrom is suppressed; ordinary launched thread delivers.
+        launched = "mcp:launch:12345"
+        db_launched_del = self._create_t3_db(thread_rows=((launched, {"delegatedFrom": {"threadId": "parent-1"}}),))
+        self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {}, {"T3CODE_THREAD_ID": launched, "T3CODE_STATE_DB": db_launched_del}), [])
+
+        db_launched_main = self._create_t3_db(thread_rows=((launched, {"title": "top-level"}),))
+        kept = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {}, {"T3CODE_THREAD_ID": launched, "T3CODE_STATE_DB": db_launched_main})
+        self.assertEqual([a["id"] for a in kept], ["g1", "m1"])
+
+        # End-to-end: suppressed alert is not marked seen; next main call sees it.
+        out = self._dispatch("claude", "session_start", {"session_id": "s-main", "agent_id": "child"}, {})
+        self.assertEqual(out, {})
+        self.assertEqual(self._seen("s-main"), set())
+        out = self._dispatch("claude", "session_start", {"session_id": "s-main"}, {})
+        self.assertIn("Config broken.", out["systemMessage"])
+        self.assertIn("Mirror refused.", out["systemMessage"])
+        self.assertEqual(self._seen("s-main"), {"g1", "m1"})
+
+    def test_repository_specific_alerts_scope_without_subprocesses(self):
+        from agent_kit_sync import alert_scope, gitops
+        mobile = self._init_repo(self.root / "projects" / "mobile-app", "https://github.com/org/mobile-app.git")
+        mobile_sub = mobile / "src" / "screens"
+        mobile_sub.mkdir(parents=True)
+        mobile_wt = self._init_worktree(mobile, self.root / "worktrees" / "mobile-wt")
+        backend = self._init_repo(self.root / "projects" / "cloud-backend", "https://github.com/org/cloud-backend.git")
+        backend_wt = self._init_worktree(backend, self.root / "worktrees" / "backend-wt")
+        aks_main = self._init_repo(self.root / "projects" / "agent-kit-sync", "https://github.com/org/agent-kit-sync.git")
+        aks_wt = self._init_worktree(aks_main, self.root / "worktrees" / "aks-wt")
+        aks_renamed = self._init_repo(self.root / "projects" / "renamed-sync", "https://github.com/org/other-name.git")
+        (aks_renamed / "agent_kit_sync").mkdir()
+        (aks_renamed / "agent_kit_sync" / "__init__.py").write_text("", encoding="utf-8")
+        (aks_renamed / "bootstrap.py").write_text("", encoding="utf-8")
+        plain = self.root / "plain-dir"
+        plain.mkdir()
+        origin_only = self._init_repo(self.root / "elsewhere" / "origin-match", "git@github.com:org/mobile-app.git")
+        scope_only = self._init_repo(self.root / "projects" / "scope-repo", "https://github.com/org/scope-repo.git")
+        (self.state / "mirrors.json").write_text(json.dumps({"org/mobile-app": {"root": str(mobile)}}), encoding="utf-8")
+        index = {
+            "hooks": [],
+            "copies": {},
+            "scope": {"projects": {"scope-repo": {"root": str(scope_only), "common_dir": str(scope_only / ".git")}}},
+        }
+        (self.state / "index.json").write_text(json.dumps(index), encoding="utf-8")
+
+        mobile_alerts = [
+            {"id": "m0", "key": "mirror:org/mobile-app", "message": "mirror"},
+            {"id": "m1", "key": "mirror-start:org/mobile-app", "message": "start"},
+            {"id": "m2", "key": "mirror-loop:org/mobile-app", "message": "loop"},
+            {"id": "m3", "key": "mirror-cap:org/mobile-app", "message": "cap"},
+            {"id": "m4", "key": "mirror-edited:org/mobile-app:.agents/agents/a.md", "message": "edited"},
+            {"id": "m5", "key": f"project-skill:m/s|{mobile}", "message": "skill"},
+            {"id": "m6", "key": f"project-skill:project:{len(str(mobile))}:{mobile}|.claude|m/s|f.md", "message": "copy"},
+            {"id": "m7", "key": f"project-hook:{mobile}", "message": "hook"},
+            {"id": "m8", "key": "custom-with-meta", "repository": "org/mobile-app", "root": str(mobile), "message": "meta"},
+            {"id": "m9", "key": "mirror:org/scope-repo", "message": "scope"},
+        ]
+        # Only m0..m8 match mobile; m9 matches scope_repo.
+        global_keys = (
+            "config", "register", "register-kiro", "tests:m/h", "tool-update", "vault-passphrase",
+            "vault-unsafe:m/v", "codex-approval", "new-apps", "history", "unfinished-merge", "kept:x",
+            "deletions", "settings:x", "mcp:claude", "run", "project-scope:mobile-app", "custom-alert",
+        )
+        global_alerts = [{"id": f"g-{k}", "key": k, "message": k} for k in global_keys]
+        waiting_alert = [{"id": "w1", "key": "mirror-start:org/mobile-app", "message": "wait", "waiting": True}]
+        all_alerts = mobile_alerts + global_alerts
+        (self.state / "alerts.json").write_text(json.dumps(all_alerts + waiting_alert), encoding="utf-8")
+
+        mobile_ids = [f"m{i}" for i in range(9)]
+        global_ids = [a["id"] for a in global_alerts]
+        all_ids = [a["id"] for a in all_alerts]
+
+        with mock.patch.object(processes, "run", side_effect=AssertionError("no subprocess allowed")), \
+                mock.patch.object(gitops, "run", side_effect=AssertionError("no git subprocess allowed")):
+            # Matching main checkout, subdirectory, and linked worktree see all mobile alerts.
+            for folder in (mobile, mobile_sub, mobile_wt):
+                with self.subTest(match=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, mobile_ids + global_ids)
+
+            # A separate clone matching only GitHub origin matches repository-keyed alerts, not another checkout's root-only alerts.
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(origin_only)}, {})]
+            self.assertEqual(kept, ["m0", "m1", "m2", "m3", "m4", "m8"] + global_ids)
+
+            # Scope.projects match without mirrors.json entry.
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(scope_only)}, {})]
+            self.assertEqual(kept, ["m9"] + global_ids)
+
+            # Unrelated repo and its linked worktree keep only global alerts.
+            for folder in (backend, backend_wt):
+                with self.subTest(unrelated=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, global_ids)
+
+            # agent-kit-sync main, linked worktree, and renamed checkout see all alerts.
+            for folder in (aks_main, aks_wt, aks_renamed):
+                with self.subTest(aks=folder):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
+                    self.assertEqual(kept, all_ids)
+
+            # Non-repository directory, missing cwd, and empty cwd see all alerts.
+            for payload in ({"cwd": str(plain)}, {"cwd": str(self.root / "missing")}, {}):
+                with self.subTest(non_repo=payload):
+                    kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, payload, {})]
+                    self.assertEqual(kept, all_ids)
+
+            # Multi-root Cursor and Antigravity workspaces.
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "cursor", {"workspace_roots": [str(backend), str(mobile)]}, {}, {})]
+            self.assertEqual(kept, mobile_ids + global_ids)
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "antigravity", {"workspacePaths": [str(backend), str(backend_wt)]}, {}, {})]
+            self.assertEqual(kept, global_ids)
+
+            # Windows case-insensitive path matching.
+            if os.name == "nt":
+                upper_mobile = str(mobile).upper().replace("\\", "/")
+                kept = [a["id"] for a in alert_scope.filter_for_session(mobile_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": upper_mobile}, {})]
+                self.assertEqual(kept, mobile_ids)
+
+        # End-to-end dispatch in unrelated repo delivers global alerts and leaves repo and waiting alerts unseen.
+        out = self._dispatch("claude", "session_start", {"session_id": "s-backend", "cwd": str(backend)}, {})
+        self.assertIn("config", out["systemMessage"])
+        self.assertNotIn("Mirror", out["systemMessage"])
+        self.assertEqual(self._seen("s-backend"), set(global_ids))
+
+        # Desktop notification helper stays unaffected and global alerts remain open for status.
+        self.assertEqual(len(dispatch.unseen_alerts(str(self.state), "s-backend")), len(mobile_alerts))
 
 
 if __name__ == "__main__":

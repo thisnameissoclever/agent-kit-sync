@@ -891,6 +891,9 @@ def _run(layout_root, launcher, app: str, event: str) -> int:
         deliver_alerts = event in ("session_start", "user_prompt")   # The events whose output reaches the session.
     if session and deliver_alerts:
         fresh = unseen_alerts(state, session)
+        if fresh:
+            from . import alert_scope
+            fresh = alert_scope.filter_for_session(fresh, layout_root, index, event, calling, raw_payload, payload, os.environ)
     cursor_ask_is_deny = calling == "cursor" or (app == "claude" and os.path.isdir(os.path.join(os.path.expanduser("~"), ".cursor")))
     scoped = ""
     scoped_first = False

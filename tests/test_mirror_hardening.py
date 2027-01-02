@@ -1530,5 +1530,166 @@ class PrePushTests(HardCase):
         self.assertEqual(self.temporary(machine), [])
 
 
+class RefusalAutoRetryTests(HardCase):
+    def test_refused_push_records_blocked_base_and_retries_when_primary_advances(self):
+        machine, repo = self.setup_mirror()
+        hook = self.hook(repo / ".git", "pre-push", "#!/bin/sh\necho 'hook broken' >&2\nexit 1\n")
+        base1 = self.head()
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+        state = self.state(machine)
+        self.assertEqual(state["blocked_base"], base1)
+        self.assertEqual(state["refusal_retry"]["failures"], 0)
+        self.assertEqual(state["refusal_retry"]["after"], 0)
+        alert = next(a for a in engine.alerts.open() if a["key"] == f"mirror:{KEY}")
+        self.assertEqual(alert["repository"], KEY)
+        self.assertEqual(alert["root"], str(repo))
+        self.assertIn("when main updates", alert["message"])
+        self.assertIn("when the agents or skills there change", alert["message"])
+        self.assertIn("agent-kit-sync repair", alert["message"])
+
+        # Same branch commit stays idle even if the hook is fixed.
+        hook.unlink()
+        with mock.patch.object(mirrors, "push", side_effect=AssertionError("pushed again without branch advance")):
+            engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+
+        # An unrelated commit on origin/main retries right away and clears refusal state.
+        self.publish({"README.md": "Updated hook fix.\n"}, "unrelated fix")
+        base2 = self.head()
+        self.assertNotEqual(base2, base1)
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        self.assertNotEqual(self.head(), base2)
+        self.assertLessEqual(GENERATED, self.files())
+        after = self.state(machine)
+        for field in ("blocked", "blocked_base", "refusal_retry"):
+            self.assertNotIn(field, after)
+
+    def test_repeat_refusals_on_unrelated_advances_back_off_exponentially(self):
+        machine, _repo = self.setup_mirror()
+        base1 = self.head()
+        with mock.patch.object(mirrors, "push", return_value=("refused", "still broken")) as pushed:
+            engine, _report = self.sync(machine)
+        self.assertEqual(pushed.call_count, 1)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+        self.assertEqual(self.state(machine)["blocked_base"], base1)
+        self.assertEqual(self.state(machine)["refusal_retry"]["failures"], 0)
+
+        # First advance retries immediately; repeat refusal starts backoff at FIRST_DELAY.
+        self.publish({"README.md": "Advance 2.\n"}, "advance 2")
+        base2 = self.head()
+        before = time.time()
+        with mock.patch.object(mirrors, "push", return_value=("refused", "still broken")) as pushed:
+            engine, _report = self.sync(machine)
+        after = time.time()
+        self.assertEqual(pushed.call_count, 1)
+        state = self.state(machine)
+        self.assertEqual(state["blocked_base"], base2)
+        self.assertEqual(state["refusal_retry"]["failures"], 1)
+        self.assertTrue(before + mirrors.FIRST_DELAY <= state["refusal_retry"]["after"] <= after + mirrors.FIRST_DELAY)
+
+        # Advance during backoff stays idle and preserves blocked_base == base2 so base3 is retried later.
+        self.publish({"README.md": "Advance 3.\n"}, "advance 3")
+        with mock.patch.object(mirrors, "push", side_effect=AssertionError("retried during backoff")):
+            engine, _report = self.sync(machine)
+        self.assertEqual(self.state(machine)["blocked_base"], base2)
+        self.assertIn("waiting before trying the updated branch again", self.state(machine)["waiting"])
+
+        # After backoff expires, base3 retries and doubles delay (failures=2, then 3).
+        for step, expected_failures in ((3, 2), (4, 3)):
+            if step == 4:
+                self.publish({"README.md": f"Advance {step}.\n"}, f"advance {step}")
+            expected_base = self.head()
+            mirrors.change_state(machine.layout, lambda s: s[KEY]["refusal_retry"].update(after=0))
+            expected_delay = mirrors.FIRST_DELAY * 2 ** (expected_failures - 1)
+            before = time.time()
+            with mock.patch.object(mirrors, "push", return_value=("refused", "still broken")) as pushed:
+                self.sync(machine)
+            after = time.time()
+            self.assertEqual(pushed.call_count, 1)
+            state = self.state(machine)
+            self.assertEqual(state["blocked_base"], expected_base)
+            self.assertEqual(state["refusal_retry"]["failures"], expected_failures)
+            self.assertTrue(before + expected_delay <= state["refusal_retry"]["after"] <= after + expected_delay)
+
+        # High failure counts cap at MAX_DELAY.
+        self.publish({"README.md": "Advance cap.\n"}, "advance cap")
+        mirrors.change_state(machine.layout, lambda s: s[KEY]["refusal_retry"].update(failures=20, after=0))
+        before = time.time()
+        with mock.patch.object(mirrors, "push", return_value=("refused", "still broken")):
+            self.sync(machine)
+        after = time.time()
+        self.assertTrue(before + mirrors.MAX_DELAY <= self.state(machine)["refusal_retry"]["after"] <= after + mirrors.MAX_DELAY)
+
+        # Changing watched folders resets refusal backoff and retries immediately.
+        self.publish({".claude/agents/reviewer.md": agent(extra="model: sonnet\n")}, "agent change")
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        for field in ("blocked", "blocked_base", "refusal_retry"):
+            self.assertNotIn(field, self.state(machine))
+
+    def test_refusal_state_clears_when_copies_are_no_longer_needed_or_on_unblock_and_start(self):
+        machine, _repo = self.setup_mirror()
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+        self.assertIn("blocked_base", self.state(machine))
+        self.assertIn("refusal_retry", self.state(machine))
+
+        # Another computer pushes the copies, so this computer sees `not needed`.
+        second, _ = self.setup_mirror(name="b", apps=("claude",), start=False)
+        self.sync(second)
+        engine, _report = self.sync(machine)
+        self.clean(engine)
+        for field in ("blocked", "blocked_base", "refusal_retry"):
+            self.assertNotIn(field, self.state(machine))
+
+        # unblock() and start() clear blocked_base and refusal_retry.
+        self.publish({".claude/agents/reviewer.md": agent(extra="model: haiku\n")})
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            self.sync(machine)
+        self.assertIn("blocked_base", self.state(machine))
+        mirrors.unblock(machine.layout)
+        for field in ("blocked", "blocked_base", "refusal_retry"):
+            self.assertNotIn(field, self.state(machine))
+
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            self.sync(machine)
+        self.assertIn("blocked_base", self.state(machine))
+        mirrors.start(machine.layout, KEY)
+        for field in ("blocked", "blocked_base", "refusal_retry"):
+            self.assertNotIn(field, self.state(machine))
+
+    def test_refusal_retry_clears_fingerprint_when_retry_hits_early_exit(self):
+        machine, _repo = self.setup_mirror()
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            self.sync(machine)
+        self.publish({"README.md": "Advance.\n"}, "advance")
+        with mock.patch.object(mirrors, "push", return_value=("behind", "")):
+            engine, _report = self.sync(machine)
+        state = self.state(machine)
+        self.assertNotIn("fingerprint", state)
+        self.assertNotIn("blocked_base", state)
+        self.assertIn("other pushes kept landing first", state["waiting"])
+
+    def test_unhooked_refusal_without_blocked_base_is_not_auto_retried_on_branch_advance(self):
+        machine, repo = self.setup_mirror()
+        folder = repo / ".local-hooks"
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / "pre-push"
+        path.write_bytes(b"#!/bin/sh\nexit 0\n")
+        path.chmod(0o755)
+        git(repo, "config", "core.hooksPath", ".local-hooks")
+        engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+        self.assertIn("blocked", self.state(machine))
+        self.assertNotIn("blocked_base", self.state(machine))
+        self.publish({"README.md": "Unrelated.\n"}, "unrelated")
+        with mock.patch.object(mirrors, "push", side_effect=AssertionError("should not auto-retry unhooked refusal")):
+            engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+
+
 if __name__ == "__main__":
     unittest.main()

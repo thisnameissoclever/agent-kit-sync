@@ -105,7 +105,7 @@ def _set_hook(engine, root: str, files: dict) -> None:
     ours = {command} | ({record["command"]} if record else set())
     if any(value not in ours for value in commands) or (events and (events != [EVENT] or not (commands or record))):
         engine.index.project_hooks.pop(root, None)
-        engine.alerts.raise_(f"project-hook:{root}", f"agent-kit-sync did not set up the checkout hook in {root}, because its Git configuration already has a hook.agent-kit-sync value that agent-kit-sync did not write. A new worktree there gets its project items at the next sync. Remove that value to let agent-kit-sync write its own.", "agent-kit-sync status")
+        engine.alerts.raise_(f"project-hook:{root}", f"agent-kit-sync did not set up the checkout hook in {root}, because its Git configuration already has a hook.agent-kit-sync value that agent-kit-sync did not write. A new worktree there gets its project items at the next sync. Remove that value to let agent-kit-sync write its own.", "agent-kit-sync status", root=str(root))
         return
     if commands != [command]:
         _config(folder, "--replace-all", COMMAND_KEY, command)
@@ -135,7 +135,7 @@ def _each(engine, root: str, action, *args) -> None:
     try:
         action(engine, root, *args)
     except (gitops.GitError, OSError) as error:
-        engine.alerts.raise_(f"project-hook:{root}", f"agent-kit-sync could not update the checkout hook in {root}: {error}{gitops.retry_note(error)}", "agent-kit-sync status")
+        engine.alerts.raise_(f"project-hook:{root}", f"agent-kit-sync could not update the checkout hook in {root}: {error}{gitops.retry_note(error)}", "agent-kit-sync status", root=str(root))
 
 
 def update_git_hooks(engine, wanted: set, failed: set) -> None:

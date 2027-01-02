@@ -415,7 +415,7 @@ class Alerts:
     def open(self) -> List[dict]:
         return [alert for alert in self.all() if not alert.get("closed")]
 
-    def raise_(self, key: str, message: str, command: str = "", detail: str = "", waiting: bool = False) -> dict:
+    def raise_(self, key: str, message: str, command: str = "", detail: str = "", waiting: bool = False, repository: str = "", root: str = "") -> dict:
         """Raise an alert, or refresh the existing open alert with the same key."""
         with file_lock(self.lock, STATE_LOCK_SECONDS):
             alerts = self.all()
@@ -426,12 +426,22 @@ class Alerts:
                     alert.pop("waiting", None)
                     if waiting:
                         alert["waiting"] = True
+                    alert.pop("repository", None)
+                    if repository:
+                        alert["repository"] = str(repository)
+                    alert.pop("root", None)
+                    if root:
+                        alert["root"] = str(root)
                     _save(self.path, alerts)
                     return alert
             now = time.time()
             alert = {"id": new_id(), "key": key, "message": message, "command": command, "detail": detail, "time": now, "since": now}
             if waiting:
                 alert["waiting"] = True
+            if repository:
+                alert["repository"] = str(repository)
+            if root:
+                alert["root"] = str(root)
             alerts.append(alert)
             _save(self.path, alerts)
             return alert
