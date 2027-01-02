@@ -1356,7 +1356,8 @@ class AlertScopeDispatchTests(unittest.TestCase):
         (git_dir / "refs").mkdir(exist_ok=True)
         (git_dir / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
         if origin:
-            (git_dir / "config").write_text(f'[remote "origin"]\n\turl = {origin}\n', encoding="utf-8")
+            escaped = origin.replace("\\", "\\\\").replace('"', '\\"')
+            (git_dir / "config").write_text(f'[remote "origin"]\n\turl = {escaped}\n', encoding="utf-8")
         return path
 
     def _init_worktree(self, main: Path, wt: Path) -> Path:
@@ -1520,11 +1521,17 @@ class AlertScopeDispatchTests(unittest.TestCase):
         plain.mkdir()
         origin_only = self._init_repo(self.root / "elsewhere" / "origin-match", "git@github.com:org/mobile-app.git")
         scope_only = self._init_repo(self.root / "projects" / "scope-repo", "https://github.com/org/scope-repo.git")
+        other_scope = self._init_repo(self.root / "projects" / "other-scope", "https://github.com/other-org/dup-repo.git")
         (self.state / "mirrors.json").write_text(json.dumps({"org/mobile-app": {"root": str(mobile)}}), encoding="utf-8")
         index = {
             "hooks": [],
             "copies": {},
-            "scope": {"projects": {"scope-repo": {"root": str(scope_only), "common_dir": str(scope_only / ".git")}}},
+            "scope": {
+                "projects": {
+                    "scope-repo": {"root": str(scope_only), "common_dir": str(scope_only / ".git")},
+                    "dup-repo": {"root": str(other_scope), "common_dir": str(other_scope / ".git")},
+                }
+            },
         }
         (self.state / "index.json").write_text(json.dumps(index), encoding="utf-8")
 
@@ -1539,8 +1546,9 @@ class AlertScopeDispatchTests(unittest.TestCase):
             {"id": "m7", "key": f"project-hook:{mobile}", "message": "hook"},
             {"id": "m8", "key": "custom-with-meta", "repository": "org/mobile-app", "root": str(mobile), "message": "meta"},
             {"id": "m9", "key": "mirror:org/scope-repo", "message": "scope"},
+            {"id": "m10", "key": "mirror:org/dup-repo", "message": "dup"},
         ]
-        # Only m0..m8 match mobile; m9 matches scope_repo.
+        # Only m0..m8 match mobile; m9 matches scope_repo; m10 belongs to a different owner than other_scope.
         global_keys = (
             "config", "register", "register-kiro", "tests:m/h", "tool-update", "vault-passphrase",
             "vault-unsafe:m/v", "codex-approval", "new-apps", "history", "unfinished-merge", "kept:x",
@@ -1557,6 +1565,9 @@ class AlertScopeDispatchTests(unittest.TestCase):
 
         with mock.patch.object(processes, "run", side_effect=AssertionError("no subprocess allowed")), \
                 mock.patch.object(gitops, "run", side_effect=AssertionError("no git subprocess allowed")):
+            self.assertEqual(alert_scope.filter_for_session([], self.layout, index, "session_start", "claude", {}, {"cwd": str(backend)}, {}), [])
+            self.assertEqual(alert_scope.filter_for_session(global_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(backend)}, {}), global_alerts)
+
             # Matching main checkout, subdirectory, and linked worktree see all mobile alerts.
             for folder in (mobile, mobile_sub, mobile_wt):
                 with self.subTest(match=folder):
@@ -1567,9 +1578,11 @@ class AlertScopeDispatchTests(unittest.TestCase):
             kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(origin_only)}, {})]
             self.assertEqual(kept, ["m0", "m1", "m2", "m3", "m4", "m8"] + global_ids)
 
-            # Scope.projects match without mirrors.json entry.
+            # Scope.projects match without mirrors.json entry, while a same-named project under another owner is skipped.
             kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(scope_only)}, {})]
             self.assertEqual(kept, ["m9"] + global_ids)
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(other_scope)}, {})]
+            self.assertEqual(kept, global_ids)
 
             # CLAUDE_PROJECT_DIR scopes Claude sessions when cwd is absent.
             kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {}, {"CLAUDE_PROJECT_DIR": str(mobile)})]
@@ -1781,7 +1794,8 @@ class AlertScopeDispatchTests(unittest.TestCase):
                 ),
             ]
         for label, tool_url, matching_urls, different_urls in cases:
-            (tool_repo / "config").write_text(f'[remote "origin"]\n\turl = {tool_url}\n', encoding="utf-8")
+            escaped_tool = tool_url.replace("\\", "\\\\").replace('"', '\\"')
+            (tool_repo / "config").write_text(f'[remote "origin"]\n\turl = {escaped_tool}\n', encoding="utf-8")
             for index_num, url in enumerate(matching_urls):
                 repo = self._init_repo(self.root / "case-repos" / f"{label}-match-{index_num}", url)
                 with self.subTest(label=label, match=url):
@@ -1793,12 +1807,51 @@ class AlertScopeDispatchTests(unittest.TestCase):
                     kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(repo)}, {})]
                     self.assertEqual(kept, ["g0"])
 
+        if os.name == "nt":
+            # Verify against the escaped backslash form that real `git config` writes on Windows.
+            (tool_repo / "config").write_text('[remote "origin"]\n\turl = file://server/share/Tool.git\n', encoding="utf-8")
+            real_unc = self.root / "case-repos" / "real-git-unc"
+            real_unc.mkdir(parents=True, exist_ok=True)
+            git(real_unc, "init", "-q")
+            git(real_unc, "config", "remote.origin.url", r"\\server\share\Tool.git")
+            kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(real_unc)}, {})]
+            self.assertEqual(kept, ["m0", "g0"])
+
         # Malformed origin URLs must not crash alert filtering or match a valid tool origin.
         (tool_repo / "config").write_text('[remote "origin"]\n\turl = https://git.example.com/Org/Tool.git\n', encoding="utf-8")
         self.assertEqual(alert_scope._normalize_url("https://[abc/x"), "https://[abc/x")
         malformed_repo = self._init_repo(self.root / "case-repos" / "malformed", "https://[abc/x")
         kept = [a["id"] for a in alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {}, {"cwd": str(malformed_repo)}, {})]
         self.assertEqual(kept, ["g0"])
+
+    def test_origin_url_parser_handles_quotes_comments_escapes_and_later_sections(self):
+        from agent_kit_sync import alert_scope
+
+        git_dir = self.root / "parser-repo" / ".git"
+        git_dir.mkdir(parents=True)
+        (git_dir / "config").write_text(
+            '[core]\n'
+            '\tbare = false\n'
+            '[remote "origin"]\n'
+            '\turl = "https://git.example.com/org/repo#frag" # trailing comment\n'
+            '\turl = https://git.example.com/org/plain.git ; semicolon comment\n'
+            '\turl = \\\\\\\\server\\\\share\\\\Tool.git\n'
+            '\turl = "C:\\\\Repos\\\\Quoted \\"Tool\\".git"\n'
+            '[submodule "sub"]\n'
+            '\turl = https://git.example.com/org/sub.git\n'
+            '[remote "upstream"]\n'
+            '\turl = https://git.example.com/org/upstream.git\n',
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            alert_scope._origin_urls(git_dir),
+            [
+                "https://git.example.com/org/repo#frag",
+                "https://git.example.com/org/plain.git",
+                r"\\server\share\Tool.git",
+                'C:\\Repos\\Quoted "Tool".git',
+            ],
+        )
 
 
 if __name__ == "__main__":

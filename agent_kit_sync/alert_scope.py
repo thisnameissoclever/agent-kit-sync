@@ -204,15 +204,27 @@ def _safe_path_key(path_text: str) -> str:
         return project_scope._key(os.path.abspath(path_text))
 
 
+_GIT_ESCAPES = {"\\": "\\", '"': '"', "n": "\n", "t": "\t", "b": "\b"}
+
+
 def _strip_git_config_value(value: str) -> str:
-    value = value.strip()
-    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
-        return value[1:-1].strip()
     out: List[str] = []
-    for char in value:
-        if char in ("#", ";"):
+    in_quotes = False
+    escape = False
+    for char in value.strip():
+        if escape:
+            out.append(_GIT_ESCAPES.get(char, char))
+            escape = False
+        elif char == "\\":
+            escape = True
+        elif char == '"':
+            in_quotes = not in_quotes
+        elif not in_quotes and char in ("#", ";"):
             break
-        out.append(char)
+        else:
+            out.append(char)
+    if escape:
+        out.append("\\")
     return "".join(out).strip()
 
 
