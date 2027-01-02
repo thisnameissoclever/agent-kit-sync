@@ -1425,13 +1425,16 @@ class AlertScopeDispatchTests(unittest.TestCase):
         # Native subagent markers suppress alerts.
         for marker in (
             {"agent_id": "a1"},
-            {"agent_type": "research"},
             {"agent_transcript_path": str(self.root / "sub.jsonl")},
             {"parent_tool_call_id": "call-1"},
             {"subagent_id": "sub-1"},
         ):
             with self.subTest(marker=marker):
                 self.assertEqual(alert_scope.filter_for_session(alerts, self.layout, {}, "pre_tool_use", "claude", marker, marker, {}), [])
+
+        # agent_type alone (as in main `claude --agent <name>` sessions) does not suppress alerts.
+        kept_agent_type = alert_scope.filter_for_session(alerts, self.layout, {}, "session_start", "claude", {"agent_type": "architect"}, {"agent_type": "architect"}, {})
+        self.assertEqual([a["id"] for a in kept_agent_type], ["g1", "m1"])
 
         # Codex subagent transcript suppresses alerts.
         transcript = self.root / "codex-sub.jsonl"
@@ -1485,12 +1488,20 @@ class AlertScopeDispatchTests(unittest.TestCase):
         mobile_wt = self._init_worktree(mobile, self.root / "worktrees" / "mobile-wt")
         backend = self._init_repo(self.root / "projects" / "cloud-backend", "https://github.com/org/cloud-backend.git")
         backend_wt = self._init_worktree(backend, self.root / "worktrees" / "backend-wt")
-        aks_main = self._init_repo(self.root / "projects" / "agent-kit-sync", "https://github.com/org/agent-kit-sync.git")
+        aks_main = self._init_repo(self.root / "projects" / "agent-kit-sync", "https://github.com/myorg/agent-kit-sync.git")
+        (aks_main / "agent_kit_sync").mkdir()
+        (aks_main / "agent_kit_sync" / "__init__.py").write_text("", encoding="utf-8")
+        (aks_main / "bootstrap.py").write_text("", encoding="utf-8")
         aks_wt = self._init_worktree(aks_main, self.root / "worktrees" / "aks-wt")
         aks_renamed = self._init_repo(self.root / "projects" / "renamed-sync", "https://github.com/org/other-name.git")
         (aks_renamed / "agent_kit_sync").mkdir()
         (aks_renamed / "agent_kit_sync" / "__init__.py").write_text("", encoding="utf-8")
         (aks_renamed / "bootstrap.py").write_text("", encoding="utf-8")
+        tool_repo = self.layout / "tool" / "repo.git"
+        tool_repo.mkdir(parents=True)
+        (tool_repo / "config").write_text('[remote "origin"]\n\turl = https://github.com/myorg/agent-kit-sync.git\n', encoding="utf-8")
+        aks_origin_ssh = self._init_repo(self.root / "elsewhere" / "tool-ssh", "git@github.com:myorg/agent-kit-sync.git")
+        unrelated_same_name = self._init_repo(self.root / "elsewhere" / "agent-kit-sync", "https://github.com/other-org/agent-kit-sync.git")
         plain = self.root / "plain-dir"
         plain.mkdir()
         origin_only = self._init_repo(self.root / "elsewhere" / "origin-match", "git@github.com:org/mobile-app.git")
@@ -1546,14 +1557,20 @@ class AlertScopeDispatchTests(unittest.TestCase):
             kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(scope_only)}, {})]
             self.assertEqual(kept, ["m9"] + global_ids)
 
-            # Unrelated repo and its linked worktree keep only global alerts.
-            for folder in (backend, backend_wt):
+            # CLAUDE_PROJECT_DIR scopes Claude sessions when cwd is absent.
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {}, {"CLAUDE_PROJECT_DIR": str(mobile)})]
+            self.assertEqual(kept, mobile_ids + global_ids)
+            kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {}, {"CLAUDE_PROJECT_DIR": str(backend)})]
+            self.assertEqual(kept, global_ids)
+
+            # Unrelated repo, its linked worktree, and an unrelated repo named agent-kit-sync keep only global alerts.
+            for folder in (backend, backend_wt, unrelated_same_name):
                 with self.subTest(unrelated=folder):
                     kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
                     self.assertEqual(kept, global_ids)
 
-            # agent-kit-sync main, linked worktree, and renamed checkout see all alerts.
-            for folder in (aks_main, aks_wt, aks_renamed):
+            # Verified agent-kit-sync checkouts and clones matching the installed tool origin see all alerts.
+            for folder in (aks_main, aks_wt, aks_renamed, aks_origin_ssh):
                 with self.subTest(aks=folder):
                     kept = [a["id"] for a in alert_scope.filter_for_session(all_alerts, self.layout, index, "session_start", "claude", {}, {"cwd": str(folder)}, {})]
                     self.assertEqual(kept, all_ids)
@@ -1582,8 +1599,80 @@ class AlertScopeDispatchTests(unittest.TestCase):
         self.assertNotIn("Mirror", out["systemMessage"])
         self.assertEqual(self._seen("s-backend"), set(global_ids))
 
+        # End-to-end dispatch in unrelated repo named agent-kit-sync also keeps repo alerts unseen.
+        out = self._dispatch("claude", "session_start", {"session_id": "s-other-aks", "cwd": str(unrelated_same_name)}, {})
+        self.assertIn("config", out["systemMessage"])
+        self.assertEqual(self._seen("s-other-aks"), set(global_ids))
+
         # Desktop notification helper stays unaffected and global alerts remain open for status.
         self.assertEqual(len(dispatch.unseen_alerts(str(self.state), "s-backend")), len(mobile_alerts))
+
+    def test_project_alerts_record_root_metadata(self):
+        from types import SimpleNamespace
+        from agent_kit_sync import placement
+        from agent_kit_sync.engine import Engine
+        from agent_kit_sync.paths import Layout
+        from agent_kit_sync.plan import Plan
+        from agent_kit_sync.state import Alerts
+
+        layout = Layout(self.layout)
+        alerts = Alerts(layout)
+        repo = self.root / "projects" / "hook-repo"
+        repo.mkdir(parents=True)
+        git(repo, "init", "-q")
+        git(repo, "config", "hook.agent-kit-sync.command", "echo foreign")
+        fake_engine = SimpleNamespace(
+            layout=layout,
+            machine=SimpleNamespace(python=sys.executable),
+            index=SimpleNamespace(project_hooks={}),
+            alerts=alerts,
+        )
+        placement._set_hook(fake_engine, str(repo), {})
+        hook_alert = next(a for a in alerts.open() if a["key"] == f"project-hook:{repo}")
+        self.assertEqual(hook_alert["root"], str(repo))
+
+        missing = self.root / "projects" / "missing-repo"
+        placement._each(fake_engine, str(missing), mock.Mock(side_effect=OSError("boom")))
+        each_alert = next(a for a in alerts.open() if a["key"] == f"project-hook:{missing}")
+        self.assertEqual(each_alert["root"], str(missing))
+
+        # Engine._raise_project_alerts records main root on project-skill alert.
+        mobile = self.root / "projects" / "mobile-app"
+        mobile.mkdir(parents=True)
+        eng = mock.MagicMock()
+        eng.alerts = alerts
+        eng._refusals = {("m/s", str(mobile)): [(str(mobile), str(mobile / ".claude" / "skills" / "s"), "Left alone.", "")]}
+        eng._recovered = set()
+        eng.frozen.return_value = False
+        Engine._raise_project_alerts(eng, Plan())
+        skill_alert = next(a for a in alerts.open() if a["key"] == f"project-skill:m/s|{mobile}")
+        self.assertEqual(skill_alert["root"], str(mobile))
+
+        # Engine.recover records main_root (falling back to project_root) on unconfirmed project-skill alert.
+        from agent_kit_sync.fsutil import sha256
+        target = mobile / ".claude" / "skills" / "s" / "SKILL.md"
+        target.parent.mkdir(parents=True)
+        data = b"skill contents\n"
+        target.write_bytes(data)
+        copy_key = f"project:{len(str(mobile))}:{mobile}|.claude|m/s|SKILL.md"
+        rec_eng = mock.MagicMock()
+        rec_eng.alerts = alerts
+        rec_eng.journal.pending.return_value = {
+            "entries": [{
+                "copy_key": copy_key,
+                "path": str(target),
+                "hash": sha256(data),
+                "project_root": str(mobile),
+                "index": {"path": str(target), "project_root": str(mobile), "main_root": str(mobile), "item_key": "m/s"},
+            }]
+        }
+        rec_eng.index.copies = {}
+        rec_eng._tracked = {}
+        rec_eng._recovered = set()
+        with mock.patch("agent_kit_sync.engine.project_skills.safe_path", return_value=True):
+            Engine.recover(rec_eng)
+        rec_alert = next(a for a in alerts.open() if a["key"] == f"project-skill:{copy_key}")
+        self.assertEqual(rec_alert["root"], str(mobile))
 
 
 if __name__ == "__main__":

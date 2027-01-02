@@ -1690,6 +1690,19 @@ class RefusalAutoRetryTests(HardCase):
             engine, _report = self.sync(machine)
         self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
 
+    def test_commit_none_closes_open_refusal_alert_and_clears_state(self):
+        machine, _repo = self.setup_mirror()
+        with mock.patch.object(mirrors, "push", return_value=("refused", "no")):
+            engine, _report = self.sync(machine)
+        self.assertEqual(self.keys(engine), [f"mirror:{KEY}"])
+        self.publish({"README.md": "Advance.\n"}, "advance")
+        with mock.patch.object(mirrors, "make_commit", return_value=None):
+            engine, _report = self.sync(machine)
+        self.clean(engine)
+        state = self.state(machine)
+        for field in ("blocked", "blocked_base", "refusal_retry"):
+            self.assertNotIn(field, state)
+
 
 if __name__ == "__main__":
     unittest.main()

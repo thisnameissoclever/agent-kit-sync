@@ -21,7 +21,8 @@ from typing import Dict, List, Optional, Set, Tuple
 from . import project_scope, project_skills
 
 SUBAGENT_EVENTS = ("subagent_start", "subagent_stop")
-SUBAGENT_FIELDS = ("agent_id", "agent_type", "agent_transcript_path", "parent_tool_call_id", "subagent_id")
+# Do not include agent_type here: Claude Code sends agent_type on main `claude --agent <name>` sessions too.
+SUBAGENT_FIELDS = ("agent_id", "agent_transcript_path", "parent_tool_call_id", "subagent_id")
 DELEGATED_THREAD_PREFIXES = ("thread:delegated-task:", "thread:subagent:")
 LAUNCHED_THREAD_PREFIX = "mcp:launch:"
 THREAD_VARIABLE = "T3CODE_THREAD_ID"
@@ -242,14 +243,6 @@ def _normalize_url(url: str) -> str:
     return cleaned.casefold()
 
 
-def _url_basename(url: str) -> str:
-    cleaned = url.strip().replace("\\", "/").rstrip("/")
-    if cleaned.casefold().endswith(".git"):
-        cleaned = cleaned[:-4]
-    parts = [part for part in re.split(r"[/:]", cleaned) if part]
-    return parts[-1].casefold() if parts else ""
-
-
 def _origin_github_repos(common_dir: Path) -> Set[str]:
     repos: Set[str] = set()
     for url in _origin_urls(common_dir):
@@ -259,17 +252,24 @@ def _origin_github_repos(common_dir: Path) -> Set[str]:
     return repos
 
 
-def _is_agent_kit_sync_repo(checkout: project_scope.Checkout, tool_origin_urls: Set[str]) -> bool:
-    if checkout.common_dir.name == ".git" and checkout.common_dir.parent.name.casefold() == "agent-kit-sync":
+def _has_tool_files(folder: Path) -> bool:
+    return (folder / "agent_kit_sync" / "__init__.py").is_file() and (folder / "bootstrap.py").is_file()
+
+
+def _is_agent_kit_sync_repo(
+    checkout: project_scope.Checkout,
+    tool_origin_urls: Set[str],
+    tool_github_repos: Set[str],
+) -> bool:
+    # Verify actual tool files or match the installed tool repo's full origin identity;
+    # a bare folder or repo name of "agent-kit-sync" could belong to an unrelated project.
+    if _has_tool_files(checkout.root) or (checkout.common_dir.name == ".git" and _has_tool_files(checkout.common_dir.parent)):
         return True
-    if (checkout.root / "agent_kit_sync" / "__init__.py").is_file() and (checkout.root / "bootstrap.py").is_file():
+    if not tool_origin_urls and not tool_github_repos:
+        return False
+    if tool_github_repos and (_origin_github_repos(checkout.common_dir) & tool_github_repos):
         return True
-    for url in _origin_urls(checkout.common_dir):
-        if _url_basename(url) == "agent-kit-sync":
-            return True
-        if tool_origin_urls and _normalize_url(url) in tool_origin_urls:
-            return True
-    return False
+    return any(_normalize_url(url) in tool_origin_urls for url in _origin_urls(checkout.common_dir))
 
 
 def _load_mirrors_state(layout_root) -> Dict[str, dict]:
@@ -351,8 +351,10 @@ def filter_for_session(alerts: list, layout_root, index: dict, event: str, calli
                 found_checkouts.append(lookup.checkout)
     if not found_checkouts:
         return list(alerts)
-    tool_origin_urls = {_normalize_url(url) for url in _origin_urls(Path(str(layout_root)) / "tool" / "repo.git")}
-    if any(_is_agent_kit_sync_repo(checkout, tool_origin_urls) for checkout in found_checkouts):
+    tool_repo = Path(str(layout_root)) / "tool" / "repo.git"
+    tool_origin_urls = {_normalize_url(url) for url in _origin_urls(tool_repo)}
+    tool_github_repos = _origin_github_repos(tool_repo)
+    if any(_is_agent_kit_sync_repo(checkout, tool_origin_urls, tool_github_repos) for checkout in found_checkouts):
         return list(alerts)
     session_common_keys = {project_scope._key(checkout.common_dir) for checkout in found_checkouts}
     session_root_keys = {project_scope._key(checkout.root) for checkout in found_checkouts}
